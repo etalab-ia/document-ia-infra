@@ -102,8 +102,8 @@ def load_network_config(config: pulumi.Config, *, is_prod: bool = False) -> Netw
 
 
 def _parse_strict_cidr(cidr: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
-    """Valide qu'un CIDR IPv4 ou IPv6 est strictement formé (sans bits hôte)."""
-    if not isinstance(cidr, str) or not cidr.strip():
+    """Valide qu'un CIDR IPv4 ou IPv6 est strictement formé (préfixe explicite, sans bits hôte)."""
+    if not isinstance(cidr, str) or not cidr or cidr != cidr.strip() or "/" not in cidr:
         raise ValueError(f"CIDR IPv4/IPv6 strict invalide dans bastion_allowed_ips : {cidr!r}")
     try:
         return ipaddress.ip_network(cidr, strict=True)

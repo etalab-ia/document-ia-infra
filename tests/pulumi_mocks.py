@@ -193,11 +193,11 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         elif args.typ == "scaleway:network/publicGatewayIp:PublicGatewayIp":
             zone = str(state.get("zone", "fr-par-1"))
             resource_id = f"{zone}/{args.name}-id"
-            state.setdefault("address", "51.159.0.10")
+            state.setdefault("address", "198.51.100.10")
         elif args.typ == "scaleway:loadbalancers/ip:Ip":
             zone = str(state.get("zone", "fr-par-1"))
             resource_id = f"{zone}/{args.name}-id"
-            state.setdefault("ipAddress", "51.159.0.20")
+            state.setdefault("ipAddress", "203.0.113.20")
         elif args.typ == "scaleway:registry/namespace:Namespace":
             region = str(state.get("region", "fr-par"))
             namespace_name = str(state.get("name", args.name))

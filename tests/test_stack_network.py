@@ -202,7 +202,23 @@ def test_validate_network_config_accepts_valid_configs(
         ("staging", NetworkStackConfig(bastion_port=0), "bastion_port"),
         ("staging", NetworkStackConfig(bastion_port=-1), "bastion_port"),
         ("staging", NetworkStackConfig(bastion_port=65536), "bastion_port"),
+        ("staging", NetworkStackConfig(bastion_enabled=cast(Any, "true")), "bastion_enabled"),
         ("staging", NetworkStackConfig(bastion_port=cast(Any, True)), "bastion_port"),
+        (
+            "staging",
+            NetworkStackConfig(bastion_allowed_ips=["203.0.113.10"]),
+            "CIDR IPv4/IPv6 strict invalide",
+        ),
+        (
+            "staging",
+            NetworkStackConfig(bastion_allowed_ips=[""]),
+            "CIDR IPv4/IPv6 strict invalide",
+        ),
+        (
+            "staging",
+            NetworkStackConfig(bastion_allowed_ips=[" 203.0.113.10/32 "]),
+            "CIDR IPv4/IPv6 strict invalide",
+        ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=["203.0.113.10/24"]),
@@ -459,9 +475,9 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         assert resolved_data["private_subnet_cidr"] == expected_cidr
         assert resolved_data["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
         assert resolved_data["pgw_network_id"] == f"fr-par-1/pgw-net-documentia-{env}-id"
-        assert resolved_data["pgw_public_ip"] == "51.159.0.10"
+        assert resolved_data["pgw_public_ip"] == "198.51.100.10"
         assert resolved_data["lb_reserved_ip_id"] == f"fr-par-1/lb-ip-documentia-{env}-id"
-        assert resolved_data["lb_public_ip"] == "51.159.0.20"
+        assert resolved_data["lb_public_ip"] == "203.0.113.20"
         assert (
             resolved_data["cockpit_loki_url"]
             == "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
@@ -582,9 +598,9 @@ def test_get_network_stack_output_and_secrets_share_single_stack_reference() -> 
         "private_subnet_cidr": "172.16.4.0/22",
         "pgw_id": "fr-par-1/pgw-123",
         "pgw_network_id": "fr-par-1/pgw-net-123",
-        "pgw_public_ip": "51.159.0.10",
+        "pgw_public_ip": "198.51.100.10",
         "lb_reserved_ip_id": "fr-par-1/lb-ip-123",
-        "lb_public_ip": "51.159.0.20",
+        "lb_public_ip": "203.0.113.20",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
     }
     expected_secrets: NetworkStackSecrets = {

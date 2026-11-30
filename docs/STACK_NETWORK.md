@@ -163,6 +163,8 @@ pulumi -C stacks/network stack select prod --create
 pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' '<AUTHORIZED_IP_OR_VPN_CIDR>/32'
 ```
 
+> **Git Hygiene Note:** `pulumi config set` writes directly to `stacks/network/Pulumi.prod.yaml` locally. Only commit static organizational/VPN CIDRs — **never** commit personal operator home IPs to Git (revert or keep local changes unstaged after applying).
+
 ### 5.3 Deployment & Live Stage Gate Smoke-Test Checklist
 
 ```bash
