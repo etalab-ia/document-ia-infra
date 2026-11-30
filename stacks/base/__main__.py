@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 
 import pulumi
 import pulumiverse_scaleway as scaleway
@@ -21,10 +23,14 @@ _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("192.168.0.0/16"),
 )
 
-_EPHEMERAL_PORT_LOW = 1024
+# Linux ephemeral port range (net.ipv4.ip_local_port_range = 32768..60999, IANA 49152..65535).
+# Excludes internal service ports (PG 5432, Redis 6379, Kubelet 10250, NodePorts 30000-32767).
+_EPHEMERAL_PORT_LOW = 32768
 _EPHEMERAL_PORT_HIGH = 65535
 _POSTGRES_PORT = 5432
 _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 30
+_MAX_COCKPIT_LOGS_RETENTION_DAYS = 1825
+_BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(BaseStackOutput.__annotations__)
 
 
@@ -34,8 +40,25 @@ class BaseStackConfig:
 
     analytics_subnet_cidr: str
     analytics_db_private_ip: str
-    boundary_subnet_cidrs: dict[str, str]
+    boundary_subnet_cidrs: Mapping[str, str]
     cockpit_logs_retention_days: int = _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS
+
+
+class BaseStackResources(TypedDict):
+    """Ressources Pulumi et contrat exporté retournés par `build_base_stack`."""
+
+    vpc: scaleway.network.Vpc
+    vpc_acl: scaleway.network.Acl
+    vpc_acl_ipv6: scaleway.network.Acl
+    grafana: pulumi.Output[scaleway.observability.GetGrafanaResult]
+    logs_source: scaleway.observability.Source
+    registry: scaleway.registry.Namespace
+    ci_app: scaleway.iam.Application
+    ci_policy: scaleway.iam.Policy
+    ci_api_key: scaleway.iam.ApiKey
+    ci_secret: scaleway.secrets.Secret
+    ci_secret_version: scaleway.secrets.Version
+    stack_data: dict[str, Any]
 
 
 def load_base_config(config: pulumi.Config) -> BaseStackConfig:
@@ -97,10 +120,16 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
             f"analytics_db_private_ip ({db_ip}) n'appartient pas à "
             f"analytics_subnet_cidr ({analytics_net})."
         )
-    if db_ip in (analytics_net.network_address, analytics_net.broadcast_address):
+    reserved_ips = {
+        analytics_net.network_address,
+        analytics_net.network_address + 1,
+        analytics_net.broadcast_address - 1,
+        analytics_net.broadcast_address,
+    }
+    if db_ip in reserved_ips:
         raise ValueError(
-            f"analytics_db_private_ip ({db_ip}) ne peut pas être l'adresse réseau "
-            f"ou broadcast de {analytics_net}."
+            f"analytics_db_private_ip ({db_ip}) correspond à une adresse réservée "
+            f"(réseau, gateway vRouter, système ou broadcast) de {analytics_net}."
         )
 
     if not cfg.boundary_subnet_cidrs:
@@ -110,8 +139,11 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
         ("analytics_subnet_cidr", analytics_net),
     ]
     for boundary_name, boundary_cidr in cfg.boundary_subnet_cidrs.items():
-        if not boundary_name.strip():
-            raise ValueError("Un nom d'environnement dans boundary_subnet_cidrs est vide.")
+        if not _BOUNDARY_NAME_RE.fullmatch(boundary_name):
+            raise ValueError(
+                f"Nom d'environnement invalide dans boundary_subnet_cidrs : {boundary_name!r} "
+                "(attendu : slug minuscule [a-z0-9-], 1 à 32 caractères)."
+            )
         boundary_net = _parse_private_ipv4_network(
             boundary_cidr,
             f"boundary_subnet_cidrs[{boundary_name!r}]",
@@ -129,10 +161,11 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
         isinstance(cfg.cockpit_logs_retention_days, bool)
         or not isinstance(cfg.cockpit_logs_retention_days, int)
         or cfg.cockpit_logs_retention_days < 1
+        or cfg.cockpit_logs_retention_days > _MAX_COCKPIT_LOGS_RETENTION_DAYS
     ):
         raise ValueError(
-            "cockpit_logs_retention_days doit être un entier supérieur ou égal à 1 "
-            f"(reçu : {cfg.cockpit_logs_retention_days!r})."
+            "cockpit_logs_retention_days doit être un entier compris entre 1 et "
+            f"{_MAX_COCKPIT_LOGS_RETENTION_DAYS} (reçu : {cfg.cockpit_logs_retention_days!r})."
         )
 
 
@@ -179,18 +212,25 @@ def build_vpc_acl_rules(cfg: BaseStackConfig) -> list[scaleway.network.AclRuleAr
     return rules
 
 
-def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
+def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResources:
     """Construit la stack Layer 0 `base` (`env=shared`) et exporte `stack_data` non sensible."""
+    if ctx.env != "shared":
+        raise ValueError(
+            "La stack Layer 0 `base` est un singleton devant être déployé avec env='shared' "
+            f"(reçu : {ctx.env!r})."
+        )
+
     validate_ipam_config(cfg)
     project_id = ctx.require_project_id()
 
     vpc = scaleway.network.Vpc(
         ctx.resource_name("vpc"),
         name=ctx.resource_name("vpc"),
-        enable_routing=True,
+        enable_transitivity=False,
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),
+        opts=ctx.protect_options(protect=True),
     )
 
     vpc_acl = scaleway.network.Acl(
@@ -200,6 +240,17 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         is_ipv6=False,
         default_policy="drop",
         rules=build_vpc_acl_rules(cfg),
+        opts=ctx.protect_options(protect=True),
+    )
+
+    vpc_acl_ipv6 = scaleway.network.Acl(
+        ctx.resource_name("vpc-acl-ipv6"),
+        vpc_id=vpc.id,
+        region=ctx.region,
+        is_ipv6=True,
+        default_policy="drop",
+        rules=[],
+        opts=ctx.protect_options(protect=True),
     )
 
     grafana = scaleway.observability.get_grafana_output(project_id=project_id)
@@ -211,6 +262,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         project_id=project_id,
         region=ctx.region,
         retention_days=cfg.cockpit_logs_retention_days,
+        opts=ctx.protect_options(protect=True),
     )
 
     registry = scaleway.registry.Namespace(
@@ -220,6 +272,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         project_id=project_id,
         region=ctx.region,
         description="Private Container Registry for Document IA images",
+        opts=ctx.protect_options(protect=True),
     )
 
     ci_app = scaleway.iam.Application(
@@ -227,12 +280,17 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         name="docia-ci-registry",
         description="GitHub Actions CI application for Document IA Container Registry",
         tags=ctx.default_tags(),
+        opts=ctx.protect_options(protect=True),
     )
 
     ci_policy = scaleway.iam.Policy(
         "docia-ci-registry-policy",
         name="docia-ci-registry-policy",
         application_id=ci_app.id,
+        description=(
+            "Project-scoped Container Registry full access strictly reserved for GitHub Actions "
+            "CI push (never reuse as Kubernetes imagePullSecret)"
+        ),
         rules=[
             scaleway.iam.PolicyRuleArgs(
                 project_ids=[project_id],
@@ -240,13 +298,18 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
             )
         ],
         tags=ctx.default_tags(),
+        opts=ctx.protect_options(protect=True),
     )
 
     ci_api_key = scaleway.iam.ApiKey(
         "docia-ci-registry-api-key",
         application_id=ci_app.id,
         default_project_id=project_id,
-        description="CI API key for pushing and pulling Document IA container images",
+        description=(
+            "GitHub Actions CI push API key for Document IA Container Registry "
+            "(never reuse as Kubernetes imagePullSecret; clusters use dedicated "
+            "ContainerRegistryReadOnly credentials)"
+        ),
     )
 
     ci_secret = scaleway.secrets.Secret(
@@ -255,6 +318,10 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         path="/docia/shared",
         type="key_value",
         protected=True,
+        description=(
+            "GitHub Actions CI Container Registry push credentials "
+            "(never reuse as Kubernetes imagePullSecret)"
+        ),
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),
@@ -276,8 +343,9 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
         ctx.resource_name("ci-registry-credentials-v1"),
         secret_id=ci_secret.id,
         region=ctx.region,
+        description="Initial CI Container Registry push credentials JSON payload",
         data=ci_secret_payload,
-        opts=pulumi.ResourceOptions(depends_on=[ci_policy]),
+        opts=pulumi.ResourceOptions(depends_on=[ci_policy, registry]),
     )
 
     stack_data: dict[str, Any] = {
@@ -303,6 +371,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> dict[str, Any]:
     return {
         "vpc": vpc,
         "vpc_acl": vpc_acl,
+        "vpc_acl_ipv6": vpc_acl_ipv6,
         "grafana": grafana,
         "logs_source": logs_source,
         "registry": registry,
