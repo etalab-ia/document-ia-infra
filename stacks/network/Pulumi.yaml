@@ -1,0 +1,8 @@
+name: network
+description: Layer 1A Document IA — Private Network isole, Public Gateway (NAT + Bastion SSH), IP Load Balancer reservee et token Cockpit write-only
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

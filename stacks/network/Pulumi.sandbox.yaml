@@ -1,0 +1,4 @@
+config:
+  network:gateway_type: "VPC-GW-S"
+  network:bastion_enabled: "true"
+  network:bastion_port: "61000"

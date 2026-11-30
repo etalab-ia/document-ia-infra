@@ -1,0 +1,9 @@
+config:
+  network:gateway_type: "VPC-GW-M"
+  network:bastion_enabled: "true"
+  network:bastion_port: "61000"
+  # Garde-fou fail-closed (ADR-008) : en production avec bastion_enabled=true,
+  # network:bastion_allowed_ips est OBLIGATOIRE (CIDRs stricts, sans 0.0.0.0/0 ni ::/0)
+  # et est volontairement omis de Git pour ne pas commiter d'IPs personnelles.
+  # Configurer avant deploiement via :
+  #   pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' '<IP>/32'

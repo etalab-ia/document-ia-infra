@@ -186,6 +186,18 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             )
             state.setdefault("url", f"https://{source_type}.cockpit.{region}.scw.cloud")
             state.setdefault("synchronizedWithGrafana", True)
+        elif args.typ == "scaleway:observability/token:Token":
+            region = str(state.get("region", "fr-par"))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("secretKey", f"mock-cockpit-token-{args.name}")
+        elif args.typ == "scaleway:network/publicGatewayIp:PublicGatewayIp":
+            zone = str(state.get("zone", "fr-par-1"))
+            resource_id = f"{zone}/{args.name}-id"
+            state.setdefault("address", "51.159.0.10")
+        elif args.typ == "scaleway:loadbalancers/ip:Ip":
+            zone = str(state.get("zone", "fr-par-1"))
+            resource_id = f"{zone}/{args.name}-id"
+            state.setdefault("ipAddress", "51.159.0.20")
         elif args.typ == "scaleway:registry/namespace:Namespace":
             region = str(state.get("region", "fr-par"))
             namespace_name = str(state.get("name", args.name))
