@@ -41,6 +41,11 @@ ANALYTICS_DB_ADMIN_USER = "docia_analytics_admin"
 
 _NODE_TYPE_RE = re.compile(r"^DB-(DEV|PRO2|GP|PLAY2)-[A-Z0-9]+$")
 _ENV_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
 _ALLOWED_VOLUME_TYPES: frozenset[str] = frozenset({"bssd", "lssd", "sbs_5k", "sbs_15k"})
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(AnalyticsStackOutput.__annotations__)
 _EXPECTED_SECRET_KEYS: frozenset[str] = frozenset(AnalyticsStackSecrets.__annotations__)
@@ -149,9 +154,10 @@ def validate_analytics_config(ctx: InfraContext, cfg: AnalyticsStackConfig) -> N
             f"{_MAX_VOLUME_SIZE_GB} (reçu : {cfg.volume_size_in_gb!r})."
         )
 
-    if not isinstance(cfg.encryption_at_rest, bool):
+    if not isinstance(cfg.encryption_at_rest, bool) or not cfg.encryption_at_rest:
         raise ValueError(
-            f"encryption_at_rest doit être un booléen (reçu : {cfg.encryption_at_rest!r})."
+            "encryption_at_rest doit être activé (True) pour la base PostgreSQL analytics "
+            f"(reçu : {cfg.encryption_at_rest!r})."
         )
 
     if (
@@ -216,6 +222,10 @@ def _extract_private_network_ip(
             f"Adresse IPv4 privée invalide sur l'instance PostgreSQL analytics : "
             f"{private_network.ip!r}."
         ) from exc
+    if not any(ipv4 in rfc1918 for rfc1918 in _RFC1918_NETWORKS):
+        raise ValueError(
+            f"L'adresse IP de l'instance PostgreSQL analytics doit être privée (RFC 1918) : {ipv4}."
+        )
     return str(ipv4)
 
 
@@ -233,6 +243,7 @@ def _extract_private_network_port(
 
 def _build_vpc_ipv4_acl_rules(
     analytics_db_ip: str,
+    analytics_db_port: int,
     boundary_subnet_cidrs: Mapping[str, str],
 ) -> list[scaleway.network.AclRuleArgs]:
     """Construit la paire de règles VPC ACL stateless (/32) par boundary trié."""
@@ -245,23 +256,23 @@ def _build_vpc_ipv4_acl_rules(
                 source=boundary_cidr,
                 destination=target_cidr,
                 protocol="TCP",
-                dst_port_low=_DEFAULT_DB_PORT,
-                dst_port_high=_DEFAULT_DB_PORT,
+                dst_port_low=analytics_db_port,
+                dst_port_high=analytics_db_port,
                 action="accept",
-                description=f"Allow {boundary_name} to analytics PG {_DEFAULT_DB_PORT}",
+                description=f"Allow {boundary_name} to analytics PG {analytics_db_port}",
             )
         )
         rules.append(
             scaleway.network.AclRuleArgs(
                 source=target_cidr,
-                src_port_low=_DEFAULT_DB_PORT,
-                src_port_high=_DEFAULT_DB_PORT,
+                src_port_low=analytics_db_port,
+                src_port_high=analytics_db_port,
                 destination=boundary_cidr,
                 dst_port_low=_EPHEMERAL_PORT_LOW,
                 dst_port_high=_EPHEMERAL_PORT_HIGH,
                 protocol="TCP",
                 action="accept",
-                description=f"Allow analytics PG {_DEFAULT_DB_PORT} return to {boundary_name}",
+                description=f"Allow analytics PG {analytics_db_port} return to {boundary_name}",
             )
         )
     return rules
@@ -343,8 +354,8 @@ def build_analytics_stack(
     analytics_db_ip = pg_instance.private_network.apply(_extract_private_network_ip)
     analytics_db_port = pg_instance.private_network.apply(_extract_private_network_port)
 
-    ipv4_rules = pulumi.Output.all(analytics_db_ip, boundary_subnet_cidrs).apply(
-        lambda values: _build_vpc_ipv4_acl_rules(values[0], values[1])
+    ipv4_rules = pulumi.Output.all(analytics_db_ip, analytics_db_port, boundary_subnet_cidrs).apply(
+        lambda values: _build_vpc_ipv4_acl_rules(values[0], values[1], values[2])
     )
 
     vpc_acl_ipv4 = scaleway.network.Acl(

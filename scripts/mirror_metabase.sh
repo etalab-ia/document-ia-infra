@@ -37,7 +37,7 @@ if [ -z "$REGISTRY_ENDPOINT" ]; then
   exit 1
 fi
 
-if ! [[ "$REGISTRY_ENDPOINT" =~ ^[a-z0-9.-]+/[a-z0-9._-]+$ ]]; then
+if ! [[ "$REGISTRY_ENDPOINT" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]/[a-z0-9][a-z0-9._-]*$ ]] || [[ "$REGISTRY_ENDPOINT" == *".."* ]]; then
   echo "❌ Format de registry_endpoint invalide : '${REGISTRY_ENDPOINT}'." >&2
   exit 1
 fi
@@ -84,4 +84,4 @@ pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" config set --stack shared 
 pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" config set --stack shared \
   postgres_analytics:metabase_image_digest "$DIGEST"
 
-echo "✅ Image Metabase ${VERSION} miroirtée avec succès : ${REGISTRY_ENDPOINT}/metabase@${DIGEST}"
+echo "✅ Image Metabase ${VERSION} miroirée avec succès : ${REGISTRY_ENDPOINT}/metabase@${DIGEST}"

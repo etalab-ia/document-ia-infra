@@ -23,7 +23,7 @@ stack-init: ## Crée ou sélectionne la stack Pulumi (stack=$(stack), env=$(env)
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
-	@bash scripts/with_analytics_tunnel.sh preview $(env)
+	@bash scripts/with_analytics_tunnel.sh preview "$(env)"
 else
 	@echo "--> Preview stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -32,7 +32,7 @@ endif
 
 up: ## Déploie stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
-	@bash scripts/with_analytics_tunnel.sh up $(env)
+	@bash scripts/with_analytics_tunnel.sh up "$(env)"
 else
 	@echo "--> Deploy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -41,7 +41,7 @@ endif
 
 refresh: ## Synchronise l'état Pulumi avec les ressources réelles (contrôle de drift)
 ifeq ($(stack),postgres_analytics)
-	@bash scripts/with_analytics_tunnel.sh refresh $(env)
+	@bash scripts/with_analytics_tunnel.sh refresh "$(env)"
 else
 	@echo "--> Refresh stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env)
@@ -50,7 +50,7 @@ endif
 
 destroy: ## Détruit les ressources de stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
-	@bash scripts/with_analytics_tunnel.sh destroy $(env)
+	@bash scripts/with_analytics_tunnel.sh destroy "$(env)"
 else
 	@echo "--> Destroy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) destroy --stack $(env)

@@ -5,7 +5,7 @@ import os
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pulumi
 import pytest
@@ -142,6 +142,7 @@ def test_validate_analytics_config_rejects_non_shared_env(bad_env: str) -> None:
         ({"backup_schedule_retention": 29}, "backup_schedule_retention"),
         ({"backup_schedule_retention": 366}, "backup_schedule_retention"),
         ({"backup_schedule_retention": False}, "backup_schedule_retention"),
+        ({"encryption_at_rest": False}, "encryption_at_rest"),
     ],
 )
 def test_validate_analytics_config_rejects_invalid_values(
@@ -285,6 +286,17 @@ def test_build_analytics_stack_nominal() -> None:
         assert acl_v6.inputs["defaultPolicy"] == "drop"
         assert acl_v6.inputs["rules"] == []
 
+        # 5b. Protection anti-destruction (protect=True) sur les ressources critiques
+        for protected_key in (
+            "private_network",
+            "admin_password",
+            "pg_instance",
+            "pg_database",
+            "vpc_acl_ipv4",
+            "vpc_acl_ipv6",
+        ):
+            assert getattr(resources[protected_key], "_protect", None) is True, protected_key
+
         # 6. Contrats d'outputs + séparation secrets
         assert set(data_out.keys()) == set(AnalyticsStackOutput.__annotations__)
         assert data_out["analytics_db_private_host"] == "172.16.0.10"
@@ -339,6 +351,70 @@ def test_build_analytics_stack_rejects_invalid_private_ip() -> None:
 
     with pytest.raises(ValueError, match="Adresse IPv4 privée invalide"):
         run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+
+
+def test_build_analytics_stack_rejects_public_ip() -> None:
+    def _public_ip_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
+        state = dict(args.inputs or {})
+        state["privateNetwork"] = {
+            "pnId": "fr-par/pn-id",
+            "enableIpam": True,
+            "ip": "198.51.100.10",
+            "port": 5432,
+        }
+        return f"fr-par/{args.name}-id", state
+
+    mocks = DocumentIAMocks(
+        resource_handlers={"scaleway:databases/instance:Instance": _public_ip_pg},
+    )
+
+    def _run() -> None:
+        build_analytics_stack(
+            _analytics_ctx(),
+            AnalyticsStackConfig(),
+            pulumi.Output.from_input(_mock_base_output()),
+        )
+
+    with pytest.raises(ValueError, match=r"doit être privée \(RFC 1918\)"):
+        run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+
+
+def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
+    def _custom_port_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
+        state = dict(args.inputs or {})
+        state["privateNetwork"] = {
+            "pnId": "fr-par/pn-id",
+            "enableIpam": True,
+            "ip": "172.16.0.10",
+            "port": 15432,
+        }
+        return f"fr-par/{args.name}-id", state
+
+    mocks = DocumentIAMocks(
+        resource_handlers={"scaleway:databases/instance:Instance": _custom_port_pg},
+    )
+
+    async def _run() -> None:
+        resources = build_analytics_stack(
+            _analytics_ctx(),
+            AnalyticsStackConfig(),
+            pulumi.Output.from_input(_mock_base_output()),
+        )
+        data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+        await resolve_output(resources["vpc_acl_ipv4"].id)
+        assert data_out["analytics_db_port"] == 15432
+
+        acl_v4 = mocks.find_resource("vpc-acl-documentia-shared")
+        assert acl_v4 is not None
+        rules = acl_v4.inputs["rules"]
+        assert len(rules) == 6
+        for idx in range(0, 6, 2):
+            assert rules[idx]["dstPortLow"] == 15432
+            assert rules[idx]["dstPortHigh"] == 15432
+            assert rules[idx + 1]["srcPortLow"] == 15432
+            assert rules[idx + 1]["srcPortHigh"] == 15432
+
+    run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
 
 
 # ===========================================================================
@@ -625,6 +701,11 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert data_out["metabase_cname_target"] == expected_domain
         assert data_out["metabase_url"] == f"https://{expected_domain}"
 
+        # 7b. Protection anti-destruction sur les 5 schémas SQL et metabase_encryption_key
+        for schema_name, schema_res in resources["schemas"].items():
+            assert getattr(schema_res, "_protect", None) is True, schema_name
+        assert getattr(resources["metabase_encryption_key"], "_protect", None) is True
+
         # 8. Contrats d'outputs & secrets
         assert set(data_out.keys()) == set(PostgresAnalyticsStackOutput.__annotations__)
         assert data_out["dbt_schemas"] == {"dev": "dbt_dev", "prod": "dbt_prod"}
@@ -740,6 +821,33 @@ def test_build_postgres_analytics_rejects_boundary_drift() -> None:
         )
 
     with pytest.raises(ValueError, match="Incohérence entre base.boundary_subnet_cidrs"):
+        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "-evil.scw.cloud/registry-documentia-shared",
+        "rg..fr-par.scw.cloud/registry-documentia-shared",
+        ".rg.fr-par.scw.cloud/ns",
+        "rg.fr-par.scw.cloud/ns/extra",
+    ],
+)
+def test_build_postgres_analytics_rejects_malformed_registry_endpoint(bad_endpoint: str) -> None:
+    mocks = DocumentIAMocks()
+    broken_base = dict(_mock_base_output())
+    broken_base["registry_endpoint"] = bad_endpoint
+
+    def _run() -> None:
+        build_postgres_analytics_stack(
+            _pg_analytics_ctx(),
+            _valid_pg_analytics_cfg(),
+            pulumi.Output.from_input(cast(BaseStackOutput, broken_base)),
+            pulumi.Output.from_input(_mock_analytics_output()),
+            pulumi.Output.secret(_mock_analytics_secrets()),
+        )
+
+    with pytest.raises(ValueError, match="Endpoint de registry Scaleway invalide"):
         run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
@@ -1001,3 +1109,60 @@ done
     pulumi_calls = pulumi_log.read_text(encoding="utf-8")
     assert "postgres_analytics:metabase_version v0.54.5" in pulumi_calls
     assert f"postgres_analytics:metabase_image_digest {_OTHER_DIGEST}" in pulumi_calls
+
+
+def test_with_analytics_tunnel_rejects_leading_zero_port(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pulumi", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(bin_dir / "ssh", "#!/usr/bin/env bash\nexit 99\n")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env["ANALYTICS_TUNNEL_PORT"] = "05432"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_analytics_tunnel.sh"), "preview", "shared"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Port TCP invalide" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "-evil.scw.cloud/ns",
+        "rg..fr-par.scw.cloud/ns",
+    ],
+)
+def test_mirror_metabase_rejects_malformed_registry_endpoint(
+    tmp_path: Path,
+    bad_endpoint: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    payload = json.dumps({"stack_data": {"registry_endpoint": bad_endpoint}})
+    _write_executable(
+        bin_dir / "pulumi",
+        f"#!/usr/bin/env bash\necho '{payload}'\n",
+    )
+    _write_executable(bin_dir / "skopeo", "#!/usr/bin/env bash\nexit 99\n")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["SCW_SECRET_KEY"] = "unit-test-secret"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "mirror_metabase.sh"), "v0.54.5"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Format de registry_endpoint invalide" in res.stderr

@@ -53,6 +53,7 @@ _SQL_IDENT_ENV_RE = re.compile(r"^[a-z][a-z0-9_]{0,20}$")
 _METABASE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FQDN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_REGISTRY_ENDPOINT_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]/[a-z0-9][a-z0-9._-]*$")
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(PostgresAnalyticsStackOutput.__annotations__)
 _EXPECTED_SECRET_KEYS: frozenset[str] = frozenset(PostgresAnalyticsStackSecrets.__annotations__)
 
@@ -80,6 +81,7 @@ class PostgresAnalyticsStackResources(TypedDict):
     grants: list[postgresql.Grant]
     default_privileges: list[postgresql.DefaultPrivileges]
     metabase_namespace: scaleway.containers.Namespace
+    metabase_encryption_key: random.RandomPassword
     metabase_container: scaleway.containers.Container
     metabase_domain: scaleway.containers.Domain | None
     stack_data: dict[str, Any]
@@ -292,7 +294,9 @@ def _verify_and_build_metabase_image(
             f"{guidance}"
         )
 
-    clean_endpoint = registry_endpoint.rstrip("/")
+    clean_endpoint = registry_endpoint.strip().rstrip("/")
+    if not _REGISTRY_ENDPOINT_RE.fullmatch(clean_endpoint) or ".." in clean_endpoint:
+        raise ValueError(f"Endpoint de registry Scaleway invalide : {registry_endpoint!r}.")
     registry_image = f"{clean_endpoint}/{_METABASE_IMAGE_NAME}@{expected_digest}"
     if not registry_image.startswith(f"{clean_endpoint}/") or "@sha256:" not in registry_image:
         raise ValueError(f"Référence d'image registry invalide : {registry_image!r}.")
@@ -753,6 +757,7 @@ def build_postgres_analytics_stack(
         ctx.resource_name("metabase-encryption-key"),
         length=32,
         special=False,
+        opts=ctx.protect_options(protect=True),
     )
 
     metabase_depends_on: list[pulumi.Resource] = [
@@ -851,6 +856,7 @@ def build_postgres_analytics_stack(
         "grants": grants,
         "default_privileges": default_privileges,
         "metabase_namespace": metabase_namespace,
+        "metabase_encryption_key": metabase_encryption_key,
         "metabase_container": metabase_container,
         "metabase_domain": metabase_domain,
         "stack_data": stack_data,

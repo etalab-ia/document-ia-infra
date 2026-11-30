@@ -54,7 +54,7 @@ validate_ipv4() {
 validate_port() {
   local port="$1"
   local label="$2"
-  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+  if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
     echo "❌ Port TCP invalide pour ${label} : '${port}' (entier 1..65535 attendu)." >&2
     return 1
   fi
@@ -137,7 +137,9 @@ cleanup() {
   fi
   rm -rf "$SOCK_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"
 ssh -M -S "$CTL_SOCK" -f -N \
