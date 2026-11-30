@@ -37,12 +37,13 @@ if [ -z "$REGISTRY_ENDPOINT" ]; then
   exit 1
 fi
 
-if ! [[ "$REGISTRY_ENDPOINT" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]/[a-z0-9][a-z0-9._-]*$ ]] || [[ "$REGISTRY_ENDPOINT" == *".."* ]]; then
+if ! [[ "$REGISTRY_ENDPOINT" =~ ^rg\.[a-z0-9-]+\.scw\.cloud/[a-z0-9][a-z0-9._-]*$ ]] || [[ "$REGISTRY_ENDPOINT" == *".."* ]]; then
   echo "❌ Format de registry_endpoint invalide : '${REGISTRY_ENDPOINT}'." >&2
   exit 1
 fi
 
 REGISTRY_HOST="${REGISTRY_ENDPOINT%%/*}"
+umask 077
 TMP_DIR="$(mktemp -d /tmp/docia-mirror.XXXXXX)"
 chmod 700 "$TMP_DIR"
 AUTH_FILE="${TMP_DIR}/auth.json"
@@ -51,10 +52,11 @@ DIGEST_FILE="${TMP_DIR}/digest.txt"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Générer auth.json sans exposer SCW_SECRET_KEY dans les arguments de processus (ps)
-umask 077
 jq -n --arg host "$REGISTRY_HOST" \
   '{auths: {($host): {auth: ("nologin:" + env.SCW_SECRET_KEY | @base64)}}}' \
   > "$AUTH_FILE"
@@ -77,6 +79,9 @@ if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "❌ Digest SHA-256 invalide produit par skopeo : '${DIGEST}'." >&2
   exit 1
 fi
+
+echo "--> Sélection/création de la stack postgres_analytics (shared)"
+pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" stack select shared --create
 
 echo "--> Mise à jour de stacks/postgres_analytics/Pulumi.shared.yaml (${VERSION} @ ${DIGEST})"
 pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" config set --stack shared \

@@ -10,18 +10,19 @@ Layer 1B is intentionally split into **two singleton stacks** (`env="shared"` st
 
 1. **`stacks/analytics` (`env=shared`, 100% Scaleway cloud-native, zero SSH)**:
    - Private Network `pn-analytics-documentia-shared` (`172.16.0.0/24`) inside `vpc-documentia-shared`.
-   - Managed PostgreSQL 16 `pg-analytics-documentia-shared` (`enable_ipam=True`, zero public IP / zero Load Balancer endpoint, Block SSD `bssd` with `encryption_at_rest=True`, 30-day same-region backups in `fr-par`, `protect=True`).
+   - Managed PostgreSQL 16 `pg-analytics-documentia-shared` (`enable_ipam=True`, zero public IP / zero Load Balancer endpoint, Scaleway Block Storage `sbs_5k` with `encryption_at_rest=True`, 30-day same-region backups in `fr-par`, `protect=True`).
    - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`) + database `docia_analytics` (`protect=True`).
    - Dual-stack **VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, `protect=True`) on `vpc-documentia-shared`:
-     - **IPv4** (`vpc-acl-documentia-shared`): dynamically pinned to the IPAM-allocated `/32` private IP of `pg-analytics-documentia-shared`, with 6 stateless rules (forward `:5432` + return Linux ephemeral ports `32768–65535`) for `staging`, `sandbox`, and `prod`.
+     - **IPv4** (`vpc-acl-documentia-shared`): dynamically pinned to the IPAM-allocated `/32` private IP of `pg-analytics-documentia-shared`, with 6 stateless rules (forward `:5432` + return Linux ephemeral ports `32768–65535`) for `staging`, `sandbox`, and `prod` (each boundary CIDR validated as RFC 1918).
      - **IPv6** (`vpc-acl-ipv6-documentia-shared`): `default_policy="drop"`, `rules=[]`.
    - **Security invariant (ADR-009)**: `stacks/analytics` **MUST** be deployed before `stacks/data`, `stacks/cluster`, and `stacks/apps`.
 
 2. **`stacks/postgres_analytics` (`env=shared`, executed through `scripts/with_analytics_tunnel.sh`)**:
    - Connects to `docia_analytics` over TLS (`sslmode="require"`, `superuser=False`) via the `staging` Public Gateway SSH Bastion (`127.0.0.1:15432 -> <analytics_db_ip>:5432`) or directly in intra-VPC CI (`ANALYTICS_DIRECT_CONNECT=1`).
+   - Explicitly revokes default `PUBLIC` pseudo-role privileges (`privileges=[]`) on both database `docia_analytics` and schema `public`.
    - Provisions 5 isolated schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, `protect=True`) alongside built-in `public`.
-   - Provisions 5 least-privilege login roles (`docia_staging_analytics`, `docia_sandbox_analytics`, `docia_prod_analytics`, `dbt`, `metabase`), PostgreSQL 16 `GrantRole` memberships for `ALTER DEFAULT PRIVILEGES`, and strict `Grant` / `DefaultPrivileges`.
-   - Verifies that the configured Metabase version tag and immutable `@sha256:` digest exist in `registry-documentia-shared` (`scaleway.registry.get_image_output` + `get_image_tag_output`), then deploys **Metabase BI** as a Scaleway Serverless Container (`min_scale=1`, `max_scale=1`, attached to `pn-analytics-documentia-shared`, forced HTTPS redirect) with optional custom domain (`scaleway.containers.Domain`).
+   - Provisions 5 least-privilege login roles (`docia_staging_analytics`, `docia_sandbox_analytics`, `docia_prod_analytics`, `dbt`, `metabase`), PostgreSQL 16 `GrantRole` memberships for `ALTER DEFAULT PRIVILEGES`, and strict explicit `Grant` / `DefaultPrivileges`.
+   - Verifies that the configured Metabase version tag (in `"ready"` status) and immutable `@sha256:` digest exist in `registry-documentia-shared` (`scaleway.registry.get_image_output` + `get_image_tag_output`), then deploys **Metabase BI** as a Scaleway Serverless Container (`image`, `min_scale=1`, `max_scale=1`, `memory_limit_bytes`, attached to `pn-analytics-documentia-shared`, `https_connections_only=True`, `MB_DB_CONNECTION_URI` enforcing `sslmode=require`) with optional custom domain (`scaleway.containers.Domain`).
 
 ```mermaid
 flowchart TD
@@ -30,7 +31,7 @@ flowchart TD
 
     subgraph S1["Stack 1: stacks/analytics (env=shared — 0 SSH)"]
         PN["PrivateNetwork<br/>pn-analytics-documentia-shared<br/>172.16.0.0/24"]
-        PG["PostgreSQL 16 (RDB)<br/>pg-analytics-documentia-shared<br/>enable_ipam=True, bssd, encryption_at_rest=True<br/>backup 30d fr-par, protect=True"]
+        PG["PostgreSQL 16 (RDB)<br/>pg-analytics-documentia-shared<br/>enable_ipam=True, sbs_5k, encryption_at_rest=True<br/>backup 30d fr-par, protect=True"]
         PG_ACL["databases.Acl<br/>acl_rules=[]"]
         PG_DB["databases.Database<br/>docia_analytics"]
         VPC4["network.Acl IPv4 (drop, protect=True)<br/>6 rules pinned to &lt;db_ip&gt;/32<br/>fwd :5432 / ret 32768-65535"]
@@ -48,9 +49,9 @@ flowchart TD
     subgraph S2["Stack 2: stacks/postgres_analytics (env=shared — SSH Tunnel)"]
         PG_PROV["postgresql.Provider<br/>127.0.0.1:15432 / direct<br/>sslmode=require, superuser=False"]
         SCHEMAS["Schemas (protect=True)<br/>data_staging, data_sandbox, data_prod<br/>dbt_dev, dbt_prod"]
-        RBAC["Roles + GrantRole + Grants + DefaultPrivileges<br/>docia_&lt;env&gt;_analytics | dbt | metabase"]
-        REG["Verify Registry Image + Digest<br/>registry-documentia-shared/metabase@sha256:..."]
-        MB["Serverless Container<br/>metabase-documentia-shared<br/>min=1, max=1, port=3000, HTTPS redirected"]
+        RBAC["PUBLIC revocations + Roles + GrantRole + Grants + DefaultPrivileges<br/>docia_&lt;env&gt;_analytics | dbt | metabase"]
+        REG["Verify Registry Image + Ready Tag + Digest<br/>registry-documentia-shared/metabase@sha256:..."]
+        MB["Serverless Container<br/>metabase-documentia-shared<br/>min=1, max=1, port=3000, https_connections_only=True, TLS JDBC"]
         DOM["containers.Domain (optional)<br/>if metabase_custom_domain is set"]
         PG_PROV --> SCHEMAS
         PG_PROV --> RBAC
@@ -87,11 +88,11 @@ flowchart TD
 ### 2.1 100% Private PostgreSQL 16 (`enable_ipam=True`)
 - **Zero public endpoint**: `scaleway.databases.Instance` is configured exclusively with `private_network=InstancePrivateNetworkArgs(pn_id=..., enable_ipam=True)` and **no `load_balancer` block** (and never a static `ip_net`). Scaleway IPAM allocates a private IP in `172.16.0.0/24`, registers VPC cross-PN routing, and publishes `.internal` DNS.
 - **Defense-in-depth empty ACL**: `scaleway.databases.Acl(acl_rules=[])` ensures zero public IP allowlist entries exist on the instance.
-- **Data protection**: `volume_type="bssd"`, `encryption_at_rest=True` (LUKS volume encryption enabled at creation time), `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_frequency=24`, `backup_schedule_retention=30` (minimum 30 days enforced at plan-time), and `protect=True`.
+- **Data protection**: `volume_type="sbs_5k"` (recommended default; `bssd`, `lssd`, `sbs_15k` also supported), `encryption_at_rest=True` (LUKS volume encryption enabled at creation time), `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_frequency=24`, `backup_schedule_retention=30` (minimum 30 days enforced at plan-time), and `protect=True`.
 
 ### 2.2 Dual-Stack VPC Network ACLs (`default_policy="drop"`, `/32` Pinning)
 - **IPv4 ACL (`vpc-acl-documentia-shared`, `is_ipv6=False`, `default_policy="drop"`)**:
-  - For each boundary CIDR in `base.boundary_subnet_cidrs` (`staging`, `sandbox`, `prod`), generates one stateless forward/return rule pair pinned dynamically to `<analytics_db_ip>/32`:
+  - For each boundary CIDR in `base.boundary_subnet_cidrs` (`staging`, `sandbox`, `prod`, each validated as strict RFC 1918), generates one stateless forward/return rule pair pinned dynamically to `<analytics_db_ip>/32`:
     - **Forward**: `source=<boundary_cidr>` → `destination=<analytics_db_ip>/32`, `TCP`, `dst_port=5432`, `action="accept"`.
     - **Return**: `source=<analytics_db_ip>/32`, `src_port=5432` → `destination=<boundary_cidr>`, `TCP`, `dst_port=32768-65535`, `action="accept"`.
   - **Threat model (ADR-009)**: Never opens the full `172.16.0.0/24` subnet in return rules. Pinning to `<analytics_db_ip>/32` prevents a compromised Metabase container in `pn-analytics` from spoofing source port `5432` toward `pn-staging`, `pn-sandbox`, or `pn-prod`. Restricting return destination ports to Linux ephemeral range `32768–65535` excludes PostgreSQL (`5432`), Redis (`6379`), Kubelet (`10250`), and Kubernetes NodePorts (`30000–32767`).
@@ -100,28 +101,32 @@ flowchart TD
 
 ### 2.3 Strict PostgreSQL 16 Least-Privilege RBAC (`docia_analytics`)
 
+Two explicit `postgresql.Grant` resources revoke all default privileges of the `PUBLIC` pseudo-role (`privileges=[]`) on database `docia_analytics` and schema `public`, preventing implicit `CONNECT`/`TEMPORARY` or `USAGE` inheritance across roles. Table and sequence RW grants use explicit privilege lists (`SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER` for tables; `USAGE, SELECT, UPDATE` for sequences) instead of `ALL` to guarantee 0-diff idempotent previews in `pulumi-postgresql`.
+
 | Role | Database | `public` | `data_staging` | `data_sandbox` | `data_prod` | `dbt_dev` | `dbt_prod` |
 |---|---|---|---|---|---|---|---|
+| `PUBLIC` | **Revoked** (`[]`) | **Revoked** (`[]`) | **None** | **None** | **None** | **None** | **None** |
 | `docia_analytics_admin` | Owner (`superuser=False`) | Owner | Owner + member of `docia_staging_analytics` | Owner + member of `docia_sandbox_analytics` | Owner + member of `docia_prod_analytics` | Owner + member of `dbt` | Owner + member of `dbt` |
-| `docia_staging_analytics` | `CONNECT` | **None** | **RW** (`USAGE, CREATE`, `ALL` tables/seq, `search_path=data_staging`) | **None** | **None** | **None** | **None** |
-| `docia_sandbox_analytics` | `CONNECT` | **None** | **None** | **RW** (`USAGE, CREATE`, `ALL` tables/seq, `search_path=data_sandbox`) | **None** | **None** | **None** |
-| `docia_prod_analytics` | `CONNECT` | **None** | **None** | **None** | **RW** (`USAGE, CREATE`, `ALL` tables/seq, `search_path=data_prod`) | **None** | **None** |
-| `dbt` | `CONNECT` | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RW** (`USAGE, CREATE`, `ALL` tables/seq) | **RW** (`USAGE, CREATE`, `ALL` tables/seq) |
-| `metabase` | `CONNECT, TEMP` | **RW** (`USAGE, CREATE`, `ALL` tables/seq) | **None** | **None** | **None** | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges` owner `dbt`) |
+| `docia_staging_analytics` | `CONNECT` | **None** | **RW** (`USAGE, CREATE`, explicit RW tables/seq, `search_path=data_staging`) | **None** | **None** | **None** | **None** |
+| `docia_sandbox_analytics` | `CONNECT` | **None** | **None** | **RW** (`USAGE, CREATE`, explicit RW tables/seq, `search_path=data_sandbox`) | **None** | **None** | **None** |
+| `docia_prod_analytics` | `CONNECT` | **None** | **None** | **None** | **RW** (`USAGE, CREATE`, explicit RW tables/seq, `search_path=data_prod`) | **None** | **None** |
+| `dbt` | `CONNECT, TEMPORARY` | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RW** (`USAGE, CREATE`, explicit RW tables/seq) | **RW** (`USAGE, CREATE`, explicit RW tables/seq) |
+| `metabase` | `CONNECT, TEMPORARY` | **RW** (`USAGE, CREATE`, explicit RW tables/seq) | **None** | **None** | **None** | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges` owner `dbt`) |
 
 > **PostgreSQL 16 + Managed RDB (`superuser=False`)**: On Scaleway Managed PostgreSQL 16, `docia_analytics_admin` is a non-superuser role with `CREATEROLE`. `stacks/postgres_analytics` explicitly provisions `postgresql.GrantRole(role="docia_analytics_admin", grant_role=<owner_role>)` for each `docia_<env>_analytics` role and `dbt` so `ALTER DEFAULT PRIVILEGES FOR ROLE <owner_role>` succeeds without superuser privileges.
 
 ### 2.4 SSH ControlSocket Tunnel (`scripts/with_analytics_tunnel.sh`)
 - Automatically invoked by `Makefile` for `preview`, `up`, `refresh`, and `destroy` when `stack=postgres_analytics`.
-- Dynamically reads `pgw_public_ip` from `stacks/network` (`${ANALYTICS_BASTION_ENV:-staging}`) and `analytics_db_private_host` / `analytics_db_port` from `stacks/analytics` (`shared`), strictly validating IPv4 format and TCP port ranges before invoking `ssh`.
-- Creates an ephemeral `chmod 700` socket directory under `/tmp/docia-tun.XXXXXX/s` (25 bytes — safely below macOS `UNIX_PATH_MAX = 104`), binds explicitly to `127.0.0.1:${ANALYTICS_TUNNEL_PORT:-15432}` with `-o ExitOnForwardFailure=yes -o BatchMode=yes -o ControlPersist=no`, and guarantees teardown via `trap cleanup EXIT INT TERM`.
+- Dynamically reads `pgw_public_ip` from `stacks/network` (`${ANALYTICS_BASTION_ENV:-staging}`) and `analytics_db_private_host` / `analytics_db_port` from `stacks/analytics` (`${ANALYTICS_ENV:-shared}`), strictly validating IPv4 format, RFC 1918 private range for `analytics_db_private_host`, and TCP port ranges before invoking `ssh`.
+- Creates an ephemeral `chmod 700` socket directory under `umask 077` (`/tmp/docia-tun.XXXXXX/s`, 25 bytes — safely below macOS `UNIX_PATH_MAX = 104`), isolates SSH host keys in `${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-${DOCIA_INFRA_RUNTIME_DIR:-$SOCK_DIR}/ssh_known_hosts}` (`chmod 600`, never modifying `~/.ssh/known_hosts`), binds explicitly to `127.0.0.1:${ANALYTICS_TUNNEL_PORT:-15432}` with `-o ExitOnForwardFailure=yes -o BatchMode=yes -o ControlPersist=no -o UserKnownHostsFile=... -- bastion@<ip>`, and guarantees teardown via `trap cleanup EXIT` + `INT`/`TERM` signal traps.
 - Set `ANALYTICS_DIRECT_CONNECT=1` on intra-VPC CI runners to bypass the SSH tunnel and connect directly to `<analytics_db_ip>:5432`.
 
 ### 2.5 Metabase Serverless Container Hardening
-- Attached exclusively to `pn-analytics-documentia-shared` (`private_network_id`), `min_scale=1`, `max_scale=1`, `port=3000`, `memory_limit=2048` (configurable in `{2048, 3072, 4096, 8192}`), `privacy="public"`, `http_option="redirected"` (forces HTTPS).
+- Uses non-deprecated Scaleway Container attributes: `image` (immutable `@sha256:` reference), `memory_limit_bytes` (`metabase_memory_limit * 1024 * 1024`, configurable in `{2048, 3072, 4096, 8192}` MiB), `https_connections_only=True`, and `public_endpoint` (no `deploy`, `registry_image`, `memory_limit`, `http_option`, or `domain_name`).
+- Attached exclusively to `pn-analytics-documentia-shared` (`private_network_id`), `min_scale=1`, `max_scale=1`, `port=3000`, `privacy="public"`.
+- **Mandatory TLS to PostgreSQL**: configured via `MB_DB_CONNECTION_URI=jdbc:postgresql://<analytics_db_ip>:<port>/<db>?sslmode=require` with `MB_DB_USER=metabase` in `environment_variables`, while `MB_DB_PASS` and `MB_ENCRYPTION_SECRET_KEY` are passed exclusively via `secret_environment_variables` and never exported in `stack_data`.
 - Hardened non-secret env vars: `MB_ANON_TRACKING_ENABLED=false`, `MB_PASSWORD_COMPLEXITY=strong`, `MB_PASSWORD_LENGTH=12`.
-- Secrets (`MB_DB_PASS`, `MB_ENCRYPTION_SECRET_KEY`) passed exclusively via `secret_environment_variables` and never exported in `stack_data`.
-- **Immutable image verification**: `stacks/postgres_analytics` queries `scaleway.registry.get_image_output` and `scaleway.registry.get_image_tag_output` against `registry-documentia-shared` and rejects missing images, mutable tags (`:latest`), external registries, or digest mismatches.
+- **Immutable image verification**: `stacks/postgres_analytics` rejects uninitialized placeholder digests (`sha256:000...000`) up-front, queries `scaleway.registry.get_image_output` and `scaleway.registry.get_image_tag_output` against `registry-documentia-shared`, and rejects missing images, non-`"ready"` tags, mutable tags (`:latest`), non-Scaleway registries (`^rg\.[a-z0-9-]+\.scw\.cloud/...`), or digest mismatches.
 
 ---
 
@@ -136,7 +141,7 @@ flowchart TD
 | `base_env` | `"shared"` | Valid slug |
 | `node_type` | `"DB-DEV-M"` | `^DB-(DEV\|PRO2\|GP\|PLAY2)-[A-Z0-9]+$` |
 | `is_ha_cluster` | `"false"` | Boolean |
-| `volume_type` | `"bssd"` | `bssd`, `lssd`, `sbs_5k`, `sbs_15k` |
+| `volume_type` | `"sbs_5k"` | `sbs_5k` (recommended default), `sbs_15k`, `lssd`, `bssd` (legacy compat) |
 | `volume_size_in_gb` | `"20"` | Integer `5..10000` |
 | `encryption_at_rest` | `"true"` | Boolean (immutable after creation without migration) |
 | `backup_schedule_retention` | `"30"` | Integer `>= 30` (days) |
@@ -148,9 +153,9 @@ flowchart TD
 | `base_env` | `"shared"` | Valid slug |
 | `analytics_env` | `"shared"` | Valid slug |
 | `metabase_version` | `"v0.54.5"` | Semantic version tag (no `:latest`) |
-| `metabase_image_digest` | *(updated by `make mirror-metabase`)* | Strict `^sha256:[0-9a-f]{64}$` matching registry tag |
-| `metabase_memory_limit` | `"2048"` | Allowed values: `2048`, `3072`, `4096`, `8192` |
-| `metabase_custom_domain` | *(omitted — uses native Scaleway HTTPS URL)* | Optional strict FQDN (e.g. `metabase.docia.beta.gouv.fr`) |
+| `metabase_image_digest` | *(placeholder until `make mirror-metabase`)* | Strict `^sha256:[0-9a-f]{64}$` (non-zero) matching ready registry tag |
+| `metabase_memory_limit` | `"2048"` | Allowed values: `2048`, `3072`, `4096`, `8192` (MiB, converted to `memory_limit_bytes`) |
+| `metabase_custom_domain` | *(omitted — uses native Scaleway `public_endpoint`)* | Optional strict FQDN (e.g. `metabase.docia.beta.gouv.fr`) |
 
 ### 3.2 Mirroring Metabase Image {#mirroring-metabase-image}
 
@@ -164,14 +169,14 @@ make mirror-metabase version=v0.54.5
 
 `scripts/mirror_metabase.sh`:
 1. Validates the version format (rejecting `:latest` or malformed tags).
-2. Reads `registry_endpoint` dynamically from `stacks/base` (`shared`).
-3. Writes an ephemeral `chmod 600` OCI `auth.json` from `env.SCW_SECRET_KEY` (never exposing the secret in process arguments / `ps`), cleaned up via `trap EXIT INT TERM`.
+2. Reads `registry_endpoint` dynamically from `stacks/base` (`shared`) and enforces strict Scaleway registry hostname validation (`^rg\.[a-z0-9-]+\.scw\.cloud/[a-z0-9][a-z0-9._-]*$`).
+3. Writes an ephemeral `chmod 600` OCI `auth.json` under `umask 077` from `env.SCW_SECRET_KEY` (never exposing the secret in process arguments / `ps`), cleaned up via `trap cleanup EXIT` with `INT`/`TERM` exit-code preservation.
 4. Runs `skopeo copy --override-os linux --override-arch amd64 --dest-authfile ... --digestfile ...` from `docker://docker.io/metabase/metabase:<version>` to `docker://<registry_endpoint>/metabase:<version>`.
-5. Updates `postgres_analytics:metabase_version` and `postgres_analytics:metabase_image_digest` in `stacks/postgres_analytics/Pulumi.shared.yaml` (commit the updated YAML to Git to pin the digest).
+5. Selects/creates the `shared` stack (`pulumi stack select shared --create`) and updates `postgres_analytics:metabase_version` and `postgres_analytics:metabase_image_digest` in `stacks/postgres_analytics/Pulumi.shared.yaml` (commit the updated YAML to Git to pin the digest).
 
 ### 3.3 Custom Domain Activation (Optional)
 
-By default, `postgres_analytics:metabase_custom_domain` is omitted and Metabase is served over Scaleway's native managed HTTPS domain (`https://<metabase_cname_target>`). To bind a custom domain once the OVH `CNAME` record pointing to `metabase_cname_target` is live:
+By default, `postgres_analytics:metabase_custom_domain` is omitted and Metabase is served over Scaleway's native managed HTTPS `public_endpoint` (`https://<metabase_cname_target>`). To bind a custom domain once the OVH `CNAME` record pointing to `metabase_cname_target` is live:
 
 ```bash
 pulumi -C stacks/postgres_analytics config set --stack shared \
@@ -216,8 +221,8 @@ Verify each Stage Gate criterion before deploying Layer 2 (`stacks/data`) / Laye
 1. **Private PostgreSQL 16**: `scw rdb instance get <analytics_instance_id> region=fr-par` confirms **zero public IP / zero load balancer endpoint** and an IPAM private IP in `172.16.0.0/24` matching `analytics_db_private_host`.
 2. **VPC Network ACLs**: Confirm IPv4 ACL (`default_policy=drop`, 6 rules pinned to `<analytics_db_ip>/32`, return ports `32768–65535`) and IPv6 ACL (`default_policy=drop`, 0 rules).
 3. **RBAC Isolation via Bastion (`psql`)**:
-   - `docia_staging_analytics`: `CREATE TABLE data_staging._smoke(id int); DROP TABLE data_staging._smoke;` → **OK**; `CREATE TABLE data_prod._smoke(id int);` → **`permission denied`**; `CREATE TABLE dbt_prod._smoke(id int);` → **`permission denied`**.
-   - `dbt`: `CREATE TABLE dbt_dev._smoke(id int); DROP TABLE dbt_dev._smoke;` → **OK**; `CREATE TABLE dbt_prod._smoke(id int); DROP TABLE dbt_prod._smoke;` → **OK**; `SELECT` on `data_staging` → **OK**; `CREATE TABLE data_staging._smoke(id int);` → **`permission denied`**.
+   - `docia_staging_analytics`: `CREATE TABLE data_staging._smoke(id int); DROP TABLE data_staging._smoke;` → **OK**; `CREATE TABLE data_prod._smoke(id int);` → **`permission denied`**; `CREATE TABLE dbt_prod._smoke(id int);` → **`permission denied`**; `SELECT` / `CREATE` in `public` → **`permission denied`**.
+   - `dbt`: `CREATE TABLE dbt_dev._smoke(id int); DROP TABLE dbt_dev._smoke;` → **OK**; `CREATE TABLE dbt_prod._smoke(id int); DROP TABLE dbt_prod._smoke;` → **OK**; `CREATE TEMP TABLE _t(id int);` → **OK**; `SELECT` on `data_staging` → **OK**; `CREATE TABLE data_staging._smoke(id int);` → **`permission denied`**.
    - `metabase`: `CREATE TABLE public._smoke(id int); DROP TABLE public._smoke;` → **OK**; `SELECT` on `dbt_prod` → **OK**; `CREATE TABLE dbt_prod._smoke(id int);` → **`permission denied`**; `SELECT` on `dbt_dev` or `data_staging` → **`permission denied`**.
 4. **Metabase Health**: `curl -fsS "$(pulumi -C stacks/postgres_analytics stack output stack_data --stack shared --json | jq -r '.metabase_url')/api/health"` → `{"status":"ok"}`.
 5. **Zero Orphan SSH Process / Socket**: Confirm `pgrep -f docia-tun` is empty and no `/tmp/docia-tun.*` directory remains.

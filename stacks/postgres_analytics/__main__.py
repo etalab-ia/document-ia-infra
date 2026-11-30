@@ -43,17 +43,29 @@ _ALLOWED_METABASE_MEMORY_LIMITS: frozenset[int] = frozenset({2048, 3072, 4096, 8
 _METABASE_IMAGE_NAME = "metabase"
 _METABASE_PORT = 3000
 _METABASE_TIMEOUT_SECONDS = 300
+_PLACEHOLDER_IMAGE_DIGEST = "sha256:" + "0" * 64
 _DBT_DB_USER = "dbt"
 _METABASE_DB_USER = "metabase"
 _DBT_DEV_SCHEMA = "dbt_dev"
 _DBT_PROD_SCHEMA = "dbt_prod"
+
+_TABLE_RW_PRIVILEGES: tuple[str, ...] = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
+_SEQUENCE_RW_PRIVILEGES: tuple[str, ...] = ("USAGE", "SELECT", "UPDATE")
 
 _ENV_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _SQL_IDENT_ENV_RE = re.compile(r"^[a-z][a-z0-9_]{0,20}$")
 _METABASE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FQDN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
-_REGISTRY_ENDPOINT_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]/[a-z0-9][a-z0-9._-]*$")
+_REGISTRY_ENDPOINT_RE = re.compile(r"^rg\.[a-z0-9-]+\.scw\.cloud/[a-z0-9][a-z0-9._-]*$")
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(PostgresAnalyticsStackOutput.__annotations__)
 _EXPECTED_SECRET_KEYS: frozenset[str] = frozenset(PostgresAnalyticsStackSecrets.__annotations__)
 
@@ -210,11 +222,18 @@ def validate_postgres_analytics_config(
     return deduped_sorted
 
 
-def _resolve_required_str(mapping: Mapping[str, object], key: str, source_name: str) -> str:
+def _resolve_required_str(
+    mapping: Mapping[str, object],
+    key: str,
+    source_name: str,
+    *,
+    redact_value: bool = False,
+) -> str:
     """Résout un champ chaîne non vide depuis un output de stack amont."""
     value = mapping.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"Champ {key!r} absent ou vide dans {source_name} (reçu : {value!r}).")
+        detail = f"type={type(value).__name__}" if redact_value else f"reçu : {value!r}"
+        raise ValueError(f"Champ {key!r} absent ou vide dans {source_name} ({detail}).")
     return value
 
 
@@ -280,6 +299,13 @@ def _verify_and_build_metabase_image(
             f"'{registry_endpoint}'. {guidance}"
         )
 
+    tag_status = (tag_result.status or "").strip().lower()
+    if tag_status and tag_status != "ready":
+        raise ValueError(
+            f"Tag '{expected_version}' non prêt (status={tag_status!r}) pour "
+            f"'{_METABASE_IMAGE_NAME}' dans '{registry_endpoint}'. {guidance}"
+        )
+
     actual_digest = (tag_result.digest or "").strip()
     if not actual_digest:
         raise ValueError(
@@ -312,6 +338,12 @@ def build_postgres_analytics_stack(
 ) -> PostgresAnalyticsStackResources:
     """Construit la stack `postgres_analytics` (RBAC SQL + Metabase Serverless Container)."""
     environments = validate_postgres_analytics_config(ctx, cfg)
+    if cfg.metabase_image_digest == _PLACEHOLDER_IMAGE_DIGEST:
+        raise ValueError(
+            "Digest Metabase non initialisé (placeholder détecté). "
+            f"Exécutez `make mirror-metabase version={cfg.metabase_version}` "
+            "et consultez `docs/STACK_ANALYTICS.md#mirroring-metabase-image`."
+        )
     project_id = ctx.require_project_id()
 
     registry_namespace_id = base_output.apply(
@@ -343,7 +375,10 @@ def build_postgres_analytics_stack(
     )
     analytics_db_admin_password = analytics_secrets.apply(
         lambda sec: _resolve_required_str(
-            sec, "analytics_db_admin_password", "AnalyticsStackSecrets"
+            sec,
+            "analytics_db_admin_password",
+            "AnalyticsStackSecrets",
+            redact_value=True,
         )
     )
 
@@ -372,6 +407,28 @@ def build_postgres_analytics_stack(
     grant_roles: dict[str, postgresql.GrantRole] = {}
     grants: list[postgresql.Grant] = []
     default_privileges: list[postgresql.DefaultPrivileges] = []
+
+    # 0. Révoquer les privilèges par défaut de PUBLIC sur docia_analytics et le schéma public
+    public_revocations: list[postgresql.Grant] = [
+        postgresql.Grant(
+            ctx.resource_name("pg-revoke-public-db"),
+            database=analytics_db_name,
+            role="public",
+            object_type="database",
+            privileges=[],
+            opts=pg_opts,
+        ),
+        postgresql.Grant(
+            ctx.resource_name("pg-revoke-public-schema"),
+            database=analytics_db_name,
+            role="public",
+            schema="public",
+            object_type="schema",
+            privileges=[],
+            opts=pg_opts,
+        ),
+    ]
+    grants.extend(public_revocations)
 
     # 1. Schémas applicatifs data_<env> et schémas dbt (protégés contre suppression accidentelle)
     for env_name in environments:
@@ -463,7 +520,7 @@ def build_postgres_analytics_stack(
                     role=env_role.name,
                     schema=env_schema.name,
                     object_type="table",
-                    privileges=["ALL"],
+                    privileges=list(_TABLE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
                         depends_on=[env_role, env_schema],
@@ -475,7 +532,7 @@ def build_postgres_analytics_stack(
                     role=env_role.name,
                     schema=env_schema.name,
                     object_type="sequence",
-                    privileges=["ALL"],
+                    privileges=list(_SEQUENCE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
                         depends_on=[env_role, env_schema],
@@ -518,7 +575,7 @@ def build_postgres_analytics_stack(
             database=analytics_db_name,
             role=dbt_role.name,
             object_type="database",
-            privileges=["CONNECT"],
+            privileges=["CONNECT", "TEMPORARY"],
             opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[dbt_role]),
         )
     )
@@ -546,7 +603,7 @@ def build_postgres_analytics_stack(
                     role=dbt_role.name,
                     schema=dbt_schema.name,
                     object_type="table",
-                    privileges=["ALL"],
+                    privileges=list(_TABLE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
                         depends_on=[dbt_role, dbt_schema],
@@ -558,7 +615,7 @@ def build_postgres_analytics_stack(
                     role=dbt_role.name,
                     schema=dbt_schema.name,
                     object_type="sequence",
-                    privileges=["ALL"],
+                    privileges=list(_SEQUENCE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
                         depends_on=[dbt_role, dbt_schema],
@@ -644,7 +701,7 @@ def build_postgres_analytics_stack(
             database=analytics_db_name,
             role=metabase_role.name,
             object_type="database",
-            privileges=["CONNECT", "TEMP"],
+            privileges=["CONNECT", "TEMPORARY"],
             opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
         ),
         postgresql.Grant(
@@ -662,7 +719,7 @@ def build_postgres_analytics_stack(
             role=metabase_role.name,
             schema="public",
             object_type="table",
-            privileges=["ALL"],
+            privileges=list(_TABLE_RW_PRIVILEGES),
             opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
         ),
         postgresql.Grant(
@@ -671,7 +728,7 @@ def build_postgres_analytics_stack(
             role=metabase_role.name,
             schema="public",
             object_type="sequence",
-            privileges=["ALL"],
+            privileges=list(_SEQUENCE_RW_PRIVILEGES),
             opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
         ),
         postgresql.Grant(
@@ -760,7 +817,14 @@ def build_postgres_analytics_stack(
         opts=ctx.protect_options(protect=True),
     )
 
+    metabase_db_uri = pulumi.Output.all(
+        analytics_db_private_host,
+        analytics_db_port,
+        analytics_db_name,
+    ).apply(lambda values: f"jdbc:postgresql://{values[0]}:{values[1]}/{values[2]}?sslmode=require")
+
     metabase_depends_on: list[pulumi.Resource] = [
+        *public_revocations,
         metabase_role,
         *metabase_grants,
         metabase_defpriv,
@@ -770,21 +834,17 @@ def build_postgres_analytics_stack(
         namespace_id=metabase_namespace.id,
         name=ctx.resource_name("metabase"),
         region=ctx.region,
-        registry_image=verified_registry_image,
+        image=verified_registry_image,
         min_scale=1,
         max_scale=1,
         port=_METABASE_PORT,
-        memory_limit=cfg.metabase_memory_limit,
+        memory_limit_bytes=cfg.metabase_memory_limit * 1024 * 1024,
         private_network_id=analytics_private_network_id,
         privacy="public",
-        http_option="redirected",
+        https_connections_only=True,
         timeout=_METABASE_TIMEOUT_SECONDS,
-        deploy=True,
         environment_variables={
-            "MB_DB_TYPE": "postgres",
-            "MB_DB_HOST": analytics_db_private_host,
-            "MB_DB_PORT": analytics_db_port.apply(str),
-            "MB_DB_DBNAME": analytics_db_name,
+            "MB_DB_CONNECTION_URI": metabase_db_uri,
             "MB_DB_USER": _METABASE_DB_USER,
             "MB_ANON_TRACKING_ENABLED": "false",
             "MB_PASSWORD_COMPLEXITY": "strong",
@@ -796,6 +856,10 @@ def build_postgres_analytics_stack(
         },
         tags=ctx.default_tags(),
         opts=pulumi.ResourceOptions(depends_on=metabase_depends_on),
+    )
+
+    metabase_cname_target = metabase_container.public_endpoint.apply(
+        lambda endpoint: endpoint.removeprefix("https://").removeprefix("http://").rstrip("/")
     )
 
     metabase_domain: scaleway.containers.Domain | None = None
@@ -810,9 +874,7 @@ def build_postgres_analytics_stack(
             f"https://{cfg.metabase_custom_domain}"
         )
     else:
-        metabase_url = metabase_container.domain_name.apply(lambda domain: f"https://{domain}")
-
-    metabase_cname_target = metabase_container.domain_name
+        metabase_url = metabase_container.public_endpoint
 
     # Lier la validation des boundaries amont aux outputs exportés afin qu'une dérive échoue au plan
     validated_env_schemas = validated_boundaries.apply(lambda _: dict(env_schemas_contract))

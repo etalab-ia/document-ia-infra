@@ -52,7 +52,18 @@ from pulumi_mocks import (
 _PROJECT_ID = "11111111-2222-3333-4444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _VALID_DIGEST = DEFAULT_MOCK_REGISTRY_DIGEST
+_PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
 _OTHER_DIGEST = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+_EXPECTED_TABLE_RW = {
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+}
+_EXPECTED_SEQUENCE_RW = {"USAGE", "SELECT", "UPDATE"}
 
 
 def _analytics_ctx(*, env: str = "shared", project_id: str = _PROJECT_ID) -> InfraContext:
@@ -177,7 +188,7 @@ def test_analytics_pulumi_yaml_and_shared_config(monkeypatch: pytest.MonkeyPatch
         assert cfg.base_env == "shared"
         assert cfg.node_type == "DB-DEV-M"
         assert cfg.is_ha_cluster is False
-        assert cfg.volume_type == "bssd"
+        assert cfg.volume_type == "sbs_5k"
         assert cfg.volume_size_in_gb == 20
         assert cfg.encryption_at_rest is True
         assert cfg.backup_schedule_retention == 30
@@ -229,7 +240,7 @@ def test_build_analytics_stack_nominal() -> None:
         assert pg.inputs["engine"] == "PostgreSQL-16"
         assert pg.inputs["nodeType"] == "DB-DEV-M"
         assert pg.inputs["isHaCluster"] is False
-        assert pg.inputs["volumeType"] == "bssd"
+        assert pg.inputs["volumeType"] == "sbs_5k"
         assert pg.inputs["volumeSizeInGb"] == 20
         assert pg.inputs["encryptionAtRest"] is True
         assert pg.inputs["userName"] == ANALYTICS_DB_ADMIN_USER
@@ -380,6 +391,29 @@ def test_build_analytics_stack_rejects_public_ip() -> None:
         run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
 
 
+@pytest.mark.parametrize("public_cidr", ["0.0.0.0/0", "198.51.100.0/24"])
+def test_build_analytics_stack_rejects_public_boundary_cidr(public_cidr: str) -> None:
+    mocks = DocumentIAMocks()
+
+    def _run() -> None:
+        build_analytics_stack(
+            _analytics_ctx(),
+            AnalyticsStackConfig(),
+            pulumi.Output.from_input(
+                _mock_base_output(
+                    boundaries={
+                        "staging": public_cidr,
+                        "sandbox": "172.16.8.0/22",
+                        "prod": "172.16.12.0/22",
+                    }
+                )
+            ),
+        )
+
+    with pytest.raises(ValueError, match=r"doit être privé \(RFC 1918\)"):
+        run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+
+
 def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
     def _custom_port_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
         state = dict(args.inputs or {})
@@ -512,7 +546,7 @@ def test_postgres_analytics_pulumi_yaml_and_shared_config(
         assert cfg.base_env == "shared"
         assert cfg.analytics_env == "shared"
         assert cfg.metabase_version == "v0.54.5"
-        assert cfg.metabase_image_digest == _VALID_DIGEST
+        assert cfg.metabase_image_digest == _PLACEHOLDER_DIGEST
         assert cfg.metabase_memory_limit == 2048
         assert cfg.metabase_custom_domain is None
         validate_postgres_analytics_config(_pg_analytics_ctx(), cfg)
@@ -604,11 +638,24 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             (ANALYTICS_DB_ADMIN_USER, "dbt"),
         }
 
-        # 5. Matrice RBAC stricte
+        # 5. Matrice RBAC stricte + révocation PUBLIC + zéro privileges=["ALL"]
         all_grants = mocks.resources_by_type("postgresql:index/grant:Grant")
         all_defprivs = mocks.resources_by_type(
             "postgresql:index/defaultPrivileges:DefaultPrivileges"
         )
+        assert all("ALL" not in g.inputs["privileges"] for g in all_grants)
+
+        # 5.0 Révocation explicite du pseudo-rôle PUBLIC sur docia_analytics et public
+        public_grants = [g for g in all_grants if g.inputs["role"] == "public"]
+        assert len(public_grants) == 2
+        public_by_obj = {
+            (g.inputs["objectType"], g.inputs.get("schema")): g.inputs["privileges"]
+            for g in public_grants
+        }
+        assert public_by_obj == {
+            ("database", None): [],
+            ("schema", "public"): [],
+        }
 
         # 5a. docia_<env>_analytics : uniquement sa DB (CONNECT) + son schéma data_<env>
         for env_slug in ("prod", "sandbox", "staging"):
@@ -622,12 +669,14 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             assert by_obj == {
                 "database": {"CONNECT"},
                 "schema": {"USAGE", "CREATE"},
-                "table": {"ALL"},
-                "sequence": {"ALL"},
+                "table": _EXPECTED_TABLE_RW,
+                "sequence": _EXPECTED_SEQUENCE_RW,
             }
 
-        # 5b. dbt : RW dbt_dev/dbt_prod, RO data_*, zéro droit sur public
+        # 5b. dbt : CONNECT+TEMPORARY, RW dbt_dev/dbt_prod, RO data_*, zéro droit sur public
         dbt_grants = [g for g in all_grants if g.inputs["role"] == "dbt"]
+        dbt_db_grant = next(g for g in dbt_grants if g.inputs["objectType"] == "database")
+        assert set(dbt_db_grant.inputs["privileges"]) == {"CONNECT", "TEMPORARY"}
         dbt_schemas_touched = {
             g.inputs.get("schema") for g in dbt_grants if g.inputs.get("schema") is not None
         }
@@ -639,6 +688,17 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             "data_sandbox",
             "data_staging",
         }
+        for dbt_schema in ("dbt_dev", "dbt_prod"):
+            dbt_rw = {
+                g.inputs["objectType"]: set(g.inputs["privileges"])
+                for g in dbt_grants
+                if g.inputs.get("schema") == dbt_schema
+            }
+            assert dbt_rw == {
+                "schema": {"USAGE", "CREATE"},
+                "table": _EXPECTED_TABLE_RW,
+                "sequence": _EXPECTED_SEQUENCE_RW,
+            }
         for env_slug in ("prod", "sandbox", "staging"):
             env_ro = {
                 g.inputs["objectType"]: set(g.inputs["privileges"])
@@ -665,7 +725,17 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert "dbt_dev" not in mb_schemas_touched
         assert not any(isinstance(s, str) and s.startswith("data_") for s in mb_schemas_touched)
         mb_db_grant = next(g for g in mb_grants if g.inputs["objectType"] == "database")
-        assert set(mb_db_grant.inputs["privileges"]) == {"CONNECT", "TEMP"}
+        assert set(mb_db_grant.inputs["privileges"]) == {"CONNECT", "TEMPORARY"}
+        mb_public_rw = {
+            g.inputs["objectType"]: set(g.inputs["privileges"])
+            for g in mb_grants
+            if g.inputs.get("schema") == "public"
+        }
+        assert mb_public_rw == {
+            "schema": {"USAGE", "CREATE"},
+            "table": _EXPECTED_TABLE_RW,
+            "sequence": _EXPECTED_SEQUENCE_RW,
+        }
 
         mb_defprivs = [d for d in all_defprivs if d.inputs["role"] == "metabase"]
         assert len(mb_defprivs) == 1
@@ -674,7 +744,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert mb_defprivs[0].inputs["objectType"] == "table"
         assert mb_defprivs[0].inputs["privileges"] == ["SELECT"]
 
-        # 6. Vérification registry & Metabase Serverless Container
+        # 6. Vérification registry & Metabase Serverless Container (attributs non dépréciés + TLS)
         assert len(mocks.calls_by_token("scaleway:registry/getImage:getImage")) == 1
         assert len(mocks.calls_by_token("scaleway:registry/getImageTag:getImageTag")) == 1
 
@@ -682,22 +752,29 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert ctr is not None
         assert ctr.type_token == "scaleway:containers/container:Container"
         assert (
-            ctr.inputs["registryImage"]
+            ctr.inputs["image"]
             == f"rg.fr-par.scw.cloud/registry-documentia-shared/metabase@{_VALID_DIGEST}"
         )
+        assert "registryImage" not in ctr.inputs
         assert ctr.inputs["minScale"] == 1
         assert ctr.inputs["maxScale"] == 1
         assert ctr.inputs["port"] == 3000
-        assert ctr.inputs["memoryLimit"] == 2048
+        assert ctr.inputs["memoryLimitBytes"] == 2048 * 1024 * 1024
+        assert "memoryLimit" not in ctr.inputs
         assert ctr.inputs["privateNetworkId"] == "fr-par/pn-analytics-documentia-shared-id"
         assert ctr.inputs["privacy"] == "public"
-        assert ctr.inputs["httpOption"] == "redirected"
+        assert ctr.inputs["httpsConnectionsOnly"] is True
+        assert "httpOption" not in ctr.inputs
+        assert "deploy" not in ctr.inputs
         assert ctr.inputs["timeout"] == 300
         env_vars = ctr.inputs["environmentVariables"]
-        assert env_vars["MB_DB_TYPE"] == "postgres"
-        assert env_vars["MB_DB_HOST"] == "172.16.0.10"
-        assert env_vars["MB_DB_PORT"] == "5432"
-        assert env_vars["MB_DB_DBNAME"] == ANALYTICS_DB_NAME
+        assert (
+            env_vars["MB_DB_CONNECTION_URI"]
+            == f"jdbc:postgresql://172.16.0.10:5432/{ANALYTICS_DB_NAME}?sslmode=require"
+        )
+        assert "mock-password" not in env_vars["MB_DB_CONNECTION_URI"]
+        for legacy_var in ("MB_DB_TYPE", "MB_DB_HOST", "MB_DB_PORT", "MB_DB_DBNAME"):
+            assert legacy_var not in env_vars
         assert env_vars["MB_DB_USER"] == "metabase"
         assert env_vars["MB_ANON_TRACKING_ENABLED"] == "false"
         assert env_vars["MB_PASSWORD_COMPLEXITY"] == "strong"
@@ -776,6 +853,31 @@ def test_build_postgres_analytics_direct_connect_and_custom_domain(
     run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
+def test_build_postgres_analytics_rejects_placeholder_digest() -> None:
+    mocks = DocumentIAMocks()
+
+    def _run() -> None:
+        build_postgres_analytics_stack(
+            _pg_analytics_ctx(),
+            _valid_pg_analytics_cfg(metabase_image_digest=_PLACEHOLDER_DIGEST),
+            pulumi.Output.from_input(_mock_base_output()),
+            pulumi.Output.from_input(_mock_analytics_output()),
+            pulumi.Output.secret(_mock_analytics_secrets()),
+        )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Digest Metabase non initialisé.*"
+            "make mirror-metabase version=v0.54.5.*"
+            "docs/STACK_ANALYTICS.md#mirroring-metabase-image"
+        ),
+    ):
+        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
+
+    assert mocks.calls_by_token("scaleway:registry/getImage:getImage") == []
+
+
 def test_build_postgres_analytics_rejects_digest_mismatch() -> None:
     mocks = DocumentIAMocks()
 
@@ -794,6 +896,33 @@ def test_build_postgres_analytics_rejects_digest_mismatch() -> None:
             "make mirror-metabase version=v0.54.5.*docs/STACK_ANALYTICS.md#mirroring-metabase-image"
         ),
     ):
+        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
+
+
+def test_build_postgres_analytics_rejects_non_ready_registry_tag() -> None:
+    mocks = DocumentIAMocks(
+        call_handlers={
+            "scaleway:registry/getImageTag:getImageTag": lambda _args: {
+                "id": "fr-par/tag-v0.54.5-id",
+                "tagId": "fr-par/tag-v0.54.5-id",
+                "imageId": "fr-par/img-metabase-id",
+                "name": "v0.54.5",
+                "digest": _VALID_DIGEST,
+                "status": "deleting",
+            }
+        }
+    )
+
+    def _run() -> None:
+        build_postgres_analytics_stack(
+            _pg_analytics_ctx(),
+            _valid_pg_analytics_cfg(),
+            pulumi.Output.from_input(_mock_base_output()),
+            pulumi.Output.from_input(_mock_analytics_output()),
+            pulumi.Output.secret(_mock_analytics_secrets()),
+        )
+
+    with pytest.raises(ValueError, match=r"Tag 'v0\.54\.5' non prêt \(status='deleting'\)"):
         run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
@@ -846,6 +975,8 @@ def test_build_postgres_analytics_rejects_boundary_drift() -> None:
         "rg..fr-par.scw.cloud/registry-documentia-shared",
         ".rg.fr-par.scw.cloud/ns",
         "rg.fr-par.scw.cloud/ns/extra",
+        "docker.io/metabase",
+        "evil.example.com/ns",
     ],
 )
 def test_build_postgres_analytics_rejects_malformed_registry_endpoint(bad_endpoint: str) -> None:
@@ -993,9 +1124,44 @@ fi
     assert "Adresse IPv4 invalide" in res.stderr
 
 
+def test_with_analytics_tunnel_rejects_non_rfc1918_db_host(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    _write_executable(
+        bin_dir / "pulumi",
+        """#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+else
+  echo '{"stack_data": {"analytics_db_private_host": "203.0.113.42", "analytics_db_port": 5432}}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_analytics_tunnel.sh"), "preview", "shared"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "RFC 1918 requis" in res.stderr
+
+
 def test_with_analytics_tunnel_opens_and_cleans_up_control_socket(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
     ssh_log = tmp_path / "ssh.log"
     sock_record = tmp_path / "sock_path.txt"
 
@@ -1028,6 +1194,8 @@ exit 0
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
     env["PROJECT_ROOT"] = str(_REPO_ROOT)
 
     res = subprocess.run(
@@ -1038,11 +1206,16 @@ exit 0
     )
     assert res.returncode == 0, res.stderr
     ssh_calls = ssh_log.read_text(encoding="utf-8")
+    expected_known_hosts = runtime_dir / "ssh_known_hosts"
     assert "-M -S /tmp/docia-tun." in ssh_calls
     assert "-L 127.0.0.1:15432:172.16.0.10:5432" in ssh_calls
-    assert "-p 61000 bastion@198.51.100.10" in ssh_calls
+    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert str(Path.home() / ".ssh" / "known_hosts") not in ssh_calls
+    assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
     assert "ExitOnForwardFailure=yes" in ssh_calls
     assert "BatchMode=yes" in ssh_calls
+    assert expected_known_hosts.is_file()
+    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
 
     sock_path = Path(sock_record.read_text(encoding="utf-8").strip())
     assert len(str(sock_path)) < 104
@@ -1123,9 +1296,11 @@ done
     auth_dir = Path(auth_dir_file.read_text(encoding="utf-8").strip())
     assert not auth_dir.exists()
 
-    pulumi_calls = pulumi_log.read_text(encoding="utf-8")
-    assert "postgres_analytics:metabase_version v0.54.5" in pulumi_calls
-    assert f"postgres_analytics:metabase_image_digest {_OTHER_DIGEST}" in pulumi_calls
+    pulumi_lines = pulumi_log.read_text(encoding="utf-8").splitlines()
+    assert len(pulumi_lines) == 3
+    assert "stacks/postgres_analytics stack select shared --create" in pulumi_lines[0]
+    assert "postgres_analytics:metabase_version v0.54.5" in pulumi_lines[1]
+    assert f"postgres_analytics:metabase_image_digest {_OTHER_DIGEST}" in pulumi_lines[2]
 
 
 def test_with_analytics_tunnel_rejects_leading_zero_port(tmp_path: Path) -> None:
@@ -1155,6 +1330,8 @@ def test_with_analytics_tunnel_rejects_leading_zero_port(tmp_path: Path) -> None
     [
         "-evil.scw.cloud/ns",
         "rg..fr-par.scw.cloud/ns",
+        "docker.io/metabase",
+        "evil.example.com/ns",
     ],
 )
 def test_mirror_metabase_rejects_malformed_registry_endpoint(

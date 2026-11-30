@@ -51,6 +51,28 @@ validate_ipv4() {
   done
 }
 
+validate_private_ipv4() {
+  local ip="$1"
+  local label="$2"
+  validate_ipv4 "$ip" "$label"
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<< "$ip"
+  local o1="${octets[0]}"
+  local o2="${octets[1]}"
+  if [ "$o1" -eq 10 ]; then
+    return 0
+  fi
+  if [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; then
+    return 0
+  fi
+  if [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; then
+    return 0
+  fi
+  echo "❌ Adresse IPv4 non privée (RFC 1918 requis) pour ${label} : '${ip}'." >&2
+  return 1
+}
+
 validate_port() {
   local port="$1"
   local label="$2"
@@ -104,6 +126,12 @@ if ! [[ "$BASTION_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
   exit 1
 fi
 
+ANALYTICS_STACK_ENV="${ANALYTICS_ENV:-shared}"
+if ! [[ "$ANALYTICS_STACK_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+  echo "❌ ANALYTICS_ENV invalide : '${ANALYTICS_STACK_ENV}'." >&2
+  exit 1
+fi
+
 BASTION_PORT="${ANALYTICS_BASTION_PORT:-61000}"
 LOCAL_PORT="${ANALYTICS_TUNNEL_PORT:-15432}"
 validate_port "$BASTION_PORT" "ANALYTICS_BASTION_PORT"
@@ -117,23 +145,29 @@ if [ -z "$BASTION_IP" ]; then
 fi
 validate_ipv4 "$BASTION_IP" "pgw_public_ip"
 
-ANALYTICS_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/analytics" stack output --stack shared --json)"
+ANALYTICS_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/analytics" stack output --stack "$ANALYTICS_STACK_ENV" --json)"
 DB_HOST="$(printf '%s' "$ANALYTICS_OUTPUT_JSON" | jq -r '.stack_data.analytics_db_private_host // empty')"
 DB_PORT="$(printf '%s' "$ANALYTICS_OUTPUT_JSON" | jq -r '.stack_data.analytics_db_port // 5432')"
 if [ -z "$DB_HOST" ]; then
-  echo "❌ Impossible de lire stack_data.analytics_db_private_host depuis stacks/analytics (shared)." >&2
+  echo "❌ Impossible de lire stack_data.analytics_db_private_host depuis stacks/analytics (${ANALYTICS_STACK_ENV})." >&2
   exit 1
 fi
-validate_ipv4 "$DB_HOST" "analytics_db_private_host"
+validate_private_ipv4 "$DB_HOST" "analytics_db_private_host"
 validate_port "$DB_PORT" "analytics_db_port"
 
+umask 077
 SOCK_DIR="$(mktemp -d /tmp/docia-tun.XXXXXX)"
 chmod 700 "$SOCK_DIR"
 CTL_SOCK="${SOCK_DIR}/s"
 
+KNOWN_HOSTS_FILE="${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-${DOCIA_INFRA_RUNTIME_DIR:-$SOCK_DIR}/ssh_known_hosts}"
+mkdir -p "$(dirname "$KNOWN_HOSTS_FILE")"
+touch "$KNOWN_HOSTS_FILE"
+chmod 600 "$KNOWN_HOSTS_FILE"
+
 cleanup() {
   if [ -S "$CTL_SOCK" ]; then
-    ssh -S "$CTL_SOCK" -O exit "bastion@${BASTION_IP}" >/dev/null 2>&1 || true
+    ssh -S "$CTL_SOCK" -O exit -- "bastion@${BASTION_IP}" >/dev/null 2>&1 || true
   fi
   rm -rf "$SOCK_DIR"
 }
@@ -150,9 +184,10 @@ ssh -M -S "$CTL_SOCK" -f -N \
   -o ServerAliveCountMax=3 \
   -o ConnectTimeout=10 \
   -o StrictHostKeyChecking=accept-new \
+  -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
   -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \
   -p "${BASTION_PORT}" \
-  "bastion@${BASTION_IP}"
+  -- "bastion@${BASTION_IP}"
 
 export ANALYTICS_TUNNEL_PORT="$LOCAL_PORT"
 run_pulumi

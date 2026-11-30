@@ -24,7 +24,7 @@ from base import BaseStackOutput, get_base_stack_output  # noqa: E402
 _DEFAULT_BASE_ENV = "shared"
 _DEFAULT_ENGINE = "PostgreSQL-16"
 _DEFAULT_NODE_TYPE = "DB-DEV-M"
-_DEFAULT_VOLUME_TYPE = "bssd"
+_DEFAULT_VOLUME_TYPE = "sbs_5k"
 _DEFAULT_VOLUME_SIZE_GB = 20
 _DEFAULT_BACKUP_FREQUENCY_HOURS = 24
 _DEFAULT_BACKUP_RETENTION_DAYS = 30
@@ -202,6 +202,10 @@ def _resolve_boundary_cidrs(base_output: Mapping[str, object]) -> dict[str, str]
             raise ValueError(
                 f"CIDR IPv4 strict invalide pour le boundary {boundary_name!r} : {cidr!r}."
             ) from exc
+        if not any(network.subnet_of(rfc1918) for rfc1918 in _RFC1918_NETWORKS):
+            raise ValueError(
+                f"Le CIDR du boundary {boundary_name!r} doit être privé (RFC 1918) : {network}."
+            )
         result[boundary_name] = str(network)
     return result
 
