@@ -170,7 +170,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
 
     registry = scaleway.registry.Namespace(
         ctx.resource_name("registry"),
-        name="docia-shared",
+        name=ctx.resource_name("registry"),
         is_public=False,
         project_id=project_id,
         region=ctx.region,
@@ -179,16 +179,16 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
     )
 
     ci_app = scaleway.iam.Application(
-        "docia-ci-registry",
-        name="docia-ci-registry",
+        ctx.resource_name("ci-registry"),
+        name=ctx.resource_name("ci-registry"),
         description="GitHub Actions CI application for Document IA Container Registry",
         tags=ctx.default_tags(),
         opts=ctx.protect_options(protect=True),
     )
 
     ci_policy = scaleway.iam.Policy(
-        "docia-ci-registry-policy",
-        name="docia-ci-registry-policy",
+        ctx.resource_name("ci-registry-policy"),
+        name=ctx.resource_name("ci-registry-policy"),
         application_id=ci_app.id,
         description=(
             "Project-scoped Container Registry full access strictly reserved for GitHub Actions "
@@ -205,7 +205,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
     )
 
     ci_api_key = scaleway.iam.ApiKey(
-        "docia-ci-registry-api-key",
+        ctx.resource_name("ci-registry-api-key"),
         application_id=ci_app.id,
         default_project_id=project_id,
         description=(
