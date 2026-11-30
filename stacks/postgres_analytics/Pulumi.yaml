@@ -1,0 +1,8 @@
+name: postgres_analytics
+description: Layer 1B Document IA — Schemas/Roles/RBAC PostgreSQL 16 (docia_analytics) et Metabase Serverless Container
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

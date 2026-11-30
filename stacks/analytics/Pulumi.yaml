@@ -1,0 +1,8 @@
+name: analytics
+description: Layer 1B Document IA — Private Network analytics, PostgreSQL 16 RDB prive (IPAM) et VPC Network ACLs IPv4 /32 + IPv6 drop
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

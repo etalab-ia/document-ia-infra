@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Wrapper tunnel SSH ControlSocket pour `stacks/postgres_analytics`
+# =============================================================================
+# Usage: scripts/with_analytics_tunnel.sh <preview|up|refresh|destroy> <env>
+set -euo pipefail
+
+PROJECT_ROOT="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 <preview|up|refresh|destroy> <env>" >&2
+  exit 1
+fi
+
+PULUMI_CMD="$1"
+STACK_ENV="$2"
+
+case "$PULUMI_CMD" in
+  preview|up|refresh|destroy) ;;
+  *)
+    echo "❌ Commande Pulumi invalide : '$PULUMI_CMD' (attendu : preview, up, refresh, destroy)." >&2
+    exit 1
+    ;;
+esac
+
+if ! [[ "$STACK_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+  echo "❌ Nom d'environnement invalide : '$STACK_ENV'." >&2
+  exit 1
+fi
+
+validate_ipv4() {
+  local ip="$1"
+  local label="$2"
+  if ! [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "❌ Adresse IPv4 invalide pour ${label} : '${ip}'." >&2
+    return 1
+  fi
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<< "$ip"
+  local octet
+  for octet in "${octets[@]}"; do
+    if [ "${#octet}" -gt 1 ] && [[ "$octet" == 0* ]]; then
+      echo "❌ Adresse IPv4 invalide (zéro en tête) pour ${label} : '${ip}'." >&2
+      return 1
+    fi
+    if [ "$octet" -lt 0 ] || [ "$octet" -gt 255 ]; then
+      echo "❌ Adresse IPv4 hors plage pour ${label} : '${ip}'." >&2
+      return 1
+    fi
+  done
+}
+
+validate_port() {
+  local port="$1"
+  local label="$2"
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    echo "❌ Port TCP invalide pour ${label} : '${port}' (entier 1..65535 attendu)." >&2
+    return 1
+  fi
+}
+
+run_pulumi() {
+  local stack_dir="${PROJECT_ROOT}/stacks/postgres_analytics"
+  case "$PULUMI_CMD" in
+    preview)
+      echo "--> Preview stacks/postgres_analytics (${STACK_ENV})"
+      pulumi -C "$stack_dir" stack select "$STACK_ENV" --create
+      pulumi -C "$stack_dir" preview --stack "$STACK_ENV" --diff
+      ;;
+    up)
+      echo "--> Deploy stacks/postgres_analytics (${STACK_ENV})"
+      pulumi -C "$stack_dir" stack select "$STACK_ENV" --create
+      pulumi -C "$stack_dir" up --stack "$STACK_ENV"
+      ;;
+    refresh)
+      echo "--> Refresh stacks/postgres_analytics (${STACK_ENV})"
+      pulumi -C "$stack_dir" stack select "$STACK_ENV"
+      pulumi -C "$stack_dir" refresh --stack "$STACK_ENV" --diff
+      ;;
+    destroy)
+      echo "--> Destroy stacks/postgres_analytics (${STACK_ENV})"
+      pulumi -C "$stack_dir" destroy --stack "$STACK_ENV"
+      ;;
+  esac
+}
+
+if [ "${ANALYTICS_DIRECT_CONNECT:-0}" = "1" ]; then
+  echo "--> Connexion directe activée (ANALYTICS_DIRECT_CONNECT=1, sans tunnel SSH)"
+  run_pulumi
+  exit 0
+fi
+
+for required_bin in ssh jq pulumi; do
+  if ! command -v "$required_bin" >/dev/null 2>&1; then
+    echo "❌ Binaire requis introuvable dans le PATH : '${required_bin}'." >&2
+    exit 1
+  fi
+done
+
+BASTION_ENV="${ANALYTICS_BASTION_ENV:-staging}"
+if ! [[ "$BASTION_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+  echo "❌ ANALYTICS_BASTION_ENV invalide : '${BASTION_ENV}'." >&2
+  exit 1
+fi
+
+BASTION_PORT="${ANALYTICS_BASTION_PORT:-61000}"
+LOCAL_PORT="${ANALYTICS_TUNNEL_PORT:-15432}"
+validate_port "$BASTION_PORT" "ANALYTICS_BASTION_PORT"
+validate_port "$LOCAL_PORT" "ANALYTICS_TUNNEL_PORT"
+
+NETWORK_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/network" stack output --stack "$BASTION_ENV" --json)"
+BASTION_IP="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_public_ip // empty')"
+if [ -z "$BASTION_IP" ]; then
+  echo "❌ Impossible de lire stack_data.pgw_public_ip depuis stacks/network (${BASTION_ENV})." >&2
+  exit 1
+fi
+validate_ipv4 "$BASTION_IP" "pgw_public_ip"
+
+ANALYTICS_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/analytics" stack output --stack shared --json)"
+DB_HOST="$(printf '%s' "$ANALYTICS_OUTPUT_JSON" | jq -r '.stack_data.analytics_db_private_host // empty')"
+DB_PORT="$(printf '%s' "$ANALYTICS_OUTPUT_JSON" | jq -r '.stack_data.analytics_db_port // 5432')"
+if [ -z "$DB_HOST" ]; then
+  echo "❌ Impossible de lire stack_data.analytics_db_private_host depuis stacks/analytics (shared)." >&2
+  exit 1
+fi
+validate_ipv4 "$DB_HOST" "analytics_db_private_host"
+validate_port "$DB_PORT" "analytics_db_port"
+
+SOCK_DIR="$(mktemp -d /tmp/docia-tun.XXXXXX)"
+chmod 700 "$SOCK_DIR"
+CTL_SOCK="${SOCK_DIR}/s"
+
+cleanup() {
+  if [ -S "$CTL_SOCK" ]; then
+    ssh -S "$CTL_SOCK" -O exit "bastion@${BASTION_IP}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$SOCK_DIR"
+}
+trap cleanup EXIT INT TERM
+
+echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"
+ssh -M -S "$CTL_SOCK" -f -N \
+  -o ExitOnForwardFailure=yes \
+  -o BatchMode=yes \
+  -o ControlPersist=no \
+  -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 \
+  -o ConnectTimeout=10 \
+  -o StrictHostKeyChecking=accept-new \
+  -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \
+  -p "${BASTION_PORT}" \
+  "bastion@${BASTION_IP}"
+
+export ANALYTICS_TUNNEL_PORT="$LOCAL_PORT"
+run_pulumi
