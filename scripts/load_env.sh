@@ -3,7 +3,8 @@
 # Chargement isolé de l'environnement Document IA Infra (sourcé par flake.nix)
 # =============================================================================
 # Objectifs :
-#   1. Ne jamais lire ni modifier ~/.pulumi, ~/.config/scw, ~/.aws, ~/.kube ou ~/.config/helm
+#   1. Ne jamais lire ni modifier ~/.pulumi, ~/.config/scw, ~/.aws, ~/.kube,
+#      ~/.config/helm, ~/.pgpass, ~/.psql_history ou ~/.rediscli_history
 #   2. Ne stocker aucun secret ni identifiant interne (Project ID, nom de bucket) dans Git
 #   3. Utiliser la clé API IAM personnelle du développeur (traçabilité Grafana/Audit Trail)
 #   4. Charger PULUMI_STATE_BUCKET & PULUMI_CONFIG_PASSPHRASE depuis Scaleway Secret Manager
@@ -33,28 +34,41 @@ _docia_load_env() {
     umask 077
     mkdir -p \
       "$runtime_dir" \
+      "$runtime_dir/kube/cache" \
       "$runtime_dir/helm/cache" \
       "$runtime_dir/helm/config" \
       "$runtime_dir/helm/data"
     chmod 700 \
       "$runtime_dir" \
+      "$runtime_dir/kube" \
+      "$runtime_dir/kube/cache" \
       "$runtime_dir/helm" \
       "$runtime_dir/helm/cache" \
       "$runtime_dir/helm/config" \
       "$runtime_dir/helm/data"
     : > "$runtime_dir/scw-config.yaml"
     chmod 600 "$runtime_dir/scw-config.yaml"
-    if [ -f "$runtime_dir/kubeconfig" ]; then
+    if [ -f "$runtime_dir/kubeconfig" ] && [ ! -L "$runtime_dir/kubeconfig" ]; then
       chmod 600 "$runtime_dir/kubeconfig"
     fi
   )
   export DOCIA_INFRA_RUNTIME_DIR="$runtime_dir"
 
-  # Isolation kubectl & helm (ne jamais exposer ~/.kube/config ni ~/.config/helm)
+  # Isolation kubectl & helm (ne jamais exposer ~/.kube ni ~/.config/helm)
   export KUBECONFIG="$runtime_dir/kubeconfig"
+  export KUBECACHEDIR="$runtime_dir/kube/cache"
+  unset HELM_KUBECONTEXT HELM_NAMESPACE HELM_KUBEAPISERVER HELM_KUBETOKEN \
+    HELM_REPOSITORY_CONFIG HELM_REPOSITORY_CACHE HELM_PLUGINS HELM_DRIVER
   export HELM_CACHE_HOME="$runtime_dir/helm/cache"
   export HELM_CONFIG_HOME="$runtime_dir/helm/config"
   export HELM_DATA_HOME="$runtime_dir/helm/data"
+
+  # Isolation psql & redis-cli (éviter ~/.pgpass, ~/.psql_history et ~/.rediscli_history)
+  unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM
+  export PGPASSFILE="$runtime_dir/pgpass"
+  export PSQL_HISTORY="/dev/null"
+  unset REDISCLI_AUTH
+  export REDISCLI_HISTFILE="/dev/null"
 
   # Fichier scw vide en chmod 600 pour isoler ~/.config/scw sans warning de permissions
   export SCW_CONFIG_PATH="$runtime_dir/scw-config.yaml"

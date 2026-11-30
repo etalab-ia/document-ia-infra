@@ -1,9 +1,28 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 
 import pulumi
+
+_K8S_LABEL_VALUE_RE = re.compile(r"^[a-z0-9]([-a-z0-9_.]*[a-z0-9])?$")
+_K8S_LABEL_MAX_LEN = 63
+
+
+def _validate_k8s_label_value(value: str, field_name: str) -> str:
+    """Valide et normalise une valeur de label Kubernetes (RFC / API K8s, 1..63 caractères)."""
+    normalized = value.strip().lower()
+    if (
+        not normalized
+        or len(normalized) > _K8S_LABEL_MAX_LEN
+        or not _K8S_LABEL_VALUE_RE.fullmatch(normalized)
+    ):
+        raise ValueError(
+            f"Valeur de label Kubernetes invalide pour {field_name} : {value!r} "
+            "(1 à 63 caractères alphanumériques, '-', '_' ou '.')."
+        )
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,35 +46,42 @@ class InfraContext:
         )
 
     def resource_name(self, component: str, suffix: str | None = None) -> str:
-        """Génère un nom normalisé et isolé par environnement dans le projet unique DocumentIA."""
-        parts = ["docia", self.env, component]
+        """Génère un nom normalisé suivant la convention `<service>-documentia-<env>`.
+
+        Format strictement en minuscules avec tirets (`-`), compatible avec les
+        contraintes Scaleway Container Registry (OCI), Object Storage (S3),
+        Serverless Containers et Kubernetes (DNS-1123).
+
+        - Sans `suffix` : `<component>-documentia-<env>` (ex. `vpc-documentia-shared`).
+        - Avec `suffix` : `<component>-<suffix>-documentia-<env>`
+          (ex. `bucket-state-documentia-staging`).
+        """
         if suffix:
-            parts.append(suffix)
-        return "-".join(parts).lower()
+            return f"{component}-{suffix}-documentia-{self.env}".lower()
+        return f"{component}-documentia-{self.env}".lower()
 
     def default_tags(self) -> list[str]:
-        """Tags Scaleway standards appliqués aux ressources gérées par Pulumi."""
+        """Tags Scaleway standards au format `key=value` (compatible API Scaleway IAM)."""
         return [
-            "project:document-ia",
-            f"env:{self.env}",
-            f"stack:{self.stack_name}",
-            "managed-by:pulumi",
+            "project=document-ia",
+            f"env={self.env}",
+            f"stack={self.stack_name}",
+            "managed-by=pulumi",
         ]
 
     def tags_as_dict(self) -> dict[str, str]:
         """Convertit `default_tags()` en dictionnaire clé/valeur (buckets S3, K8s)."""
-        return dict(tag.split(":", 1) for tag in self.default_tags())
+        return dict(tag.split("=", 1) for tag in self.default_tags())
 
     def k8s_labels(self, component: str) -> dict[str, str]:
         """Retourne les labels Kubernetes standards Document IA pour un composant donné."""
-        normalized = component.strip().lower()
-        if not normalized:
-            raise ValueError("Le nom du composant Kubernetes ne peut pas être vide.")
+        normalized_component = _validate_k8s_label_value(component, "le composant Kubernetes")
+        normalized_env = _validate_k8s_label_value(self.env, "l'environnement Kubernetes")
         return {
-            "app.kubernetes.io/name": normalized,
+            "app.kubernetes.io/name": normalized_component,
             "app.kubernetes.io/part-of": "document-ia",
             "app.kubernetes.io/managed-by": "pulumi",
-            "docia.beta.gouv.fr/env": self.env.lower(),
+            "docia.beta.gouv.fr/env": normalized_env,
         }
 
     @property

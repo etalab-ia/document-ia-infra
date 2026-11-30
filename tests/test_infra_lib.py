@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import re
+import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any, cast
@@ -108,10 +110,11 @@ def test_infra_context_from_pulumi_with_env_vars(
 @pytest.mark.parametrize(
     ("env", "component", "suffix", "expected"),
     [
-        ("dev", "bucket", None, "docia-dev-bucket"),
-        ("preprod", "Bucket", "State", "docia-preprod-bucket-state"),
-        ("PROD", "DB", "", "docia-prod-db"),
-        ("dev", "vpc", "private-01", "docia-dev-vpc-private-01"),
+        ("shared", "vpc", None, "vpc-documentia-shared"),
+        ("shared", "registry", None, "registry-documentia-shared"),
+        ("staging", "Bucket", "State", "bucket-state-documentia-staging"),
+        ("PROD", "DB", "", "db-documentia-prod"),
+        ("dev", "vpc", "private-01", "vpc-private-01-documentia-dev"),
     ],
 )
 def test_infra_context_resource_name(
@@ -120,20 +123,41 @@ def test_infra_context_resource_name(
     suffix: str | None,
     expected: str,
 ) -> None:
-    """`resource_name` génère un identifiant normalisé en minuscules et isolé par environnement."""
+    """`resource_name` génère `<service>-documentia-<env>` normalisé en minuscules."""
     ctx = _sample_context(env=env, stack_name="core", project_id="proj-id")
     assert ctx.resource_name(component, suffix=suffix) == expected
 
 
 def test_infra_context_default_tags() -> None:
-    """`default_tags` retourne les tags Scaleway standards avec l'environnement et la stack."""
+    """`default_tags` retourne les tags Scaleway standards au format `key=value`."""
     ctx = _sample_context(env="preprod", stack_name="database", project_id="proj-id")
     assert ctx.default_tags() == [
-        "project:document-ia",
-        "env:preprod",
-        "stack:database",
-        "managed-by:pulumi",
+        "project=document-ia",
+        "env=preprod",
+        "stack=database",
+        "managed-by=pulumi",
     ]
+
+
+@pytest.mark.parametrize(
+    ("env", "stack_name"),
+    [
+        ("shared", "base"),
+        ("staging", "data"),
+        ("sandbox", "apps"),
+        ("prod", "k8s-core"),
+    ],
+)
+def test_infra_context_default_tags_match_scaleway_iam_regex(env: str, stack_name: str) -> None:
+    """Chaque tag retourné par `default_tags()` respecte la regex de l'API Scaleway IAM."""
+    scaleway_iam_tag_re = re.compile(r"^[a-zA-Z0-9._/\-=+@ ]+$")
+    ctx = _sample_context(env=env, stack_name=stack_name)
+    tags = ctx.default_tags()
+    assert tags
+    for tag in tags:
+        assert scaleway_iam_tag_re.fullmatch(tag) is not None, (
+            f"Tag incompatible avec l'API Scaleway IAM : {tag!r}"
+        )
 
 
 def test_infra_context_tags_as_dict() -> None:
@@ -177,6 +201,33 @@ def test_infra_context_k8s_labels_rejects_blank_component(invalid_component: str
     ctx = _sample_context()
     with pytest.raises(ValueError, match="composant Kubernetes"):
         ctx.k8s_labels(invalid_component)
+
+
+@pytest.mark.parametrize(
+    ("env", "component", "expected_match"),
+    [
+        ("staging", "worker ocr", "composant Kubernetes"),
+        ("staging", "api/v1", "composant Kubernetes"),
+        ("staging", "a" * 64, "composant Kubernetes"),
+        ("staging", "api@prod", "composant Kubernetes"),
+        ("staging", "-api", "composant Kubernetes"),
+        ("staging", "api-", "composant Kubernetes"),
+        ("prod/eu", "api", "environnement Kubernetes"),
+        ("staging 1", "api", "environnement Kubernetes"),
+        ("e" * 64, "api", "environnement Kubernetes"),
+        ("", "api", "environnement Kubernetes"),
+        ("-prod", "api", "environnement Kubernetes"),
+    ],
+)
+def test_infra_context_k8s_labels_rejects_invalid_kubernetes_values(
+    env: str,
+    component: str,
+    expected_match: str,
+) -> None:
+    """`k8s_labels` rejette les valeurs de composant ou d'environnement non conformes K8s."""
+    ctx = _sample_context(env=env)
+    with pytest.raises(ValueError, match=expected_match):
+        ctx.k8s_labels(component)
 
 
 @pytest.mark.parametrize(
@@ -259,6 +310,27 @@ def test_get_stack_reference_uses_organization_prefix(
     assert ref is fake_ref
 
 
+@pytest.mark.parametrize(
+    ("project_name", "env", "expected_match"),
+    [
+        ("", "prod", "Nom de projet Pulumi invalide"),
+        ("   ", "prod", "Nom de projet Pulumi invalide"),
+        ("organization/data", "prod", "Nom de projet Pulumi invalide"),
+        ("data", "", "Nom d'environnement Pulumi invalide"),
+        ("data", "   ", "Nom d'environnement Pulumi invalide"),
+        ("data", "prod/eu", "Nom d'environnement Pulumi invalide"),
+    ],
+)
+def test_get_stack_reference_rejects_invalid_identifiers(
+    project_name: str,
+    env: str,
+    expected_match: str,
+) -> None:
+    """`get_stack_reference` rejette `project_name` ou `env` vide ou contenant `/`."""
+    with pytest.raises(ValueError, match=expected_match):
+        get_stack_reference(project_name, env)
+
+
 def test_get_stack_data_requires_standard_output_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -298,6 +370,36 @@ def test_get_stack_secrets_wraps_output_as_secret(
     fake_ref.require_output.assert_called_once_with(STACK_SECRETS_KEY)
     secret_fn.assert_called_once_with(raw_output)
     assert output is wrapped_output
+
+
+def test_get_stack_secrets_forces_secret_even_without_upstream_secret_marker() -> None:
+    """`get_stack_secrets` force le secret même sans `secretOutputNames` côté stack amont."""
+    mocks = DocumentIAMocks(
+        resource_handlers={
+            "pulumi:pulumi:StackReference": lambda args: (
+                str((args.inputs or {}).get("name", args.name)),
+                {
+                    "name": str((args.inputs or {}).get("name", args.name)),
+                    "outputs": {
+                        STACK_SECRETS_KEY: {
+                            "db_password": "synthetic-unmarked-password",
+                        }
+                    },
+                    "secretOutputNames": [],
+                },
+            )
+        }
+    )
+
+    async def _run() -> None:
+        ref_secrets = get_stack_secrets("data", "staging")
+        db_password = ref_secrets.apply(lambda secrets: secrets["db_password"])
+
+        assert await is_output_secret(ref_secrets) is True
+        assert await is_output_secret(db_password) is True
+        assert await resolve_output(db_password) == "synthetic-unmarked-password"
+
+    run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
 
 
 def test_export_and_read_stack_data_vs_secrets_with_pulumi_mocks() -> None:
@@ -351,7 +453,7 @@ def test_export_stack_secrets_with_nested_resource_output() -> None:
     mocks = DocumentIAMocks()
 
     async def _run() -> None:
-        pwd = random.RandomPassword("docia-staging-db-pwd", length=32)
+        pwd = random.RandomPassword("db-pwd-documentia-staging", length=32)
         export_stack_secrets({"db_password": pwd.result})
 
         exported = get_exported_outputs()
@@ -360,7 +462,7 @@ def test_export_stack_secrets_with_nested_resource_output() -> None:
 
         assert await is_output_secret(exported_secrets_out) is True
         assert await resolve_output(exported_secrets_out) == {
-            "db_password": "mock-password-docia-staging-db-pwd"
+            "db_password": "mock-password-db-pwd-documentia-staging"
         }
 
     run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
@@ -434,9 +536,28 @@ def test_document_ia_mocks_synthesizes_providers_and_calls() -> None:
     run_with_pulumi_mocks(mocks, _run, project="foundation-test", stack="staging")
 
 
+def test_document_ia_mocks_synthesizes_zonal_scaleway_resource_id() -> None:
+    """`DocumentIAMocks` synthétise `<zone>/<name>-id` pour une ressource Scaleway zonale."""
+    mocks = DocumentIAMocks()
+
+    class _ZonalRdbInstance(pulumi.CustomResource):
+        def __init__(self, name: str, *, zone: str) -> None:
+            super().__init__("scaleway:rdb/instance:Instance", name, {"zone": zone})
+
+    async def _run() -> None:
+        instance = _ZonalRdbInstance("pg-documentia-staging", zone="fr-par-1")
+        assert await resolve_output(instance.id) == "fr-par-1/pg-documentia-staging-id"
+        recorded = mocks.find_resource("pg-documentia-staging")
+        assert recorded is not None
+        assert recorded.resource_id == "fr-par-1/pg-documentia-staging-id"
+
+    run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
+
+
 def test_stacks_test_build_with_pulumi_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test de démonstration de bout en bout sur `stacks/test/__main__.py` via `DocumentIAMocks`."""
     stack_dir = Path(__file__).resolve().parents[1] / "stacks" / "test"
+    monkeypatch.delitem(sys.modules, "outputs", raising=False)
     monkeypatch.syspath_prepend(str(stack_dir))
     monkeypatch.setenv("SCW_DEFAULT_REGION", "fr-par")
     monkeypatch.setenv("SCW_DEFAULT_ZONE", "fr-par-1")
@@ -457,12 +578,12 @@ def test_stacks_test_build_with_pulumi_mocks(monkeypatch: pytest.MonkeyPatch) ->
             "env": "staging",
             "stack_name": "test",
             "region": "fr-par",
-            "sample_resource_name": "docia-staging-sample",
+            "sample_resource_name": "sample-documentia-staging",
             "tags": [
-                "project:document-ia",
-                "env:staging",
-                "stack:test",
-                "managed-by:pulumi",
+                "project=document-ia",
+                "env=staging",
+                "stack=test",
+                "managed-by=pulumi",
             ],
             "message": "hello-document-ia-staging",
         }

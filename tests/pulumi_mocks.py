@@ -77,7 +77,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             RecordedResource(
                 type_token=args.typ,
                 name=args.name,
-                inputs=dict(args.inputs),
+                inputs=dict(args.inputs or {}),
                 resource_id=resource_id,
                 custom=bool(args.custom),
                 provider=args.provider,
@@ -119,7 +119,8 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         self,
         args: pulumi.runtime.MockResourceArgs,
     ) -> tuple[str, dict[str, Any]]:
-        ref_name = str(args.inputs.get("name", args.name))
+        inputs = args.inputs or {}
+        ref_name = str(inputs.get("name", args.name))
         outputs: dict[str, Any] = {}
         secret_output_names: list[str] = []
 
@@ -140,7 +141,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         self,
         args: pulumi.runtime.MockResourceArgs,
     ) -> tuple[str, dict[str, Any]]:
-        state: dict[str, Any] = dict(args.inputs)
+        state: dict[str, Any] = dict(args.inputs or {})
         resource_id = f"{args.name}-id"
 
         if args.typ == "random:index/randomPassword:RandomPassword":
@@ -157,8 +158,8 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             state.setdefault("endpoint", f"https://{bucket_name}.s3.{region}.scw.cloud")
             state.setdefault("apiEndpoint", f"https://s3.{region}.scw.cloud")
         elif args.typ.startswith("scaleway:"):
-            region = str(state.get("region", "fr-par"))
-            resource_id = f"{region}/{args.name}-id"
+            location = str(state.get("zone") or state.get("region") or "fr-par")
+            resource_id = f"{location}/{args.name}-id"
         elif args.typ.startswith("kubernetes:"):
             raw_metadata = state.get("metadata")
             metadata: dict[str, Any] = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
