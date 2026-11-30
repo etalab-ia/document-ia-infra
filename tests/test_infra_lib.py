@@ -228,6 +228,15 @@ def test_infra_context_require_project_id() -> None:
             _sample_context(project_id=empty_id).require_project_id()
 
 
+def test_infra_context_repr_masks_project_id() -> None:
+    """`repr(InfraContext)` masque `project_id` afin d'éviter sa fuite dans les logs."""
+    ctx = _sample_context(project_id="11111111-2222-3333-4444-555555555555")
+    rendered = repr(ctx)
+    assert "11111111-2222-3333-4444-555555555555" not in rendered
+    assert "project_id" not in rendered
+    assert "env='staging'" in rendered
+
+
 def test_infra_context_is_frozen() -> None:
     """`InfraContext` est immuable (`frozen=True`)."""
     ctx = _sample_context(env="dev", stack_name="test", project_id="")
@@ -241,6 +250,7 @@ def test_get_stack_reference_uses_organization_prefix(
     """`get_stack_reference` construit la référence `organization/<project>/<env>`."""
     fake_ref = MagicMock(name="stack_ref")
     stack_ref_cls = MagicMock(return_value=fake_ref)
+    monkeypatch.setattr(pulumi.runtime, "get_root_resource", lambda: None)
     monkeypatch.setattr(pulumi, "StackReference", stack_ref_cls)
 
     ref = get_stack_reference("network", "prod")
@@ -257,6 +267,7 @@ def test_get_stack_data_requires_standard_output_key(
     fake_ref = MagicMock(name="stack_ref")
     fake_ref.require_output.return_value = fake_output
     stack_ref_cls = MagicMock(return_value=fake_ref)
+    monkeypatch.setattr(pulumi.runtime, "get_root_resource", lambda: None)
     monkeypatch.setattr(pulumi, "StackReference", stack_ref_cls)
 
     output = get_stack_data("database", "preprod")
@@ -277,6 +288,7 @@ def test_get_stack_secrets_wraps_output_as_secret(
     stack_ref_cls = MagicMock(return_value=fake_ref)
     secret_fn = MagicMock(return_value=wrapped_output)
 
+    monkeypatch.setattr(pulumi.runtime, "get_root_resource", lambda: None)
     monkeypatch.setattr(pulumi, "StackReference", stack_ref_cls)
     monkeypatch.setattr(pulumi.Output, "secret", secret_fn)
 
@@ -289,7 +301,7 @@ def test_get_stack_secrets_wraps_output_as_secret(
 
 
 def test_export_and_read_stack_data_vs_secrets_with_pulumi_mocks() -> None:
-    """Vérifie en runtime Pulumi mocké que `stack_secrets` est secret et `stack_data` en clair."""
+    """Vérifie en runtime Pulumi mocké secret vs clair et déduplication `StackReference`."""
     mocks = DocumentIAMocks(
         stack_outputs={
             "organization/data/staging": {
@@ -329,8 +341,29 @@ def test_export_and_read_stack_data_vs_secrets_with_pulumi_mocks() -> None:
         assert await is_output_secret(ref_secrets) is True
         assert await resolve_output(ref_data) == {"db_host": "10.0.1.10", "db_port": 5432}
         assert await resolve_output(ref_secrets) == {"db_password": "synthetic-test-password"}
+        assert len(mocks.resources_by_type("pulumi:pulumi:StackReference")) == 1
 
     run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+
+
+def test_export_stack_secrets_with_nested_resource_output() -> None:
+    """`export_stack_secrets` conserve le marquage secret avec un `pulumi.Output` imbriqué."""
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        pwd = random.RandomPassword("docia-staging-db-pwd", length=32)
+        export_stack_secrets({"db_password": pwd.result})
+
+        exported = get_exported_outputs()
+        assert STACK_SECRETS_KEY in exported
+        exported_secrets_out = pulumi.Output.from_input(exported[STACK_SECRETS_KEY])
+
+        assert await is_output_secret(exported_secrets_out) is True
+        assert await resolve_output(exported_secrets_out) == {
+            "db_password": "mock-password-docia-staging-db-pwd"
+        }
+
+    run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
 
 
 def test_document_ia_mocks_synthesizes_providers_and_calls() -> None:
@@ -350,6 +383,12 @@ def test_document_ia_mocks_synthesizes_providers_and_calls() -> None:
         },
     )
 
+    class _Widget(pulumi.CustomResource):
+        value: pulumi.Output[str]
+
+        def __init__(self, name: str, *, value: str) -> None:
+            super().__init__("custom:example:Widget", name, {"value": value})
+
     async def _run() -> None:
         ctx = _sample_context(env="staging", stack_name="foundation-test")
 
@@ -367,6 +406,7 @@ def test_document_ia_mocks_synthesizes_providers_and_calls() -> None:
         )
         db = postgresql.Database(ctx.resource_name("pg-db"), name="document_ia")
         folder = grafana.oss.Folder(ctx.resource_name("grafana-folder"), title="Document IA")
+        widget = _Widget(ctx.resource_name("widget"), value="custom-ok")
 
         invoke_result = pulumi.runtime.invoke(
             "scaleway:account/getProject:getProject",
@@ -380,10 +420,13 @@ def test_document_ia_mocks_synthesizes_providers_and_calls() -> None:
         assert (await resolve_output(ns.metadata))["name"] == "document-ia"
         assert (await resolve_output(db.name)) == "document_ia"
         assert (await resolve_output(folder.uid)) == f"uid-{ctx.resource_name('grafana-folder')}"
+        assert (await resolve_output(widget.id)) == f"custom-{ctx.resource_name('widget')}"
+        assert (await resolve_output(widget.value)) == "custom-ok"
         assert invoke_result.value == {"id": "proj-mock-id", "name": "document-ia"}
 
         assert len(mocks.resources_by_type("random:index/randomPassword:RandomPassword")) == 1
         assert len(mocks.resources_by_type("scaleway:object/bucket:Bucket")) == 1
+        assert len(mocks.resources_by_type("custom:example:Widget")) == 1
         assert mocks.find_resource(ctx.resource_name("docs-bucket")) is not None
         assert mocks.find_resource("non-existent-resource") is None
         assert len(mocks.calls_by_token("scaleway:account/getProject:getProject")) == 1

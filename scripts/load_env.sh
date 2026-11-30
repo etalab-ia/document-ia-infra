@@ -44,6 +44,9 @@ _docia_load_env() {
       "$runtime_dir/helm/data"
     : > "$runtime_dir/scw-config.yaml"
     chmod 600 "$runtime_dir/scw-config.yaml"
+    if [ -f "$runtime_dir/kubeconfig" ]; then
+      chmod 600 "$runtime_dir/kubeconfig"
+    fi
   )
   export DOCIA_INFRA_RUNTIME_DIR="$runtime_dir"
 

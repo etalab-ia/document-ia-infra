@@ -32,7 +32,7 @@ up: ## Déploie stacks/$(stack) pour $(env)
 
 refresh: ## Synchronise l'état Pulumi avec les ressources réelles (contrôle de drift)
 	@echo "--> Refresh stacks/$(stack) ($(env))"
-	@pulumi -C stacks/$(stack) stack select $(env) --create
+	@pulumi -C stacks/$(stack) stack select $(env)
 	@pulumi -C stacks/$(stack) refresh --stack $(env) --diff
 
 destroy: ## Détruit les ressources de stacks/$(stack) pour $(env)

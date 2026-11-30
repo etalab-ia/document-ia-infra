@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pulumi
 
@@ -12,7 +12,7 @@ class InfraContext:
 
     env: str
     stack_name: str
-    project_id: str
+    project_id: str = field(repr=False)
     region: str
     zone: str
 
