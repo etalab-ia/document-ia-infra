@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -1086,7 +1087,9 @@ for ((i=0; i<${{#args[@]}}; i++)); do
   if [ "${{args[$i]}}" = "--dest-authfile" ]; then
     auth_path="${{args[$((i+1))]}}"
     dirname "$auth_path" > "{auth_dir_file}"
-    (stat -f "%Lp" "$auth_path" 2>/dev/null || stat -c "%a" "$auth_path") > "{auth_mode_file}"
+    "{sys.executable}" -c \
+      'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' \
+      "$auth_path" > "{auth_mode_file}"
   elif [ "${{args[$i]}}" = "--digestfile" ]; then
     echo "{_OTHER_DIGEST}" > "${{args[$((i+1))]}}"
   fi
