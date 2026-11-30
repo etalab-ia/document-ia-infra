@@ -103,7 +103,7 @@ class _FakeConfig:
 
 
 def test_load_network_config_applies_defaults_by_env() -> None:
-    """`load_network_config` applique VPC-GW-S/M selon env et bastion_enabled=True par défaut."""
+    """`load_network_config` applique VPC-GW-S/M et bastion_enabled=False par défaut en prod."""
     non_prod_cfg = load_network_config(cast(pulumi.Config, _FakeConfig({})), is_prod=False)
     assert non_prod_cfg.base_env == "shared"
     assert non_prod_cfg.gateway_type == "VPC-GW-S"
@@ -114,7 +114,7 @@ def test_load_network_config_applies_defaults_by_env() -> None:
     prod_cfg = load_network_config(cast(pulumi.Config, _FakeConfig({})), is_prod=True)
     assert prod_cfg.base_env == "shared"
     assert prod_cfg.gateway_type == "VPC-GW-M"
-    assert prod_cfg.bastion_enabled is True
+    assert prod_cfg.bastion_enabled is False
     assert prod_cfg.bastion_port == 61000
     assert prod_cfg.bastion_allowed_ips is None
 
@@ -128,18 +128,18 @@ def test_load_network_config_reads_explicit_values_and_rejects_bad_types() -> No
                 {
                     "base_env": "shared",
                     "gateway_type": "VPC-GW-L",
-                    "bastion_enabled": False,
+                    "bastion_enabled": True,
                     "bastion_port": 2222,
-                    "bastion_allowed_ips": ["203.0.113.10/32", "2001:db8::/32"],
+                    "bastion_allowed_ips": ["203.0.113.10/32", "198.51.100.0/24"],
                 }
             ),
         ),
         is_prod=True,
     )
     assert cfg.gateway_type == "VPC-GW-L"
-    assert cfg.bastion_enabled is False
+    assert cfg.bastion_enabled is True
     assert cfg.bastion_port == 2222
-    assert cfg.bastion_allowed_ips == ("203.0.113.10/32", "2001:db8::/32")
+    assert cfg.bastion_allowed_ips == ("203.0.113.10/32", "198.51.100.0/24")
 
     with pytest.raises(ValueError, match="liste de CIDRs"):
         load_network_config(
@@ -159,7 +159,16 @@ def test_load_network_config_reads_explicit_values_and_rejects_bad_types() -> No
             NetworkStackConfig(
                 gateway_type="VPC-GW-S",
                 bastion_enabled=True,
+                bastion_port=1024,
                 bastion_allowed_ips=["198.51.100.0/24"],
+            ),
+        ),
+        (
+            "staging",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-S",
+                bastion_enabled=True,
+                bastion_port=59999,
             ),
         ),
         (
@@ -167,7 +176,8 @@ def test_load_network_config_reads_explicit_values_and_rejects_bad_types() -> No
             NetworkStackConfig(
                 gateway_type="VPC-GW-M",
                 bastion_enabled=True,
-                bastion_allowed_ips=["203.0.113.10/32", "2001:db8:abcd::/48"],
+                bastion_port=61000,
+                bastion_allowed_ips=["203.0.113.10/32", "192.0.2.0/24"],
             ),
         ),
         (
@@ -201,38 +211,67 @@ def test_validate_network_config_accepts_valid_configs(
         ("staging", NetworkStackConfig(gateway_type=""), "Type de Public Gateway"),
         ("staging", NetworkStackConfig(bastion_port=0), "bastion_port"),
         ("staging", NetworkStackConfig(bastion_port=-1), "bastion_port"),
+        ("staging", NetworkStackConfig(bastion_port=22), "bastion_port"),
+        ("staging", NetworkStackConfig(bastion_port=1023), "bastion_port"),
+        ("staging", NetworkStackConfig(bastion_port=60000), "bastion_port"),
+        ("staging", NetworkStackConfig(bastion_port=65535), "bastion_port"),
         ("staging", NetworkStackConfig(bastion_port=65536), "bastion_port"),
         ("staging", NetworkStackConfig(bastion_enabled=cast(Any, "true")), "bastion_enabled"),
         ("staging", NetworkStackConfig(bastion_port=cast(Any, True)), "bastion_port"),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=["203.0.113.10"]),
-            "CIDR IPv4/IPv6 strict invalide",
+            "CIDR IPv4 strict invalide",
         ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=[""]),
-            "CIDR IPv4/IPv6 strict invalide",
+            "CIDR IPv4 strict invalide",
         ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=[" 203.0.113.10/32 "]),
-            "CIDR IPv4/IPv6 strict invalide",
+            "CIDR IPv4 strict invalide",
         ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=["203.0.113.10/24"]),
-            "CIDR IPv4/IPv6 strict invalide",
+            "CIDR IPv4 strict invalide",
         ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=["not-a-cidr"]),
-            "CIDR IPv4/IPv6 strict invalide",
+            "CIDR IPv4 strict invalide",
+        ),
+        (
+            "staging",
+            NetworkStackConfig(bastion_allowed_ips=["2001:db8::/32"]),
+            "CIDR IPv4 strict invalide",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["::/0"],
+            ),
+            "CIDR IPv4 strict invalide",
         ),
         (
             "staging",
             NetworkStackConfig(bastion_allowed_ips=cast(Any, "203.0.113.10/32")),
             "pas une chaîne brute",
+        ),
+        # Anti fail-open Scaleway : liste explicitement vide rejetée même en non-prod
+        (
+            "staging",
+            NetworkStackConfig(bastion_enabled=True, bastion_allowed_ips=[]),
+            "liste vide",
+        ),
+        (
+            "sandbox",
+            NetworkStackConfig(bastion_enabled=True, bastion_allowed_ips=[]),
+            "liste vide",
         ),
         # Garde-fous fail-closed en production
         (
@@ -260,16 +299,34 @@ def test_validate_network_config_accepts_valid_configs(
                 bastion_enabled=True,
                 bastion_allowed_ips=["0.0.0.0/0"],
             ),
-            "aucune plage /0",
+            "préfixe CIDR trop large",
         ),
         (
             "prod",
             NetworkStackConfig(
                 gateway_type="VPC-GW-M",
                 bastion_enabled=True,
-                bastion_allowed_ips=["::/0"],
+                bastion_allowed_ips=["0.0.0.0/1", "128.0.0.0/1"],
             ),
-            "aucune plage /0",
+            "préfixe CIDR trop large",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["1.0.0.0/8"],
+            ),
+            "préfixe CIDR trop large",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["198.50.0.0/15"],
+            ),
+            "préfixe CIDR trop large",
         ),
         (
             "prod",
@@ -278,7 +335,107 @@ def test_validate_network_config_accepts_valid_configs(
                 bastion_enabled=True,
                 bastion_allowed_ips=["203.0.113.10/32", "0.0.0.0/0"],
             ),
-            "aucune plage /0",
+            "préfixe CIDR trop large",
+        ),
+        # Plages IPv4 non routables / privées interdites en production
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["0.0.0.0/24"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["10.0.0.0/8"],
+            ),
+            "fail-closed",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["10.0.0.0/24"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["172.16.4.0/22"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["192.168.1.0/24"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["127.0.0.1/32"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["169.254.1.0/24"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["100.64.0.0/10"],
+            ),
+            "fail-closed",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["100.64.0.0/16"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["224.0.0.0/24"],
+            ),
+            "non routable/privée",
+        ),
+        (
+            "prod",
+            NetworkStackConfig(
+                gateway_type="VPC-GW-M",
+                bastion_enabled=True,
+                bastion_allowed_ips=["240.0.0.0/24"],
+            ),
+            "non routable/privée",
         ),
     ],
 )
@@ -297,46 +454,54 @@ def test_validate_network_config_rejects_invalid_inputs(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("env", ["staging", "sandbox"])
-def test_pulumi_non_prod_yaml_loads_and_validates(env: str) -> None:
-    """`Pulumi.{staging,sandbox}.yaml` sont valides et conformes (VPC-GW-S, bastion actif)."""
+def _load_yaml_stack_config(env: str) -> tuple[dict[str, Any], NetworkStackConfig]:
     yaml_path = _REPO_ROOT / "stacks" / "network" / f"Pulumi.{env}.yaml"
     raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     assert isinstance(raw, dict)
     config_map = raw["config"]
+    assert isinstance(config_map, dict)
+    stripped = {str(k).removeprefix("network:"): v for k, v in config_map.items()}
+    cfg = load_network_config(cast(pulumi.Config, _FakeConfig(stripped)), is_prod=(env == "prod"))
+    return config_map, cfg
 
-    assert config_map["network:gateway_type"] == "VPC-GW-S"
-    assert str(config_map["network:bastion_enabled"]).lower() == "true"
-    assert int(config_map["network:bastion_port"]) == 61000
+
+@pytest.mark.parametrize("env", ["staging", "sandbox"])
+def test_pulumi_non_prod_yaml_loads_and_validates(env: str) -> None:
+    """`Pulumi.{staging,sandbox}.yaml` chargent via `load_network_config` (VPC-GW-S, bastion)."""
+    config_map, cfg = _load_yaml_stack_config(env)
+
     assert "network:bastion_allowed_ips" not in config_map
+    assert cfg.gateway_type == "VPC-GW-S"
+    assert cfg.bastion_enabled is True
+    assert cfg.bastion_port == 61000
+    assert cfg.bastion_allowed_ips is None
 
-    cfg = NetworkStackConfig(
-        gateway_type=config_map["network:gateway_type"],
-        bastion_enabled=str(config_map["network:bastion_enabled"]).lower() == "true",
-        bastion_port=int(config_map["network:bastion_port"]),
-    )
     validate_network_config(_network_context(env), cfg)
 
 
-def test_pulumi_prod_yaml_is_fail_closed_without_allowed_ips() -> None:
-    """`Pulumi.prod.yaml` configure VPC-GW-M + bastion=true et échoue fail-closed sans allowlist."""
-    yaml_path = _REPO_ROOT / "stacks" / "network" / "Pulumi.prod.yaml"
-    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    assert isinstance(raw, dict)
-    config_map = raw["config"]
+def test_pulumi_prod_yaml_defaults_to_break_glass_disabled() -> None:
+    """`Pulumi.prod.yaml` configure VPC-GW-M + bastion=false (break-glass ADR-008) et valide."""
+    config_map, cfg = _load_yaml_stack_config("prod")
 
-    assert config_map["network:gateway_type"] == "VPC-GW-M"
-    assert str(config_map["network:bastion_enabled"]).lower() == "true"
-    assert int(config_map["network:bastion_port"]) == 61000
     assert "network:bastion_allowed_ips" not in config_map
+    assert cfg.gateway_type == "VPC-GW-M"
+    assert cfg.bastion_enabled is False
+    assert cfg.bastion_port == 61000
+    assert cfg.bastion_allowed_ips is None
 
-    cfg = NetworkStackConfig(
-        gateway_type=config_map["network:gateway_type"],
-        bastion_enabled=str(config_map["network:bastion_enabled"]).lower() == "true",
-        bastion_port=int(config_map["network:bastion_port"]),
+    # Déploiement/preview propre depuis Git en mode break-glass désactivé
+    validate_network_config(_network_context("prod"), cfg)
+
+    # Si l'opérateur active bastion_enabled=True sans fournir d'allowlist, garde-fou fail-closed
+    break_glass_without_allowlist = NetworkStackConfig(
+        base_env=cfg.base_env,
+        gateway_type=cfg.gateway_type,
+        bastion_enabled=True,
+        bastion_port=cfg.bastion_port,
+        bastion_allowed_ips=cfg.bastion_allowed_ips,
     )
     with pytest.raises(ValueError, match="fail-closed"):
-        validate_network_config(_network_context("prod"), cfg)
+        validate_network_config(_network_context("prod"), break_glass_without_allowlist)
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +693,31 @@ def test_build_network_stack_prod_enforces_sizing_allowlist_and_protection() -> 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
 
 
+def test_build_network_stack_deduplicates_bastion_allowed_ips() -> None:
+    """`build_network_stack` déduplique et canonicalise `allowedIpRanges` (idempotence 0 diff)."""
+    mocks = DocumentIAMocks()
+    ctx = _network_context("prod")
+    cfg = NetworkStackConfig(
+        gateway_type="VPC-GW-M",
+        bastion_enabled=True,
+        bastion_port=61000,
+        bastion_allowed_ips=["203.0.113.10/32", "203.0.113.10/32", "198.51.100.0/24"],
+    )
+
+    async def _scenario() -> None:
+        base_out = pulumi.Output.from_input(_mock_base_output())
+        build_network_stack(ctx, cfg, base_out)
+
+        exported = get_exported_outputs()
+        await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+
+        pgws = mocks.resources_by_type("scaleway:network/publicGateway:PublicGateway")
+        assert len(pgws) == 1
+        assert pgws[0].inputs["allowedIpRanges"] == ["203.0.113.10/32", "198.51.100.0/24"]
+
+    run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
+
+
 def test_build_network_stack_prod_allows_explicit_bastion_disabled() -> None:
     """En prod avec bastion_enabled=False, allowed_ip_ranges reste None."""
     mocks = DocumentIAMocks()
@@ -565,6 +755,37 @@ def test_build_network_stack_fails_explicitly_when_boundary_missing_from_base() 
 
     with pytest.raises(ValueError, match="absent de base.boundary_subnet_cidrs"):
         run_with_pulumi_mocks(mocks, _scenario, project="network", stack="preview-42")
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "bad_value"),
+    [
+        ("vpc_id", ""),
+        ("vpc_id", None),
+        ("cockpit_loki_url", ""),
+        ("cockpit_loki_url", None),
+    ],
+)
+def test_build_network_stack_fails_explicitly_when_base_required_str_missing(
+    missing_key: str,
+    bad_value: Any,
+) -> None:
+    """Une erreur explicite `ValueError` est levée si `vpc_id` ou `cockpit_loki_url` manque."""
+    mocks = DocumentIAMocks()
+    ctx = _network_context("staging")
+    cfg = NetworkStackConfig()
+    broken_base = dict(_mock_base_output())
+    if bad_value is None:
+        broken_base.pop(missing_key)
+    else:
+        broken_base[missing_key] = bad_value
+
+    def _scenario() -> None:
+        base_out = pulumi.Output.from_input(cast(BaseStackOutput, broken_base))
+        build_network_stack(ctx, cfg, base_out)
+
+    with pytest.raises(ValueError, match=f"Champ '{missing_key}' absent ou vide"):
+        run_with_pulumi_mocks(mocks, _scenario, project="network", stack="staging")
 
 
 def test_build_network_stack_requires_project_id() -> None:

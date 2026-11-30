@@ -24,8 +24,21 @@ _DEFAULT_BASE_ENV = "shared"
 _DEFAULT_GATEWAY_TYPE_NON_PROD = "VPC-GW-S"
 _DEFAULT_GATEWAY_TYPE_PROD = "VPC-GW-M"
 _DEFAULT_BASTION_PORT = 61000
-_MIN_PORT = 1
-_MAX_PORT = 65535
+_MIN_CUSTOM_BASTION_PORT = 1024
+_MAX_CUSTOM_BASTION_PORT = 59999
+_MIN_PROD_IPV4_PREFIXLEN = 16
+
+_DISALLOWED_BASTION_IPV4_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("0.0.0.0/8"),  # This network / unspecified
+    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.IPv4Network("127.0.0.0/8"),  # Loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local
+    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918
+    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
+    ipaddress.IPv4Network("224.0.0.0/4"),  # Multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),  # Reserved / broadcast
+)
 
 _ALLOWED_GATEWAY_TYPES: frozenset[str] = frozenset(
     {"VPC-GW-S", "VPC-GW-M", "VPC-GW-L", "VPC-GW-XL"}
@@ -68,8 +81,11 @@ def load_network_config(config: pulumi.Config, *, is_prod: bool = False) -> Netw
     raw_gateway_type = config.get("gateway_type")
     gateway_type = default_gateway_type if raw_gateway_type is None else raw_gateway_type.strip()
 
+    default_bastion_enabled = not is_prod
     raw_bastion_enabled = config.get_bool("bastion_enabled")
-    bastion_enabled = True if raw_bastion_enabled is None else raw_bastion_enabled
+    bastion_enabled = (
+        default_bastion_enabled if raw_bastion_enabled is None else raw_bastion_enabled
+    )
 
     raw_bastion_port = config.get_int("bastion_port")
     bastion_port = _DEFAULT_BASTION_PORT if raw_bastion_port is None else raw_bastion_port
@@ -101,20 +117,26 @@ def load_network_config(config: pulumi.Config, *, is_prod: bool = False) -> Netw
     )
 
 
-def _parse_strict_cidr(cidr: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
-    """Valide qu'un CIDR IPv4 ou IPv6 est strictement formé (préfixe explicite, sans bits hôte)."""
+def _is_valid_scaleway_bastion_port(port: int) -> bool:
+    """Vérifie que le port Bastion respecte la plage acceptée par Scaleway Public Gateway."""
+    return (
+        _MIN_CUSTOM_BASTION_PORT <= port <= _MAX_CUSTOM_BASTION_PORT
+        or port == _DEFAULT_BASTION_PORT
+    )
+
+
+def _parse_strict_ipv4_cidr(cidr: str) -> ipaddress.IPv4Network:
+    """Valide qu'un CIDR IPv4 est strictement formé (préfixe explicite, sans bits hôte)."""
     if not isinstance(cidr, str) or not cidr or cidr != cidr.strip() or "/" not in cidr:
-        raise ValueError(f"CIDR IPv4/IPv6 strict invalide dans bastion_allowed_ips : {cidr!r}")
+        raise ValueError(f"CIDR IPv4 strict invalide dans bastion_allowed_ips : {cidr!r}")
     try:
-        return ipaddress.ip_network(cidr, strict=True)
-    except ValueError as exc:
-        raise ValueError(
-            f"CIDR IPv4/IPv6 strict invalide dans bastion_allowed_ips : {cidr!r}"
-        ) from exc
+        return ipaddress.IPv4Network(cidr, strict=True)
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError) as exc:
+        raise ValueError(f"CIDR IPv4 strict invalide dans bastion_allowed_ips : {cidr!r}") from exc
 
 
-def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> None:
-    """Valide les garde-fous plan-time de `stacks/network` (env, gateway, Bastion fail-closed)."""
+def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> tuple[str, ...] | None:
+    """Valide les garde-fous plan-time de `stacks/network` et retourne les CIDRs normalisés."""
     if ctx.env == "shared":
         raise ValueError(
             "La stack Layer 1A `network` ne peut pas être déployée avec env='shared' "
@@ -144,22 +166,28 @@ def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> None:
     if (
         isinstance(cfg.bastion_port, bool)
         or not isinstance(cfg.bastion_port, int)
-        or cfg.bastion_port < _MIN_PORT
-        or cfg.bastion_port > _MAX_PORT
+        or not _is_valid_scaleway_bastion_port(cfg.bastion_port)
     ):
         raise ValueError(
-            f"bastion_port doit être un entier compris entre {_MIN_PORT} et {_MAX_PORT} "
+            f"bastion_port doit être un entier compris entre {_MIN_CUSTOM_BASTION_PORT} "
+            f"et {_MAX_CUSTOM_BASTION_PORT}, ou {_DEFAULT_BASTION_PORT} "
             f"(reçu : {cfg.bastion_port!r})."
         )
 
-    parsed_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    parsed_networks: list[ipaddress.IPv4Network] = []
     if cfg.bastion_allowed_ips is not None:
         if isinstance(cfg.bastion_allowed_ips, str):
             raise ValueError(
                 "bastion_allowed_ips doit être une séquence de CIDRs, pas une chaîne brute."
             )
+        if cfg.bastion_enabled and len(cfg.bastion_allowed_ips) == 0:
+            raise ValueError(
+                "bastion_allowed_ips ne peut pas être une liste vide lorsque bastion_enabled=True "
+                "(fail-closed : Scaleway interpréterait une valeur absente comme 0.0.0.0/0 ; "
+                "omettez la clé en non-prod ou définissez bastion_enabled=False)."
+            )
         for cidr in cfg.bastion_allowed_ips:
-            parsed_networks.append(_parse_strict_cidr(cidr))
+            parsed_networks.append(_parse_strict_ipv4_cidr(cidr))
 
     if ctx.is_prod and cfg.bastion_enabled:
         if not parsed_networks:
@@ -168,11 +196,28 @@ def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> None:
                 "non vide lorsque bastion_enabled=True en production."
             )
         for net in parsed_networks:
-            if net.prefixlen == 0:
+            if net.prefixlen < _MIN_PROD_IPV4_PREFIXLEN:
                 raise ValueError(
-                    "Garde-fou production (fail-closed) : aucune plage /0 "
-                    f"(0.0.0.0/0 ou ::/0) n'est autorisée dans bastion_allowed_ips (reçu : {net})."
+                    "Garde-fou production (fail-closed) : préfixe CIDR trop large dans "
+                    f"bastion_allowed_ips (minimum /{_MIN_PROD_IPV4_PREFIXLEN}, reçu : {net})."
                 )
+            if any(net.overlaps(blocked) for blocked in _DISALLOWED_BASTION_IPV4_NETS):
+                raise ValueError(
+                    "Garde-fou production (fail-closed) : plage IPv4 non routable/privée "
+                    f"interdite dans bastion_allowed_ips (reçu : {net})."
+                )
+
+    if cfg.bastion_allowed_ips is None:
+        return None
+    return tuple(dict.fromkeys(str(net) for net in parsed_networks))
+
+
+def _resolve_base_str(base_output: Mapping[str, object], key: str) -> str:
+    """Résout un champ texte non vide depuis `BaseStackOutput` avec erreur explicite."""
+    value = base_output.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Champ {key!r} absent ou vide dans BaseStackOutput (reçu : {value!r}).")
+    return value
 
 
 def _resolve_boundary_subnet_cidr(base_output: BaseStackOutput, boundary: str) -> str:
@@ -199,12 +244,12 @@ def build_network_stack(
     base_output: pulumi.Output[BaseStackOutput],
 ) -> NetworkStackResources:
     """Construit la stack Layer 1A `network` et exporte `stack_data` et `stack_secrets`."""
-    validate_network_config(ctx, cfg)
+    normalized_allowed_ips = validate_network_config(ctx, cfg)
     project_id = ctx.require_project_id()
 
-    vpc_id = base_output.apply(lambda out: out["vpc_id"])
+    vpc_id = base_output.apply(lambda out: _resolve_base_str(out, "vpc_id"))
     subnet_cidr = base_output.apply(lambda out: _resolve_boundary_subnet_cidr(out, ctx.env))
-    cockpit_loki_url = base_output.apply(lambda out: out["cockpit_loki_url"])
+    cockpit_loki_url = base_output.apply(lambda out: _resolve_base_str(out, "cockpit_loki_url"))
 
     private_network = scaleway.network.PrivateNetwork(
         ctx.resource_name("pn"),
@@ -226,7 +271,7 @@ def build_network_stack(
     )
 
     allowed_ip_ranges = (
-        list(cfg.bastion_allowed_ips) if (cfg.bastion_enabled and cfg.bastion_allowed_ips) else None
+        list(normalized_allowed_ips) if (cfg.bastion_enabled and normalized_allowed_ips) else None
     )
 
     pgw = scaleway.network.PublicGateway(
