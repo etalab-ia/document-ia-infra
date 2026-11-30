@@ -2,7 +2,7 @@ env ?= dev
 stack ?= test
 version ?=
 
-.PHONY: help bootstrap stack-init preview up refresh destroy output mirror-metabase lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -20,6 +20,42 @@ bootstrap: ## Initialise une 1ère fois le bucket S3 de state + le secret Scalew
 stack-init: ## Crée ou sélectionne la stack Pulumi (stack=$(stack), env=$(env))
 	@echo "--> Init/Select stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
+
+stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
+	@echo "================================================================================"
+	@echo "  Document IA Infra — Ordre de déploiement & dépendances des stacks (DAG)"
+	@echo "================================================================================"
+	@echo ""
+	@echo "  Layer 0  (singleton, 0 SSH) : stacks/base (env=shared)"
+	@echo "           └── VPC vpc-documentia-shared, Cockpit logs, Container Registry"
+	@echo "           Commande : make up stack=base env=shared"
+	@echo ""
+	@echo "  Layer 1A (par boundary)     : stacks/network (env=staging | sandbox | prod)"
+	@echo "           ├── Dépend de : stacks/base (shared)"
+	@echo "           ├── PrivateNetwork, Public Gateway NAT/Bastion, LB IP, Cockpit token"
+	@echo "           └── Commandes :"
+	@echo "                 make up stack=network env=staging   # Bastion SSH requis pour Layer 1B"
+	@echo "                 make up stack=network env=sandbox"
+	@echo "                 make up stack=network env=prod      # Bastion break-glass off par défaut"
+	@echo ""
+	@echo "  Layer 1B-1 (singleton, 0 SSH) : stacks/analytics (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared)"
+	@echo "           ├── pn-analytics, PG 16 privé (enable_ipam=True), VPC ACLs IPv4/IPv6 (drop)"
+	@echo "           ├── ⚠️  INVARIANT SÉCURITÉ : déployer AVANT Layer 2 / 3 / 4"
+	@echo "           └── Commande : make up stack=analytics env=shared"
+	@echo ""
+	@echo "  Layer 1B-2 (singleton, SSH via Bastion staging) : stacks/postgres_analytics (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (staging), stacks/analytics (shared)"
+	@echo "           ├── Schémas SQL (data_*, dbt_dev, dbt_prod), RBAC PG 16, Metabase Serverless"
+	@echo "           ├── 1) Miroirer Metabase : make mirror-metabase version=v0.54.5"
+	@echo "           └── 2) Déployer          : make up stack=postgres_analytics env=shared"
+	@echo "               (Fallback Bastion : ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared)"
+	@echo ""
+	@echo "  Layers suivants (à venir, dépendent de base + network + analytics) :"
+	@echo "    • Layer 2 : stacks/data         (env=staging | sandbox | prod)"
+	@echo "    • Layer 3 : stacks/cluster      (env=staging | sandbox | prod)"
+	@echo "    • Layer 4 : stacks/apps         (env=staging | sandbox | prod)"
+	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)

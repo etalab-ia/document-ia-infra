@@ -12,6 +12,9 @@ Dépôt d'Infrastructure as Code (**IaC**) pour le projet **Document IA**, dépl
 > * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architecture globale, diagrammes et décisions techniques (ADRs).
 > * [docs/SECURITY_AND_SECRETS.md](docs/SECURITY_AND_SECRETS.md) — Modèle de sécurité, matrice d'isolation locale et matrice IAM Scaleway.
 > * [docs/VULNERABILITY_MANAGEMENT_POLICY.md](docs/VULNERABILITY_MANAGEMENT_POLICY.md) — Politique CI/CD de sécurité : OSV-Scanner (Politique D7), Gitleaks, Dependabot et Branch Protection.
+> * [docs/STACK_BASE.md](docs/STACK_BASE.md) — Layer 0 (`stacks/base`) : VPC partagé, Cockpit logs & Container Registry privé.
+> * [docs/STACK_NETWORK.md](docs/STACK_NETWORK.md) — Layer 1A (`stacks/network`) : Private Networks, Public Gateways NAT/Bastion, LB IPs & tokens Loki.
+> * [docs/STACK_ANALYTICS.md](docs/STACK_ANALYTICS.md) — Layer 1B (`stacks/analytics` & `stacks/postgres_analytics`) : PG 16 privé, VPC ACLs `/32`, RBAC dbt/Metabase, tunnel SSH & mirroring `skopeo`.
 
 ---
 
@@ -128,6 +131,38 @@ make up stack=test env=dev
 Le script idempotent [scripts/bootstrap.sh](scripts/bootstrap.sh) :
 1. Crée le bucket Object Storage de state dans `fr-par` et active le **versioning**.
 2. Crée le secret protégé `/pulumi/config` (`type=key_value`, `protected=true`) dans **Scaleway Secret Manager** contenant `PULUMI_STATE_BUCKET` et une `PULUMI_CONFIG_PASSPHRASE` aléatoire de 256 bits.
+
+---
+
+## Ordre de déploiement & dépendances des stacks
+
+Vous pouvez afficher à tout moment le DAG de déploiement directement depuis le terminal avec **`make stack-order`**.
+
+```mermaid
+flowchart TD
+    L0["Layer 0 : stacks/base (shared)<br/>VPC, Cockpit logs, Registry privé"]
+    L1A["Layer 1A : stacks/network (staging / sandbox / prod)<br/>PrivateNetwork, Public Gateway NAT/Bastion, LB IP"]
+    L1B1["Layer 1B-1 : stacks/analytics (shared — 0 SSH)<br/>pn-analytics, PG 16 privé, VPC ACLs IPv4 /32 + IPv6 drop"]
+    L1B2["Layer 1B-2 : stacks/postgres_analytics (shared — via Bastion staging)<br/>Schémas SQL, RBAC PG 16 (app/dbt/metabase) &amp; Metabase Serverless"]
+    L2["Layers 2 → 4 (à venir)<br/>stacks/data → stacks/cluster → stacks/apps"]
+
+    L0 --> L1A
+    L0 --> L1B1
+    L1A -- "pgw_public_ip (staging Bastion :61000)" --> L1B2
+    L1B1 -- "analytics_db_private_host" --> L1B2
+    L1A --> L2
+    L1B1 -- "Invariant sécurité : VPC ACLs actives avant Layer 2/3/4" --> L2
+```
+
+| Étape | Stack & environnement | Dépendances amont | Commande |
+|---|---|---|---|
+| **1. Layer 0** | `stacks/base` (`shared`) | Aucune | `make up stack=base env=shared` |
+| **2. Layer 1A** | `stacks/network` (`staging`, `sandbox`, `prod`) | `base (shared)` | `make up stack=network env=staging` *(puis `sandbox`, `prod`)* |
+| **3. Layer 1B-1** | `stacks/analytics` (`shared`) | `base (shared)` | `make up stack=analytics env=shared` |
+| **4. Miroir Metabase** | Image OCI `linux/amd64` → Registry privé | `base (shared)` | `make mirror-metabase version=v0.54.5` |
+| **5. Layer 1B-2** | `stacks/postgres_analytics` (`shared`) | `base (shared)`, `network (staging)`, `analytics (shared)` | `make up stack=postgres_analytics env=shared` |
+
+> **Note Bastion SSH** : `stacks/postgres_analytics` réutilise le Bastion SSH de `stacks/network (staging)` via le routage natif du VPC partagé (`vpc-documentia-shared`, autorisé par la VPC ACL IPv4). En cas de maintenance sur `staging`, basculez sur `sandbox` via `ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared`. Le Bastion `prod` reste désactivé par défaut (mode *break-glass*).
 
 ---
 
