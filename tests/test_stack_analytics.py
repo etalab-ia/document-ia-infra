@@ -542,6 +542,17 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
 
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         secrets_out = await resolve_output(pulumi.Output.from_input(resources["stack_secrets"]))
+        await resolve_output(resources["pg_provider"].id)
+        for schema_res in resources["schemas"].values():
+            await resolve_output(schema_res.id)
+        for role_res in resources["roles"].values():
+            await resolve_output(role_res.id)
+        for grant_role_res in resources["grant_roles"].values():
+            await resolve_output(grant_role_res.id)
+        for grant_res in resources["grants"]:
+            await resolve_output(grant_res.id)
+        for defpriv_res in resources["default_privileges"]:
+            await resolve_output(defpriv_res.id)
         await resolve_output(resources["metabase_container"].id)
 
         # 1. Provider PostgreSQL (mode tunnel 127.0.0.1:15432, sslmode=require, superuser=False)
@@ -741,7 +752,10 @@ def test_build_postgres_analytics_direct_connect_and_custom_domain(
         )
 
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+        await resolve_output(resources["pg_provider"].id)
         await resolve_output(resources["metabase_container"].id)
+        assert resources["metabase_domain"] is not None
+        await resolve_output(resources["metabase_domain"].id)
 
         pg_prov = mocks.find_resource("pg-analytics-provider-documentia-shared")
         assert pg_prov is not None
