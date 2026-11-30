@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -45,11 +44,6 @@ class BaseStackResources(TypedDict):
     grafana: pulumi.Output[scaleway.observability.GetGrafanaResult]
     logs_source: scaleway.observability.Source
     registry: scaleway.registry.Namespace
-    ci_app: scaleway.iam.Application
-    ci_policy: scaleway.iam.Policy
-    ci_api_key: scaleway.iam.ApiKey
-    ci_secret: scaleway.secrets.Secret
-    ci_secret_version: scaleway.secrets.Version
     stack_data: dict[str, Any]
 
 
@@ -178,79 +172,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         opts=ctx.protect_options(protect=True),
     )
 
-    ci_app = scaleway.iam.Application(
-        ctx.resource_name("ci-registry"),
-        name=ctx.resource_name("ci-registry"),
-        description="GitHub Actions CI application for Document IA Container Registry",
-        tags=ctx.default_tags(),
-        opts=ctx.protect_options(protect=True),
-    )
-
-    ci_policy = scaleway.iam.Policy(
-        ctx.resource_name("ci-registry-policy"),
-        name=ctx.resource_name("ci-registry-policy"),
-        application_id=ci_app.id,
-        description=(
-            "Project-scoped Container Registry full access strictly reserved for GitHub Actions "
-            "CI push (never reuse as Kubernetes imagePullSecret)"
-        ),
-        rules=[
-            scaleway.iam.PolicyRuleArgs(
-                project_ids=[project_id],
-                permission_set_names=["ContainerRegistryFullAccess"],
-            )
-        ],
-        tags=ctx.default_tags(),
-        opts=ctx.protect_options(protect=True),
-    )
-
-    ci_api_key = scaleway.iam.ApiKey(
-        ctx.resource_name("ci-registry-api-key"),
-        application_id=ci_app.id,
-        default_project_id=project_id,
-        description=(
-            "GitHub Actions CI push API key for Document IA Container Registry "
-            "(never reuse as Kubernetes imagePullSecret; clusters use dedicated "
-            "ContainerRegistryReadOnly credentials)"
-        ),
-    )
-
-    ci_secret = scaleway.secrets.Secret(
-        ctx.resource_name("ci-registry-credentials"),
-        name="ci-registry-credentials",
-        path="/docia/shared",
-        type="key_value",
-        protected=True,
-        description=(
-            "GitHub Actions CI Container Registry push credentials "
-            "(never reuse as Kubernetes imagePullSecret)"
-        ),
-        project_id=project_id,
-        region=ctx.region,
-        tags=ctx.default_tags(),
-        opts=ctx.protect_options(protect=True),
-    )
-
-    ci_secret_payload = pulumi.Output.secret(
-        pulumi.Output.all(ci_api_key.access_key, ci_api_key.secret_key).apply(
-            lambda creds: json.dumps(
-                {
-                    "access_key": creds[0],
-                    "secret_key": creds[1],
-                }
-            )
-        )
-    )
-
-    ci_secret_version = scaleway.secrets.Version(
-        ctx.resource_name("ci-registry-credentials-v1"),
-        secret_id=ci_secret.id,
-        region=ctx.region,
-        description="Initial CI Container Registry push credentials JSON payload",
-        data=ci_secret_payload,
-        opts=pulumi.ResourceOptions(depends_on=[ci_policy, registry]),
-    )
-
     stack_data: dict[str, Any] = {
         "region": ctx.region,
         "vpc_id": vpc.id,
@@ -260,7 +181,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         "cockpit_loki_url": logs_source.push_url,
         "registry_namespace_id": registry.id,
         "registry_endpoint": registry.endpoint,
-        "ci_registry_secret_id": ci_secret.id,
     }
     if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
         raise RuntimeError(
@@ -275,11 +195,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         "grafana": grafana,
         "logs_source": logs_source,
         "registry": registry,
-        "ci_app": ci_app,
-        "ci_policy": ci_policy,
-        "ci_api_key": ci_api_key,
-        "ci_secret": ci_secret,
-        "ci_secret_version": ci_secret_version,
         "stack_data": stack_data,
     }
 

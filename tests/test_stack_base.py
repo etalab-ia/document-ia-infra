@@ -191,12 +191,13 @@ def test_pulumi_shared_yaml_loads_and_validates() -> None:
         "sandbox": "172.16.8.0/22",
         "prod": "172.16.12.0/22",
     }
-    assert config_map["base:cockpit_logs_retention_days"] == 30
+    retention_days = int(config_map["base:cockpit_logs_retention_days"])
+    assert retention_days == 30
 
     cfg = BaseStackConfig(
         analytics_subnet_cidr=config_map["base:analytics_subnet_cidr"],
         boundary_subnet_cidrs=config_map["base:boundary_subnet_cidrs"],
-        cockpit_logs_retention_days=config_map["base:cockpit_logs_retention_days"],
+        cockpit_logs_retention_days=retention_days,
     )
     validate_ipam_config(cfg)
 
@@ -262,7 +263,7 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
 
 
 def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> None:
-    """Vérifie toutes les ressources Scaleway Layer 0, protections, absence d'ACL et zéro fuite."""
+    """Vérifie les ressources Layer 0, protections, absence d'ACL/IAM/Secret et zéro fuite."""
     mocks = DocumentIAMocks()
     ctx = _shared_context()
     cfg = _topology_a_config()
@@ -270,7 +271,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
     async def _scenario() -> None:
         resources = build_base_stack(ctx, cfg)
 
-        # Résolution des outputs et ressources feuilles pour garantir la fin des RPCs mockés
+        # Résolution des outputs pour garantir la fin des RPCs mockés
         exported = get_exported_outputs()
         assert STACK_DATA_KEY in exported
         assert STACK_SECRETS_KEY not in exported
@@ -278,8 +279,6 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         stack_data_output = pulumi.Output.from_input(exported[STACK_DATA_KEY])
         assert await is_output_secret(stack_data_output) is False
         resolved_data = await resolve_output(stack_data_output)
-        await resolve_output(resources["ci_policy"].id)
-        await resolve_output(resources["ci_secret_version"].id)
 
         # 1. VPC (routage natif Scaleway v2, transitivité explicitement désactivée, protect=True)
         vpcs = mocks.resources_by_type("scaleway:network/vpc:Vpc")
@@ -325,74 +324,24 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert reg_inputs["region"] == "fr-par"
         assert getattr(resources["registry"], "_protect", None) is True
 
-        # 5. IAM Application + Policy (scopée projet uniquement, protect=True) + ApiKey (rotatable)
-        apps = mocks.resources_by_type("scaleway:iam/application:Application")
-        assert len(apps) == 1
-        assert apps[0].name == "ci-registry-documentia-shared"
-        assert apps[0].inputs["name"] == "ci-registry-documentia-shared"
-        assert apps[0].inputs["tags"] == ctx.default_tags()
-        assert getattr(resources["ci_app"], "_protect", None) is True
+        # 5. Aucune ressource IAM ni Secret Manager créée dans Layer 0
+        # (IAM Applications pré-créées par le gérant d'organisation DINUM)
+        iam_resources = [
+            res for res in mocks.resources if res.type_token.startswith("scaleway:iam/")
+        ]
+        assert iam_resources == []
+        secret_resources = [
+            res for res in mocks.resources if res.type_token.startswith("scaleway:secrets/")
+        ]
+        assert secret_resources == []
 
-        policies = mocks.resources_by_type("scaleway:iam/policy:Policy")
-        assert len(policies) == 1
-        policy_inputs = policies[0].inputs
-        assert policies[0].name == "ci-registry-policy-documentia-shared"
-        assert policy_inputs["name"] == "ci-registry-policy-documentia-shared"
-        assert policy_inputs["applicationId"] == apps[0].resource_id
-        assert "imagePullSecret" in policy_inputs["description"]
-        assert len(policy_inputs["rules"]) == 1
-        policy_rule = policy_inputs["rules"][0]
-        assert policy_rule["permissionSetNames"] == ["ContainerRegistryFullAccess"]
-        assert policy_rule["projectIds"] == [_PROJECT_ID]
-        assert policy_rule.get("organizationId") is None
-        assert getattr(resources["ci_policy"], "_protect", None) is True
-
-        api_keys = mocks.resources_by_type("scaleway:iam/apiKey:ApiKey")
-        assert len(api_keys) == 1
-        assert api_keys[0].name == "ci-registry-api-key-documentia-shared"
-        assert api_keys[0].inputs["applicationId"] == apps[0].resource_id
-        assert api_keys[0].inputs["defaultProjectId"] == _PROJECT_ID
-        assert "imagePullSecret" in api_keys[0].inputs["description"]
-        assert "ContainerRegistryReadOnly" in api_keys[0].inputs["description"]
-        assert getattr(resources["ci_api_key"], "_protect", None) is not True
-
-        # 6. Secret Manager + Version (protect=True + protected=True + payload JSON secret)
-        secrets = mocks.resources_by_type("scaleway:secrets/secret:Secret")
-        assert len(secrets) == 1
-        secret_inputs = secrets[0].inputs
-        assert secrets[0].name == "ci-registry-credentials-documentia-shared"
-        assert secret_inputs["name"] == "ci-registry-credentials"
-        assert secret_inputs["path"] == "/docia/shared"
-        assert secret_inputs["type"] == "key_value"
-        assert secret_inputs["protected"] is True
-        assert "imagePullSecret" in secret_inputs["description"]
-        assert secret_inputs["projectId"] == _PROJECT_ID
-        assert secret_inputs["region"] == "fr-par"
-        assert secret_inputs["tags"] == ctx.default_tags()
-        assert getattr(resources["ci_secret"], "_protect", None) is True
-
-        versions = mocks.resources_by_type("scaleway:secrets/version:Version")
-        assert len(versions) == 1
-        assert versions[0].name == "ci-registry-credentials-v1-documentia-shared"
-        assert versions[0].inputs["secretId"] == secrets[0].resource_id
-        assert versions[0].inputs["region"] == "fr-par"
-        assert versions[0].inputs["description"]
-        assert getattr(resources["ci_secret_version"], "_protect", None) is not True
-        secret_version_data_out = resources["ci_secret_version"].data
-        assert await is_output_secret(secret_version_data_out) is True
-        resolved_secret_json = await resolve_output(secret_version_data_out)
-        assert resolved_secret_json is not None
-        parsed_creds = json.loads(resolved_secret_json)
-        assert parsed_creds == {
-            "access_key": "mock-access-key-ci-registry-api-key-documentia-shared",
-            "secret_key": "mock-secret-key-ci-registry-api-key-documentia-shared",
-        }
-
-        # 7. Contrat BaseStackOutput exact (9 clés) & zéro fuite de secret
+        # 6. Contrat BaseStackOutput exact (8 clés) & zéro fuite de secret
         expected_keys = set(BaseStackOutput.__annotations__)
-        assert len(expected_keys) == 9
+        assert len(expected_keys) == 8
         assert "analytics_db_private_ip" not in resolved_data
         assert "analytics_db_private_ip" not in resources["stack_data"]
+        assert "ci_registry_secret_id" not in resolved_data
+        assert "ci_registry_secret_id" not in resources["stack_data"]
         assert set(resolved_data.keys()) == expected_keys
         assert resolved_data["region"] == "fr-par"
         assert resolved_data["vpc_id"] == "fr-par/vpc-documentia-shared-id"
@@ -411,10 +360,6 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert resolved_data["registry_namespace_id"] == "fr-par/registry-documentia-shared-id"
         assert (
             resolved_data["registry_endpoint"] == "rg.fr-par.scw.cloud/registry-documentia-shared"
-        )
-        assert (
-            resolved_data["ci_registry_secret_id"]
-            == "fr-par/ci-registry-credentials-documentia-shared-id"
         )
 
         serialized_stack_data = json.dumps(resolved_data)
@@ -478,7 +423,6 @@ def test_get_base_stack_output_reads_shared_stack_reference() -> None:
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
         "registry_namespace_id": "fr-par/reg-123",
         "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
-        "ci_registry_secret_id": "fr-par/sec-123",
     }
     mocks = DocumentIAMocks(
         stack_outputs={
