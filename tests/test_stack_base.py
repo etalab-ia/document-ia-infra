@@ -12,7 +12,6 @@ from base import BaseStackOutput, get_base_stack_output
 from base.__main__ import (
     BaseStackConfig,
     build_base_stack,
-    build_vpc_acl_rules,
     load_base_config,
     validate_ipam_config,
 )
@@ -42,7 +41,6 @@ def _shared_context(*, project_id: str = _PROJECT_ID) -> InfraContext:
 def _topology_a_config() -> BaseStackConfig:
     return BaseStackConfig(
         analytics_subnet_cidr="172.16.0.0/24",
-        analytics_db_private_ip="172.16.0.10",
         boundary_subnet_cidrs={
             "staging": "172.16.4.0/22",
             "sandbox": "172.16.8.0/22",
@@ -63,158 +61,100 @@ def test_validate_ipam_config_topology_a_nominal() -> None:
 
 
 @pytest.mark.parametrize(
-    ("analytics_cidr", "db_ip", "boundaries", "retention", "error_fragment"),
+    ("analytics_cidr", "boundaries", "retention", "error_fragment"),
     [
         (
             "172.16.0.0/24",
-            "172.16.1.10",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "n'appartient pas",
-        ),
-        (
-            "172.16.0.0/24",
-            "172.16.0.0",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "adresse réservée",
-        ),
-        (
-            "172.16.0.0/24",
-            "172.16.0.1",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "adresse réservée",
-        ),
-        (
-            "172.16.0.0/24",
-            "172.16.0.254",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "adresse réservée",
-        ),
-        (
-            "172.16.0.0/24",
-            "172.16.0.255",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "adresse réservée",
-        ),
-        (
-            "172.16.0.0/24",
-            "not-an-ip",
-            {"staging": "172.16.4.0/22"},
-            30,
-            "Adresse IPv4 invalide",
-        ),
-        (
-            "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.0.0/22"},
             30,
             "Chevauchement IPAM",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22", "sandbox": "172.16.4.0/23"},
             30,
             "Chevauchement IPAM",
         ),
         (
             "172.16.0.1/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             30,
             "CIDR IPv4 strict invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.1/22"},
             30,
             "CIDR IPv4 strict invalide",
         ),
         (
             "8.8.8.0/24",
-            "8.8.8.10",
             {"staging": "172.16.4.0/22"},
             30,
             "RFC 1918",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "127.0.0.0/24"},
             30,
             "RFC 1918",
         ),
         (
             "fd00::/64",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             30,
             "CIDR IPv4 strict invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {},
             30,
             "ne peut pas être vide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"   ": "172.16.4.0/22"},
             30,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"Staging": "172.16.4.0/22"},
             30,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"prod/eu": "172.16.4.0/22"},
             30,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"prod\ninjected": "172.16.4.0/22"},
             30,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             0,
             "cockpit_logs_retention_days",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             -7,
             "cockpit_logs_retention_days",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             1826,
             "cockpit_logs_retention_days",
         ),
         (
             "172.16.0.0/24",
-            "172.16.0.10",
             {"staging": "172.16.4.0/22"},
             True,
             "cockpit_logs_retention_days",
@@ -223,7 +163,6 @@ def test_validate_ipam_config_topology_a_nominal() -> None:
 )
 def test_validate_ipam_config_rejects_invalid_inputs(
     analytics_cidr: str,
-    db_ip: str,
     boundaries: dict[str, str],
     retention: Any,
     error_fragment: str,
@@ -231,7 +170,6 @@ def test_validate_ipam_config_rejects_invalid_inputs(
     """`validate_ipam_config` rejette tout plan IPAM ou rétention invalide."""
     cfg = BaseStackConfig(
         analytics_subnet_cidr=analytics_cidr,
-        analytics_db_private_ip=db_ip,
         boundary_subnet_cidrs=boundaries,
         cockpit_logs_retention_days=retention,
     )
@@ -247,7 +185,7 @@ def test_pulumi_shared_yaml_loads_and_validates() -> None:
     config_map = raw["config"]
 
     assert config_map["base:analytics_subnet_cidr"] == "172.16.0.0/24"
-    assert config_map["base:analytics_db_private_ip"] == "172.16.0.10"
+    assert "base:analytics_db_private_ip" not in config_map
     assert config_map["base:boundary_subnet_cidrs"] == {
         "staging": "172.16.4.0/22",
         "sandbox": "172.16.8.0/22",
@@ -257,7 +195,6 @@ def test_pulumi_shared_yaml_loads_and_validates() -> None:
 
     cfg = BaseStackConfig(
         analytics_subnet_cidr=config_map["base:analytics_subnet_cidr"],
-        analytics_db_private_ip=config_map["base:analytics_db_private_ip"],
         boundary_subnet_cidrs=config_map["base:boundary_subnet_cidrs"],
         cockpit_logs_retention_days=config_map["base:cockpit_logs_retention_days"],
     )
@@ -284,7 +221,6 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
     fake = _FakeConfig(
         {
             "analytics_subnet_cidr": "172.16.0.0/24",
-            "analytics_db_private_ip": "172.16.0.10",
             "boundary_subnet_cidrs": {"staging": "172.16.4.0/22"},
         }
     )
@@ -295,7 +231,6 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
     bad_fake = _FakeConfig(
         {
             "analytics_subnet_cidr": "172.16.0.0/24",
-            "analytics_db_private_ip": "172.16.0.10",
             "boundary_subnet_cidrs": ["172.16.4.0/22"],
         }
     )
@@ -305,7 +240,6 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
     bad_key_fake = _FakeConfig(
         {
             "analytics_subnet_cidr": "172.16.0.0/24",
-            "analytics_db_private_ip": "172.16.0.10",
             "boundary_subnet_cidrs": {123: "172.16.4.0/22"},
         }
     )
@@ -315,7 +249,6 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
     bad_value_fake = _FakeConfig(
         {
             "analytics_subnet_cidr": "172.16.0.0/24",
-            "analytics_db_private_ip": "172.16.0.10",
             "boundary_subnet_cidrs": {"staging": 1721640},
         }
     )
@@ -324,57 +257,12 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Règles VPC ACL déterministes et épinglées au /32 (ADR-009)
-# ---------------------------------------------------------------------------
-
-
-def test_build_vpc_acl_rules_pinned_to_host_32_and_deterministic() -> None:
-    """Génère exactement 6 règles stateless épinglées à 172.16.0.10/32 (jamais /24)."""
-    cfg = _topology_a_config()
-    rules = build_vpc_acl_rules(cfg)
-
-    assert len(rules) == 6
-    expected_cidrs = [
-        ("staging", "172.16.4.0/22"),
-        ("sandbox", "172.16.8.0/22"),
-        ("prod", "172.16.12.0/22"),
-    ]
-    for index, (env_name, cidr) in enumerate(expected_cidrs):
-        outbound = rules[2 * index]
-        return_rule = rules[2 * index + 1]
-
-        assert outbound.action == "accept"
-        assert outbound.protocol == "TCP"
-        assert outbound.source == cidr
-        assert outbound.src_port_low == 32768
-        assert outbound.src_port_high == 65535
-        assert outbound.destination == "172.16.0.10/32"
-        assert outbound.dst_port_low == 5432
-        assert outbound.dst_port_high == 5432
-        assert env_name in str(outbound.description)
-
-        assert return_rule.action == "accept"
-        assert return_rule.protocol == "TCP"
-        assert return_rule.source == "172.16.0.10/32"
-        assert return_rule.src_port_low == 5432
-        assert return_rule.src_port_high == 5432
-        assert return_rule.destination == cidr
-        assert return_rule.dst_port_low == 32768
-        assert return_rule.dst_port_high == 65535
-        assert env_name in str(return_rule.description)
-
-    for rule in rules:
-        assert "172.16.0.0/24" not in str(rule.source)
-        assert "172.16.0.0/24" not in str(rule.destination)
-
-
-# ---------------------------------------------------------------------------
-# 3. Exécution complète `build_base_stack` avec `DocumentIAMocks`
+# 2. Exécution complète `build_base_stack` avec `DocumentIAMocks`
 # ---------------------------------------------------------------------------
 
 
 def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> None:
-    """Vérifie toutes les ressources Scaleway, protections, ACL /32 + IPv6 et zéro fuite."""
+    """Vérifie toutes les ressources Scaleway Layer 0, protections, absence d'ACL et zéro fuite."""
     mocks = DocumentIAMocks()
     ctx = _shared_context()
     cfg = _topology_a_config()
@@ -390,8 +278,6 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         stack_data_output = pulumi.Output.from_input(exported[STACK_DATA_KEY])
         assert await is_output_secret(stack_data_output) is False
         resolved_data = await resolve_output(stack_data_output)
-        await resolve_output(resources["vpc_acl"].id)
-        await resolve_output(resources["vpc_acl_ipv6"].id)
         await resolve_output(resources["ci_policy"].id)
         await resolve_output(resources["ci_secret_version"].id)
 
@@ -408,33 +294,9 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert vpc_inputs["tags"] == ctx.default_tags()
         assert getattr(resources["vpc"], "_protect", None) is True
 
-        # 2. VPC ACL IPv4 (/32 pinned, default drop) + VPC ACL IPv6 (default drop, 0 règles)
+        # 2. Aucune VPC ACL dans Layer 0 (déplacées vers `stacks/analytics`, ADR-009 / Issue #9)
         acls = mocks.resources_by_type("scaleway:network/acl:Acl")
-        assert len(acls) == 2
-        acls_by_name = {acl.name: acl for acl in acls}
-        assert set(acls_by_name) == {"docia-shared-vpc-acl", "docia-shared-vpc-acl-ipv6"}
-
-        acl_ipv4 = acls_by_name["docia-shared-vpc-acl"]
-        acl_ipv4_inputs = acl_ipv4.inputs
-        assert acl_ipv4_inputs["vpcId"] == "fr-par/docia-shared-vpc-id"
-        assert acl_ipv4_inputs["region"] == "fr-par"
-        assert acl_ipv4_inputs["isIpv6"] is False
-        assert acl_ipv4_inputs["defaultPolicy"] == "drop"
-        acl_rules = acl_ipv4_inputs["rules"]
-        assert len(acl_rules) == 6
-        for rule in acl_rules:
-            assert "172.16.0.0/24" not in str(rule.get("source", ""))
-            assert "172.16.0.0/24" not in str(rule.get("destination", ""))
-        assert getattr(resources["vpc_acl"], "_protect", None) is True
-
-        acl_ipv6 = acls_by_name["docia-shared-vpc-acl-ipv6"]
-        acl_ipv6_inputs = acl_ipv6.inputs
-        assert acl_ipv6_inputs["vpcId"] == "fr-par/docia-shared-vpc-id"
-        assert acl_ipv6_inputs["region"] == "fr-par"
-        assert acl_ipv6_inputs["isIpv6"] is True
-        assert acl_ipv6_inputs["defaultPolicy"] == "drop"
-        assert acl_ipv6_inputs["rules"] == []
-        assert getattr(resources["vpc_acl_ipv6"], "_protect", None) is True
+        assert acls == []
 
         # 3. Cockpit Grafana + Logs Source (protect=True)
         grafana_calls = mocks.calls_by_token("scaleway:observability/getGrafana:getGrafana")
@@ -522,14 +384,15 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
             "secret_key": "mock-secret-key-docia-ci-registry-api-key",
         }
 
-        # 7. Contrat BaseStackOutput exact (10 clés) & zéro fuite de secret
+        # 7. Contrat BaseStackOutput exact (9 clés) & zéro fuite de secret
         expected_keys = set(BaseStackOutput.__annotations__)
-        assert len(expected_keys) == 10
+        assert len(expected_keys) == 9
+        assert "analytics_db_private_ip" not in resolved_data
+        assert "analytics_db_private_ip" not in resources["stack_data"]
         assert set(resolved_data.keys()) == expected_keys
         assert resolved_data["region"] == "fr-par"
         assert resolved_data["vpc_id"] == "fr-par/docia-shared-vpc-id"
         assert resolved_data["analytics_subnet_cidr"] == "172.16.0.0/24"
-        assert resolved_data["analytics_db_private_ip"] == "172.16.0.10"
         assert resolved_data["boundary_subnet_cidrs"] == {
             "staging": "172.16.4.0/22",
             "sandbox": "172.16.8.0/22",
@@ -590,7 +453,7 @@ def test_build_base_stack_requires_project_id() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Contrat consommateur `get_base_stack_output()`
+# 3. Contrat consommateur `get_base_stack_output()`
 # ---------------------------------------------------------------------------
 
 
@@ -600,7 +463,6 @@ def test_get_base_stack_output_reads_shared_stack_reference() -> None:
         "region": "fr-par",
         "vpc_id": "fr-par/vpc-123",
         "analytics_subnet_cidr": "172.16.0.0/24",
-        "analytics_db_private_ip": "172.16.0.10",
         "boundary_subnet_cidrs": {
             "staging": "172.16.4.0/22",
             "sandbox": "172.16.8.0/22",

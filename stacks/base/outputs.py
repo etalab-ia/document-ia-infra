@@ -13,7 +13,6 @@ class BaseStackOutput(TypedDict):
     region: str
     vpc_id: str
     analytics_subnet_cidr: str
-    analytics_db_private_ip: str
     boundary_subnet_cidrs: dict[str, str]
     cockpit_grafana_url: str
     cockpit_loki_url: str
