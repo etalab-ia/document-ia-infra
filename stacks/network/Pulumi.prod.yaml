@@ -8,3 +8,4 @@ config:
   # puis desactiver immediatement apres :
   #   pulumi -C stacks/network config set --stack prod network:bastion_enabled true
   #   pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' '<IP>/32'
+encryptionsalt: v1:OAlxZJVB23s=:v1:yDwiX56BS6JnwmoR:upJvxmIylXihvRMBmNk/7YrqrEihgQ==
