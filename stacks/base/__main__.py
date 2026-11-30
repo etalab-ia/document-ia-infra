@@ -23,11 +23,6 @@ _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("192.168.0.0/16"),
 )
 
-# Linux ephemeral port range (net.ipv4.ip_local_port_range = 32768..60999, IANA 49152..65535).
-# Excludes internal service ports (PG 5432, Redis 6379, Kubelet 10250, NodePorts 30000-32767).
-_EPHEMERAL_PORT_LOW = 32768
-_EPHEMERAL_PORT_HIGH = 65535
-_POSTGRES_PORT = 5432
 _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 30
 _MAX_COCKPIT_LOGS_RETENTION_DAYS = 1825
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
@@ -39,7 +34,6 @@ class BaseStackConfig:
     """Configuration IPAM et observabilité de la stack Layer 0 `base`."""
 
     analytics_subnet_cidr: str
-    analytics_db_private_ip: str
     boundary_subnet_cidrs: Mapping[str, str]
     cockpit_logs_retention_days: int = _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS
 
@@ -48,8 +42,6 @@ class BaseStackResources(TypedDict):
     """Ressources Pulumi et contrat exporté retournés par `build_base_stack`."""
 
     vpc: scaleway.network.Vpc
-    vpc_acl: scaleway.network.Acl
-    vpc_acl_ipv6: scaleway.network.Acl
     grafana: pulumi.Output[scaleway.observability.GetGrafanaResult]
     logs_source: scaleway.observability.Source
     registry: scaleway.registry.Namespace
@@ -64,7 +56,6 @@ class BaseStackResources(TypedDict):
 def load_base_config(config: pulumi.Config) -> BaseStackConfig:
     """Charge la configuration typée de `stacks/base` depuis `pulumi.Config`."""
     analytics_subnet_cidr = config.require("analytics_subnet_cidr")
-    analytics_db_private_ip = config.require("analytics_db_private_ip")
     raw_boundaries = config.require_object("boundary_subnet_cidrs")
     if not isinstance(raw_boundaries, dict):
         raise ValueError("base:boundary_subnet_cidrs doit être un mapping {env: cidr}.")
@@ -84,7 +75,6 @@ def load_base_config(config: pulumi.Config) -> BaseStackConfig:
 
     return BaseStackConfig(
         analytics_subnet_cidr=analytics_subnet_cidr,
-        analytics_db_private_ip=analytics_db_private_ip,
         boundary_subnet_cidrs=boundary_subnet_cidrs,
         cockpit_logs_retention_days=cockpit_logs_retention_days,
     )
@@ -107,30 +97,6 @@ def _parse_private_ipv4_network(cidr: str, field_name: str) -> ipaddress.IPv4Net
 def validate_ipam_config(cfg: BaseStackConfig) -> None:
     """Valide strictement le plan d'adressage IPAM et la rétention logs de `stacks/base`."""
     analytics_net = _parse_private_ipv4_network(cfg.analytics_subnet_cidr, "analytics_subnet_cidr")
-
-    try:
-        db_ip = ipaddress.IPv4Address(cfg.analytics_db_private_ip)
-    except (ipaddress.AddressValueError, ValueError) as exc:
-        raise ValueError(
-            f"Adresse IPv4 invalide pour analytics_db_private_ip : {cfg.analytics_db_private_ip!r}"
-        ) from exc
-
-    if db_ip not in analytics_net:
-        raise ValueError(
-            f"analytics_db_private_ip ({db_ip}) n'appartient pas à "
-            f"analytics_subnet_cidr ({analytics_net})."
-        )
-    reserved_ips = {
-        analytics_net.network_address,
-        analytics_net.network_address + 1,
-        analytics_net.broadcast_address - 1,
-        analytics_net.broadcast_address,
-    }
-    if db_ip in reserved_ips:
-        raise ValueError(
-            f"analytics_db_private_ip ({db_ip}) correspond à une adresse réservée "
-            f"(réseau, gateway vRouter, système ou broadcast) de {analytics_net}."
-        )
 
     if not cfg.boundary_subnet_cidrs:
         raise ValueError("boundary_subnet_cidrs ne peut pas être vide.")
@@ -169,49 +135,6 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
         )
 
 
-def build_vpc_acl_rules(cfg: BaseStackConfig) -> list[scaleway.network.AclRuleArgs]:
-    """Construit les règles VPC ACL stateless épinglées au /32 PostgreSQL analytics (ADR-009).
-
-    L'ordre configuré dans `cfg.boundary_subnet_cidrs` est préservé de manière déterministe
-    afin de garantir 0 diff lors des exécutions successives de `pulumi preview`.
-    """
-    analytics_db_host = f"{cfg.analytics_db_private_ip}/32"
-    rules: list[scaleway.network.AclRuleArgs] = []
-
-    for boundary_name, boundary_cidr in cfg.boundary_subnet_cidrs.items():
-        rules.append(
-            scaleway.network.AclRuleArgs(
-                action="accept",
-                protocol="TCP",
-                source=boundary_cidr,
-                src_port_low=_EPHEMERAL_PORT_LOW,
-                src_port_high=_EPHEMERAL_PORT_HIGH,
-                destination=analytics_db_host,
-                dst_port_low=_POSTGRES_PORT,
-                dst_port_high=_POSTGRES_PORT,
-                description=f"Allow {boundary_name} to analytics PostgreSQL (/32 pinned)",
-            )
-        )
-        rules.append(
-            scaleway.network.AclRuleArgs(
-                action="accept",
-                protocol="TCP",
-                source=analytics_db_host,
-                src_port_low=_POSTGRES_PORT,
-                src_port_high=_POSTGRES_PORT,
-                destination=boundary_cidr,
-                dst_port_low=_EPHEMERAL_PORT_LOW,
-                dst_port_high=_EPHEMERAL_PORT_HIGH,
-                description=(
-                    f"Allow return traffic from analytics PostgreSQL (/32 pinned) "
-                    f"to {boundary_name}"
-                ),
-            )
-        )
-
-    return rules
-
-
 def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResources:
     """Construit la stack Layer 0 `base` (`env=shared`) et exporte `stack_data` non sensible."""
     if ctx.env != "shared":
@@ -230,26 +153,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),
-        opts=ctx.protect_options(protect=True),
-    )
-
-    vpc_acl = scaleway.network.Acl(
-        ctx.resource_name("vpc-acl"),
-        vpc_id=vpc.id,
-        region=ctx.region,
-        is_ipv6=False,
-        default_policy="drop",
-        rules=build_vpc_acl_rules(cfg),
-        opts=ctx.protect_options(protect=True),
-    )
-
-    vpc_acl_ipv6 = scaleway.network.Acl(
-        ctx.resource_name("vpc-acl-ipv6"),
-        vpc_id=vpc.id,
-        region=ctx.region,
-        is_ipv6=True,
-        default_policy="drop",
-        rules=[],
         opts=ctx.protect_options(protect=True),
     )
 
@@ -352,7 +255,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         "region": ctx.region,
         "vpc_id": vpc.id,
         "analytics_subnet_cidr": cfg.analytics_subnet_cidr,
-        "analytics_db_private_ip": cfg.analytics_db_private_ip,
         "boundary_subnet_cidrs": dict(cfg.boundary_subnet_cidrs),
         "cockpit_grafana_url": grafana.grafana_url,
         "cockpit_loki_url": logs_source.push_url,
@@ -370,8 +272,6 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
 
     return {
         "vpc": vpc,
-        "vpc_acl": vpc_acl,
-        "vpc_acl_ipv6": vpc_acl_ipv6,
         "grafana": grafana,
         "logs_source": logs_source,
         "registry": registry,
