@@ -18,7 +18,6 @@ class BaseStackOutput(TypedDict):
     cockpit_loki_url: str
     registry_namespace_id: str
     registry_endpoint: str
-    ci_registry_secret_id: str
 
 
 def get_base_stack_output(env: str = "shared") -> pulumi.Output[BaseStackOutput]:
