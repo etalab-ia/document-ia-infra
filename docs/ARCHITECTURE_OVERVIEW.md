@@ -9,7 +9,7 @@
 
 1. **Souveraineté & Résidence (`fr-par`)** : 100 % hébergé sur **Scaleway** (projet `DocumentIA`, Organisation DINUM), sauvegardes locales `backup_same_region=True`, DNS conservé sur **OVH** (migration progressive depuis Scalingo sans risque).
 2. **Zéro IP Publique sur le Compute & les Bases** : seuls les points d'entrée HTTPS (`Load Balancer` et `Metabase`) et la `Public Gateway` (NAT sortant) sont exposés. Tous les nœuds Kubernetes, PostgreSQL (`Main` et `Analytics`) et Redis sont **100 % privés**.
-3. **Défense en Profondeur** : isolation L3 inter-environnements (`VPC Network ACL` en `DROP` par défaut, épinglée au `/32`), isolation intra-cluster (`Cilium NetworkPolicy`), **7 secrets Kubernetes dédiés par rôle**, et isolation S3 par `BucketPolicy`.
+3. **Défense en Profondeur** : isolation L3 inter-environnements (`VPC Network ACL` IPv4 + IPv6 en `DROP` par défaut, épinglée dynamiquement au `/32` IPAM), isolation intra-cluster (`Cilium NetworkPolicy`), **7 secrets Kubernetes dédiés par rôle**, et isolation S3 par `BucketPolicy`.
 4. **Auto-scaling Natif sans Daemon Custom** : remplacement de `document-ia-auto-scaler` par **KEDA** (sur lag Redis Streams) + **Kapsule Cluster Autoscaler**.
 5. **Conformité RGPD native** : alignement strict à **7 jours** sur S3 (lifecycle), `remove-ppi` (J+7) et les sauvegardes `pg-main` ; **30 jours** sur `pg-analytics` (données anonymisées uniquement).
 
@@ -118,10 +118,10 @@ flowchart LR
             PRD_RES["Kapsule + PG Main (HA) + Redis (HA)"]:::prod
         end
 
-        VPC_ACL{{"VPC Network ACL (Stateless · default_policy=DROP)<br/>Bloque tout trafic inter-environnements & Metabase -> env<br/>Autorise UNIQUEMENT pn-* -> 172.16.0.10/32:5432 (+ retour)"}}:::acl
+        VPC_ACL{{"VPC Network ACL (stacks/analytics · IPv4+IPv6 · default_policy=DROP)<br/>Bloque tout trafic inter-environnements & Metabase -> env<br/>Autorise UNIQUEMENT pn-* -> &lt;analytics_db_ip&gt;/32:5432 (+ retour 32768-65535)"}}:::acl
 
         subgraph PN_ANA["pn-analytics (172.16.0.0/24)"]
-            PG_ANA[("PostgreSQL Analytics<br/>IP fixe: 172.16.0.10/32 (:5432)")]:::analytics
+            PG_ANA[("PostgreSQL Analytics<br/>IP IPAM : &lt;analytics_db_ip&gt;/32 (:5432)")]:::analytics
         end
     end
 
@@ -192,7 +192,7 @@ flowchart LR
         NAT_EXT["NAT Egress (:443)<br/>ProConnect · S3 · Albert · Webhooks"]:::egress
         REDIS[("Redis (:6379 TLS + CA)<br/>API · Worker · KEDA")]:::data
         PG_MAIN[("PG Main (:5432)<br/>API · Worker · PPI · Replicate")]:::data
-        PG_ANA[("PG Analytics (:5432)<br/>172.16.0.10/32")]:::data
+        PG_ANA[("PG Analytics (:5432)<br/>&lt;analytics_db_ip&gt;/32")]:::data
     end
 
     LB -->|"PPv2"| TRAEFIK
@@ -213,7 +213,7 @@ flowchart LR
 ```
 
 **Points clés Sécurité** :
-* **VPC ACL épinglée `/32`** : empêche Metabase (qui partage `pn-analytics`) de joindre `pn-prod` / `non-prod` en spoofing port source `5432`.
+* **VPC ACL IPv4 + IPv6 épinglée au `/32` IPAM (`stacks/analytics`)** : `pg-analytics` utilise `enable_ipam=True` (garantissant le routage VPC cross-PN et l'enregistrement DNS `.internal`) ; `stacks/analytics` applique immédiatement les ACLs `default_policy=DROP` IPv4 (retour restreint aux ports éphémères Linux `32768-65535`, excluant `5432`, `6379`, `10250` et `NodePorts`) et IPv6 avant tout déploiement de `stacks/data`/`cluster`/`apps`, empêchant Metabase (qui partage `pn-analytics`) de joindre `pn-prod` / `non-prod` en spoofing port source `5432`.
 * **Bastion SSH *break-glass* en `prod`** : `bastion_enabled=False` par défaut en prod (activable ponctuellement + `bastion_allowed_ips`).
 * **Moindre privilège sur les secrets** : 7 `core.v1.Secret` K8s dédiés par composant ; `document-ia-api` n'a **aucun accès** à `pg-analytics` (`auto_migrate_analytics()` est joué par le CronJob `replicate-analytics`).
 * **S3 par environnement** : IAM App sans policy projet-globale + `BucketPolicy` stricte sur le bucket de l'environnement uniquement.
@@ -248,7 +248,9 @@ flowchart LR
             subgraph NS_APP_SYS["Namespace docia-&lt;env&gt; — Services & CronJobs"]
                 EVALS["document-ia-evals<br/>Streamlit :8501 · ProConnect"]:::app
                 API["document-ia-api<br/>FastAPI :8000 · 1Gi"]:::app
-                CRONS["3 CronJobs<br/>remove-ppi (03:00)<br/>replicate-analytics (05:00)<br/>dbt-transform (05:30)"]:::cron
+                CRON_PPI["CronJob: remove-ppi<br/>(03:00 UTC)"]:::cron
+                CRON_REPL["CronJob: replicate-analytics<br/>(05:00 UTC)"]:::cron
+                CRON_DBT["CronJob: dbt-transform<br/>(05:30 UTC · PG Analytics seul)"]:::cron
             end
         end
 
@@ -263,7 +265,7 @@ flowchart LR
     subgraph PN_DATA["Services Prives (pn-&lt;env&gt; & pn-analytics)"]
         REDIS[("Redis (:6379 TLS)<br/>event_stream · webhook_stream")]:::data
         PG_MAIN[("PG Main (:5432)<br/>event_store · api_key")]:::data
-        PG_ANA[("PG Analytics (:5432)<br/>172.16.0.10/32")]:::data
+        PG_ANA[("PG Analytics (:5432)<br/>&lt;analytics_db_ip&gt;/32")]:::data
     end
 
     LB -->|"PPv2"| TRAEFIK
@@ -278,8 +280,10 @@ flowchart LR
 
     API -->|"XADD / Quotas"| REDIS
     API -->|"SQL :5432"| PG_MAIN
-    CRONS -->|"SQL :5432"| PG_MAIN
-    CRONS -->|"SQL :5432"| PG_ANA
+    CRON_PPI -->|"SQL :5432"| PG_MAIN
+    CRON_REPL -->|"Read :5432"| PG_MAIN
+    CRON_REPL -->|"Write :5432"| PG_ANA
+    CRON_DBT -->|"Transform :5432"| PG_ANA
     WORKERS -->|"XREADGROUP / XACK"| REDIS
     WORKERS -->|"SQL :5432"| PG_MAIN
     KEDA_OP -->|"XINFO GROUPS (TLS+CA)"| REDIS
@@ -291,11 +295,11 @@ flowchart LR
 
 | Domaine | Choix retenu | Justification clé |
 |---|---|---|
-| **Compute** | **Scaleway Kapsule** (Control Plane gratuit, CNI Cilium) | 2 Node Pools privés : `api-system` (`2x PRO2-S` en prod pour HA/upgrades sans coupure) + `workers` (`1..5x PRO2-S`, ~2 workers `2Gi`/nœud calibrés pour ~26k fichiers/j). |
+| **Compute** | **Scaleway Kapsule** (Control Plane gratuit, CNI Cilium) | 2 Node Pools privés : `api-system` (`2x PRO2-S` en prod pour HA/upgrades sans coupure) + `workers` (`1..3x DEV1-M` en non-prod, `1..5x PRO2-S` en prod, ~2 workers `2Gi`/nœud calibrés pour ~26k fichiers/j). |
 | **Ingress & TLS** | **Traefik + `cert-manager`** (Let's Encrypt HTTP-01) | Remplace `ingress-nginx` (EOL 2026) ; 1 seul Load Balancer par cluster sur IP statique réservée (`Proxy Protocol v2` + `scw-loadbalancer-use-hostname=true`). |
 | **DNS** | **Zone conservée sur OVH** | 7 entrées statiques (`api.*`, `console.*` en `A`, `metabase.*` en `CNAME`) pour une bascule progressive environnement par environnement depuis Scalingo. |
 | **Auto-scaling** | **KEDA (`redis-streams`) + HPA `behavior`** | Parité 1:1 avec `document-ia-auto-scaler` (`lagCount=10`, `+1/2min`, `-1/5min` après 5 min de calme), `TriggerAuthentication` TLS+CA, `terminationGracePeriodSeconds: 180` + `XAUTOCLAIM`. |
-| **Analytics & dbt** | **PG Analytics 100 % privé + `dbt-transform` CronJob** | Remplace dbt Cloud par `dbt-core` en CronJob K8s (05h30 UTC, juste après `replicate-analytics`) $\rightarrow$ zéro IP publique sur la base Analytics et 100 % souverain. |
+| **Analytics & dbt** | **PG Analytics 100 % privé (`enable_ipam=True`) + `dbt-transform` CronJob** | Remplace dbt Cloud par `dbt-core` en CronJob K8s (`05h30 UTC`, `concurrencyPolicy: Forbid`, garde de complétion/fraîcheur via watermark de `replicate-analytics` ou `dbt source freshness` avec tolérance de rattrapage J+1) $\rightarrow$ zéro IP publique sur la base Analytics et 100 % souverain. |
 | **BI (Metabase)** | **Scaleway Serverless Container (`min_scale=1`)** | Découplé des clusters K8s, attaché directement à `pn-analytics`, image pinnée `@sha256` dans le Registry Scaleway, TLS managé. |
 | **Backups & RGPD** | **Snapshots natifs Scaleway (`fr-par`)** | `pg-main` prod : HA 2 nœuds + snapshots 6h–12h conservés **7 jours** (aligné `remove-ppi` & S3 7j). `pg-analytics` : **30 jours** (zéro PPI). `protect=True` en prod. |
 | **Observabilité** | **Scaleway Cockpit (Loki + Grafana + AlertManager)** | Dashboards Grafana JSON et règles d'alertes versionnés en code dans une stack dédiée (`stacks/observability`), zéro impact sur le réseau lors des modifications. |
