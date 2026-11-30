@@ -285,8 +285,8 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         vpcs = mocks.resources_by_type("scaleway:network/vpc:Vpc")
         assert len(vpcs) == 1
         vpc_inputs = vpcs[0].inputs
-        assert vpcs[0].name == "docia-shared-vpc"
-        assert vpc_inputs["name"] == "docia-shared-vpc"
+        assert vpcs[0].name == "vpc-documentia-shared"
+        assert vpc_inputs["name"] == "vpc-documentia-shared"
         assert "enableRouting" not in vpc_inputs
         assert vpc_inputs["enableTransitivity"] is False
         assert vpc_inputs["projectId"] == _PROJECT_ID
@@ -306,8 +306,8 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         log_sources = mocks.resources_by_type("scaleway:observability/source:Source")
         assert len(log_sources) == 1
         source_inputs = log_sources[0].inputs
-        assert log_sources[0].name == "docia-shared-logs"
-        assert source_inputs["name"] == "docia-shared-logs"
+        assert log_sources[0].name == "logs-documentia-shared"
+        assert source_inputs["name"] == "logs-documentia-shared"
         assert source_inputs["type"] == "logs"
         assert source_inputs["projectId"] == _PROJECT_ID
         assert source_inputs["region"] == "fr-par"
@@ -318,8 +318,8 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         registries = mocks.resources_by_type("scaleway:registry/namespace:Namespace")
         assert len(registries) == 1
         reg_inputs = registries[0].inputs
-        assert registries[0].name == "docia-shared-registry"
-        assert reg_inputs["name"] == "docia-shared"
+        assert registries[0].name == "registry-documentia-shared"
+        assert reg_inputs["name"] == "registry-documentia-shared"
         assert reg_inputs["isPublic"] is False
         assert reg_inputs["projectId"] == _PROJECT_ID
         assert reg_inputs["region"] == "fr-par"
@@ -328,14 +328,16 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         # 5. IAM Application + Policy (scopée projet uniquement, protect=True) + ApiKey (rotatable)
         apps = mocks.resources_by_type("scaleway:iam/application:Application")
         assert len(apps) == 1
-        assert apps[0].inputs["name"] == "docia-ci-registry"
+        assert apps[0].name == "ci-registry-documentia-shared"
+        assert apps[0].inputs["name"] == "ci-registry-documentia-shared"
         assert apps[0].inputs["tags"] == ctx.default_tags()
         assert getattr(resources["ci_app"], "_protect", None) is True
 
         policies = mocks.resources_by_type("scaleway:iam/policy:Policy")
         assert len(policies) == 1
         policy_inputs = policies[0].inputs
-        assert policy_inputs["name"] == "docia-ci-registry-policy"
+        assert policies[0].name == "ci-registry-policy-documentia-shared"
+        assert policy_inputs["name"] == "ci-registry-policy-documentia-shared"
         assert policy_inputs["applicationId"] == apps[0].resource_id
         assert "imagePullSecret" in policy_inputs["description"]
         assert len(policy_inputs["rules"]) == 1
@@ -347,6 +349,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
 
         api_keys = mocks.resources_by_type("scaleway:iam/apiKey:ApiKey")
         assert len(api_keys) == 1
+        assert api_keys[0].name == "ci-registry-api-key-documentia-shared"
         assert api_keys[0].inputs["applicationId"] == apps[0].resource_id
         assert api_keys[0].inputs["defaultProjectId"] == _PROJECT_ID
         assert "imagePullSecret" in api_keys[0].inputs["description"]
@@ -357,7 +360,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         secrets = mocks.resources_by_type("scaleway:secrets/secret:Secret")
         assert len(secrets) == 1
         secret_inputs = secrets[0].inputs
-        assert secrets[0].name == "docia-shared-ci-registry-credentials"
+        assert secrets[0].name == "ci-registry-credentials-documentia-shared"
         assert secret_inputs["name"] == "ci-registry-credentials"
         assert secret_inputs["path"] == "/docia/shared"
         assert secret_inputs["type"] == "key_value"
@@ -370,6 +373,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
 
         versions = mocks.resources_by_type("scaleway:secrets/version:Version")
         assert len(versions) == 1
+        assert versions[0].name == "ci-registry-credentials-v1-documentia-shared"
         assert versions[0].inputs["secretId"] == secrets[0].resource_id
         assert versions[0].inputs["region"] == "fr-par"
         assert versions[0].inputs["description"]
@@ -380,8 +384,8 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert resolved_secret_json is not None
         parsed_creds = json.loads(resolved_secret_json)
         assert parsed_creds == {
-            "access_key": "mock-access-key-docia-ci-registry-api-key",
-            "secret_key": "mock-secret-key-docia-ci-registry-api-key",
+            "access_key": "mock-access-key-ci-registry-api-key-documentia-shared",
+            "secret_key": "mock-secret-key-ci-registry-api-key-documentia-shared",
         }
 
         # 7. Contrat BaseStackOutput exact (9 clés) & zéro fuite de secret
@@ -391,7 +395,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert "analytics_db_private_ip" not in resources["stack_data"]
         assert set(resolved_data.keys()) == expected_keys
         assert resolved_data["region"] == "fr-par"
-        assert resolved_data["vpc_id"] == "fr-par/docia-shared-vpc-id"
+        assert resolved_data["vpc_id"] == "fr-par/vpc-documentia-shared-id"
         assert resolved_data["analytics_subnet_cidr"] == "172.16.0.0/24"
         assert resolved_data["boundary_subnet_cidrs"] == {
             "staging": "172.16.4.0/22",
@@ -404,11 +408,13 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert resolved_data["cockpit_loki_url"] == (
             "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
         )
-        assert resolved_data["registry_namespace_id"] == "fr-par/docia-shared-registry-id"
-        assert resolved_data["registry_endpoint"] == "rg.fr-par.scw.cloud/docia-shared"
+        assert resolved_data["registry_namespace_id"] == "fr-par/registry-documentia-shared-id"
+        assert (
+            resolved_data["registry_endpoint"] == "rg.fr-par.scw.cloud/registry-documentia-shared"
+        )
         assert (
             resolved_data["ci_registry_secret_id"]
-            == "fr-par/docia-shared-ci-registry-credentials-id"
+            == "fr-par/ci-registry-credentials-documentia-shared-id"
         )
 
         serialized_stack_data = json.dumps(resolved_data)
@@ -471,7 +477,7 @@ def test_get_base_stack_output_reads_shared_stack_reference() -> None:
         "cockpit_grafana_url": "https://proj.dashboard.obs.fr-par.scw.cloud",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
         "registry_namespace_id": "fr-par/reg-123",
-        "registry_endpoint": "rg.fr-par.scw.cloud/docia-shared",
+        "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
         "ci_registry_secret_id": "fr-par/sec-123",
     }
     mocks = DocumentIAMocks(
