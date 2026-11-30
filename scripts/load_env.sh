@@ -3,7 +3,7 @@
 # Chargement isolé de l'environnement Document IA Infra (sourcé par flake.nix)
 # =============================================================================
 # Objectifs :
-#   1. Ne jamais lire ni modifier ~/.pulumi, ~/.config/scw ou ~/.aws
+#   1. Ne jamais lire ni modifier ~/.pulumi, ~/.config/scw, ~/.aws, ~/.kube ou ~/.config/helm
 #   2. Ne stocker aucun secret ni identifiant interne (Project ID, nom de bucket) dans Git
 #   3. Utiliser la clé API IAM personnelle du développeur (traçabilité Grafana/Audit Trail)
 #   4. Charger PULUMI_STATE_BUCKET & PULUMI_CONFIG_PASSPHRASE depuis Scaleway Secret Manager
@@ -31,12 +31,27 @@ _docia_load_env() {
   fi
   (
     umask 077
-    mkdir -p "$runtime_dir"
-    chmod 700 "$runtime_dir"
+    mkdir -p \
+      "$runtime_dir" \
+      "$runtime_dir/helm/cache" \
+      "$runtime_dir/helm/config" \
+      "$runtime_dir/helm/data"
+    chmod 700 \
+      "$runtime_dir" \
+      "$runtime_dir/helm" \
+      "$runtime_dir/helm/cache" \
+      "$runtime_dir/helm/config" \
+      "$runtime_dir/helm/data"
     : > "$runtime_dir/scw-config.yaml"
     chmod 600 "$runtime_dir/scw-config.yaml"
   )
   export DOCIA_INFRA_RUNTIME_DIR="$runtime_dir"
+
+  # Isolation kubectl & helm (ne jamais exposer ~/.kube/config ni ~/.config/helm)
+  export KUBECONFIG="$runtime_dir/kubeconfig"
+  export HELM_CACHE_HOME="$runtime_dir/helm/cache"
+  export HELM_CONFIG_HOME="$runtime_dir/helm/config"
+  export HELM_DATA_HOME="$runtime_dir/helm/data"
 
   # Fichier scw vide en chmod 600 pour isoler ~/.config/scw sans warning de permissions
   export SCW_CONFIG_PATH="$runtime_dir/scw-config.yaml"
