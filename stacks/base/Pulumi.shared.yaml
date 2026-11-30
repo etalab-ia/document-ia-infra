@@ -1,0 +1,8 @@
+config:
+  base:analytics_subnet_cidr: "172.16.0.0/24"
+  base:analytics_db_private_ip: "172.16.0.10"
+  base:boundary_subnet_cidrs:
+    staging: "172.16.4.0/22"
+    sandbox: "172.16.8.0/22"
+    prod: "172.16.12.0/22"
+  base:cockpit_logs_retention_days: 30

@@ -29,6 +29,7 @@ packages = ["lib/infra_lib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["stacks"]
 
 [tool.ruff]
 target-version = "py314"
