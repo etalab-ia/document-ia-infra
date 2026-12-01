@@ -129,7 +129,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             project_id = str(args.args.get("projectId") or "mock-project-id")
             name = str(args.args.get("name") or "logs-documentia-shared")
             source_type = str(args.args.get("type") or "logs")
-            source_url = f"https://{project_id}.{source_type}.cockpit.{region}.scw.cloud"
+            source_url = f"https://{source_type}.cockpit.{region}.scw.cloud"
             return {
                 "id": f"{region}/sources",
                 "region": region,
@@ -466,7 +466,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 payload = f"{state.get('webhook_type', 'slack')}:{state.get('send_resolved', True)}"
                 digest = hashlib.sha256(payload.encode()).hexdigest()
                 state["config_sha256"] = digest
-                resource_id = f"alertmanager-config:{region}:{digest[:12]}"
+                resource_id = f"alertmanager-config:{region}"
             elif "canonical_yaml" in state:
                 canonical = str(state.get("canonical_yaml") or "")
                 digest = hashlib.sha256(canonical.strip().encode("utf-8")).hexdigest()

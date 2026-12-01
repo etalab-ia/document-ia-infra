@@ -18,8 +18,8 @@ _PROMETHEUS_DURATION_RE = re.compile(
     r"^(?:(?P<y>\d+)y)?(?:(?P<w>\d+)w)?(?:(?P<d>\d+)d)?"
     r"(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?(?:(?P<ms>\d+)ms)?$"
 )
-_UUID_V4_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _ALLOWED_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "critical"})
 
@@ -66,16 +66,21 @@ def _scan_for_forbidden_secrets(raw_text: str, *, source: str) -> None:
 
 
 def _validate_no_hardcoded_datasource_uids(node: Any, *, source: str) -> None:
-    """Rejette récursivement tout UUID v4 hardcodé dans `datasource.uid` d'un JSON Grafana."""
+    """Rejette récursivement tout UUID hardcodé dans `datasource` / `datasource.uid`."""
     if isinstance(node, dict):
         datasource = node.get("datasource")
         if isinstance(datasource, dict):
             ds_uid = datasource.get("uid")
-            if isinstance(ds_uid, str) and _UUID_V4_RE.fullmatch(ds_uid.strip()):
+            if isinstance(ds_uid, str) and _UUID_RE.fullmatch(ds_uid.strip()):
                 raise ValueError(
-                    f"UUID v4 hardcodé détecté dans datasource.uid de {source}. "
+                    f"UUID hardcodé détecté dans datasource.uid de {source}. "
                     f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r}."
                 )
+        elif isinstance(datasource, str) and _UUID_RE.fullmatch(datasource.strip()):
+            raise ValueError(
+                f"UUID hardcodé détecté dans datasource de {source}. "
+                f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r}."
+            )
         for value in node.values():
             _validate_no_hardcoded_datasource_uids(value, source=source)
     elif isinstance(node, list):
@@ -258,6 +263,17 @@ def _validate_alert_rule(rule: Any, *, source: str, index: int) -> None:
         raise ValueError(
             f"Champ 'labels' manquant ou invalide pour la règle {alert_name!r} dans {source}."
         )
+    for key, val in labels.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or not isinstance(val, str)
+            or not val.strip()
+        ):
+            raise ValueError(
+                f"Label invalide ({key!r}: {val!r}) pour la règle {alert_name!r} dans {source} : "
+                "toutes les clés et valeurs de labels doivent être des str non vides."
+            )
     severity = labels.get("severity")
     if not isinstance(severity, str) or severity not in _ALLOWED_SEVERITIES:
         raise ValueError(
@@ -276,6 +292,17 @@ def _validate_alert_rule(rule: Any, *, source: str, index: int) -> None:
             raise ValueError(
                 f"Annotation {field_name!r} manquante ou vide pour la règle {alert_name!r} "
                 f"dans {source}."
+            )
+    for key, val in annotations.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or not isinstance(val, str)
+            or not val.strip()
+        ):
+            raise ValueError(
+                f"Annotation invalide ({key!r}: {val!r}) pour la règle {alert_name!r} "
+                f"dans {source} : toutes les clés et valeurs doivent être des str non vides."
             )
 
 
@@ -304,7 +331,11 @@ def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
             )
 
         group_name = doc.get("name")
-        if not isinstance(group_name, str) or not _RULE_GROUP_NAME_RE.fullmatch(group_name):
+        if (
+            not isinstance(group_name, str)
+            or not _RULE_GROUP_NAME_RE.fullmatch(group_name)
+            or ".." in group_name
+        ):
             raise ValueError(
                 f"Champ 'name' invalide dans {yaml_path} : {group_name!r} "
                 "(attendu : identifiant [a-zA-Z0-9._-] de 1 à 64 caractères)."

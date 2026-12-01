@@ -18,19 +18,19 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 ```mermaid
 flowchart LR
     REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url"]]
-    CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, loki_source_name,<br/>rule_namespace, webhook_type + optional secure: webhook_url"]
+    CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, rule_namespace,<br/>webhook_type + optional secure: webhook_url"]
     ENV["Env: SCW_SECRET_KEY<br/>(Personal IAM Key — never in Git)"]
 
     REF_BASE & ENV --> G_PROV["pulumiverse_grafana.Provider<br/>url=cockpit_grafana_url, auth='anonymous'<br/>http_headers={'X-Auth-Token': secret}<br/>store_dashboard_sha256=True"]
 
-    G_PROV --> DS_LOKI["grafana.oss.get_data_source_output<br/>name='logs-documentia-shared' -> uid"]
+    G_PROV & SOURCES --> DS_LOKI["grafana.oss.get_data_source_output<br/>name='<source.name> - <region>' -> uid"]
     G_PROV --> G_FLD["grafana.oss.Folder<br/>title='Document IA', uid='document-ia'"]
     G_FLD & DS_LOKI --> G_DASH["grafana.oss.Dashboard[]<br/>(sorted dashboards/*.json,<br/>placeholder UID injected)"]
 
     CFG --> PRECONF["scaleway.observability.get_preconfigured_alert_output<br/>(Kubernetes, PostgreSQL, Redis, Load Balancer)"]
     REF_BASE & PRECONF --> AM["scaleway.observability.AlertManager<br/>preconfigured_alert_ids + contact_points=[] (0 email)"]
 
-    REF_BASE --> SOURCES["scaleway.observability.get_sources_output<br/>-> base URL of logs-documentia-shared"]
+    REF_BASE --> SOURCES["scaleway.observability.get_sources_output<br/>(match push_url == cockpit_loki_url -> name & url)"]
     REF_BASE --> C_TOK["scaleway.observability.Token<br/>(cockpit-rules-documentia-shared)<br/>setup_logs_rules=True, setup_alerts=True<br/>(all other 7 scopes False)"]
 
     AM & C_TOK & CFG --> WH["CockpitAlertmanagerConfig (optional)<br/>POST/GET/DELETE &lt;alert_manager_url&gt;/api/v1/alerts<br/>(Slack/Mattermost or Generic JSON webhook)"]
@@ -56,14 +56,14 @@ Scaleway Cockpit v2 authenticates Grafana natively via Scaleway IAM. `stacks/obs
 In compliance with Core Design Goal #3 (*Zero sensitive or internal identifiers in Git*), dashboard JSON files committed under `stacks/observability/dashboards/` **must never contain hardcoded Scaleway datasource UUIDs**:
 - Dashboards reference the placeholder `"uid": "${DOCIA_LOKI_DATASOURCE_UID}"`.
 - `loaders.py` actively rejects any hardcoded UUID v4 found under `datasource.uid`.
-- At deploy time, `grafana.oss.get_data_source_output(name=cfg.loki_source_name, provider=grafana_provider)` resolves the live Grafana UID for `logs-documentia-shared`, substitutes `${DOCIA_LOKI_DATASOURCE_UID}`, and serializes canonical sorted JSON (`sort_keys=True`) to guarantee **0 diff** on subsequent previews.
+- At deploy time, `scaleway.observability.get_sources_output(type="logs")` dynamically discovers the Cockpit Loki source whose `push_url` matches `BaseStackOutput.cockpit_loki_url` (zero hardcoded source name), derives the synchronized Grafana datasource name (`"<source.name> - <region>"`, overridable via `observability:grafana_loki_datasource_name`), resolves its live Grafana UID via `grafana.oss.get_data_source_output`, substitutes `${DOCIA_LOKI_DATASOURCE_UID}`, and serializes canonical sorted JSON (`sort_keys=True`) to guarantee **0 diff** on subsequent previews.
 
 ### 2.3 Scaleway AlertManager — 100 % Webhook Routing (Zero Email)
 
 Scaleway's managed `scaleway.observability.AlertManager` resource only supports `email` in its `contact_points` argument. Because Document IA routes alerts exclusively to a **webhook** (Slack / Mattermost incoming webhook, or generic JSON webhook) with **zero email notifications**:
 1. **`scaleway.observability.AlertManager`** enables the regional AlertManager and dynamically enables Scaleway's native managed-metric alerts (`preconfigured_alert_ids` filtered across `Kubernetes`, `PostgreSQL`, `Redis`, `Load Balancer` via `get_preconfigured_alert_output`, sorted and deduplicated) with **`contact_points=[]`**.
    - **Fail-fast guard**: If any product configured in `observability:preconfigured_alert_products` matches zero rules returned by Scaleway, `select_preconfigured_alert_ids()` raises an explicit `ValueError` listing the available `product_name` and `product_family` values.
-2. **`CockpitAlertmanagerConfig`** (autonomous Pulumi dynamic resource in [`stacks/observability/cockpit_api.py`](../stacks/observability/cockpit_api.py)) pushes a declarative Mimir Alertmanager YAML configuration directly to `<alert_manager_url>/api/v1/alerts` using the dedicated scoped token (`setup_alerts=True`):
+2. **`CockpitAlertmanagerConfig`** (autonomous Pulumi dynamic resource in [`lib/infra_lib/cockpit_api.py`](../lib/infra_lib/cockpit_api.py)) pushes a declarative Mimir Alertmanager YAML configuration directly to `<alert_manager_url>/api/v1/alerts` using the dedicated scoped token (`setup_alerts=True`):
    - Supports `observability:webhook_type`:
      - `"slack"` *(default)*: renders `slack_configs` (compatible with both **Slack** and **Mattermost** incoming webhooks, including formatted status/severity/summary/description templates).
      - `"generic"`: renders `webhook_configs` (standard Prometheus Alertmanager HTTP POST JSON payload).
@@ -75,8 +75,8 @@ Document IA applications emit structured JSON logs and operational metrics (`red
 
 Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 - The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_alerts=True`, and all other 7 scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`, `setup_metrics_rules`) set to `False`.
-- `scaleway.observability.get_sources_output(name=cfg.loki_source_name, type="logs")` resolves the regional Loki base URL without modifying `stacks/base`.
-- `CockpitRuleGroup` (autonomous Pulumi dynamic resource in [`stacks/observability/cockpit_api.py`](../stacks/observability/cockpit_api.py)) manages the full CRUD + drift-detection lifecycle (`POST /loki/api/v1/rules/<namespace>`, `GET` / `DELETE /loki/api/v1/rules/<namespace>/<group_name>`) using canonical YAML SHA-256 digests.
+- `scaleway.observability.get_sources_output(type="logs")` dynamically resolves the regional Loki source name and base URL by matching `source.push_url == cockpit_loki_url` without modifying `stacks/base`.
+- `CockpitRuleGroup` (autonomous Pulumi dynamic resource in [`lib/infra_lib/cockpit_api.py`](../lib/infra_lib/cockpit_api.py)) manages the full CRUD + drift-detection lifecycle (`POST /loki/api/v1/rules/<namespace>`, `GET` / `DELETE /loki/api/v1/rules/<namespace>/<group_name>`) using canonical YAML SHA-256 digests.
 
 ---
 
@@ -86,10 +86,10 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 |---|---|---|
 | **IAM SSO Only** | `pulumiverse_grafana.Provider(auth="anonymous", http_headers=Output.secret({"X-Auth-Token": SCW_SECRET_KEY}))` | Eliminates static Grafana admin passwords and preserves per-operator Audit Trail |
 | **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_alerts=True`; all 7 read/write/metrics/traces scopes explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
-| **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_endpoint_url()` enforces `https://`, port `443` only, no userinfo/query/fragment/path traversal, strict hostname suffix `.cockpit.<region>.scw.cloud`, HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Token`) to arbitrary hosts or via 30x redirects |
-| **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, rejects embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), unqualified hostnames, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
-| **Secret Redaction & Encryption** | `webhook_url` stored exclusively via `pulumi config set --secret`; `additional_secret_outputs=["token", "webhook_url"]`; error bodies sanitized (`[REDACTED]`) and truncated to 512 chars; `webhook_url` omitted from non-sensitive outputs | Prevents secret leakage in Pulumi previews, exception tracebacks, or S3 plaintext outputs |
-| **Static Declarative Scanning** | `loaders.py` rejects `SCW...`, `dia_...`, `hooks.slack.com`, `Bearer `, `X-Auth-Token`, `X-Token`, and hardcoded UUID v4 `datasource.uid` in every `dashboards/*.json` and `alerts/*.yaml` | Defense-in-depth alongside Gitleaks against accidental credential commits |
+| **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_grafana_url()` validates `cockpit_grafana_url` against `.dashboard.cockpit.scaleway.com`, `.dashboard.obs.<region>.scw.cloud`, and `.dashboard.cockpit.<region>.scw.cloud`; `validate_cockpit_endpoint_url()` validates `cockpit_loki_url`, `loki_source_url`, and `alert_manager_url` against `.cockpit.<region>.scw.cloud` and `.obs.<region>.scw.cloud`. Both enforce `https://`, port `443` only, no userinfo/query/fragment or percent-encoded path traversal (`..`, `\`), and HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Auth-Token` IAM key & `X-Token`) to arbitrary hosts or via 30x redirects |
+| **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, valid port range, rejects embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), abbreviated/octal/hex IPv4 literals, non-RFC-1123 hostnames/non-alphabetic TLDs, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
+| **Secret Redaction & Encryption** | `webhook_url` stored exclusively via `pulumi config set --secret`; `additional_secret_outputs=["token", "webhook_url"]`; error bodies sanitize secrets (`[REDACTED]`), strip third-party URLs (`[REDACTED_URL]`) and control characters (`\r\n\t`), and cap HTTP reads (`1 MiB` response / `4 KiB` error / 512 chars message); `webhook_url` omitted from non-sensitive outputs | Prevents secret leakage in Pulumi previews, exception tracebacks, or S3 plaintext outputs |
+| **Static Declarative Scanning** | `loaders.py` rejects `SCW...`, `dia_...`, `hooks.slack.com`, `Bearer `, `X-Auth-Token`, `X-Token`, and hardcoded UUIDs (all versions) in `datasource` / `datasource.uid` across every `dashboards/*.json` and `alerts/*.yaml` | Defense-in-depth alongside Gitleaks against accidental credential commits |
 
 ---
 
@@ -100,7 +100,7 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 | `observability:base_env` | `str` | `"shared"` | Upstream `stacks/base` stack name |
 | `observability:grafana_folder_title` | `str` | `"Document IA"` | Grafana folder title |
 | `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
-| `observability:loki_source_name` | `str` | `"logs-documentia-shared"` | Scaleway Cockpit Loki data source name |
+| `observability:grafana_loki_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Loki datasource name |
 | `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
 | `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
 | `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
@@ -197,7 +197,7 @@ Verify each Stage Gate criterion:
 3. **AlertManager & Webhook Notification Test**:
    ```bash
    scw cockpit alert-manager get region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
-   scw cockpit test-alert send region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
+   scw cockpit test-alert trigger region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
    ```
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
 4. **Loki Ruler API** *(once rules are added under `alerts/*.yaml` in Issue #22)*:

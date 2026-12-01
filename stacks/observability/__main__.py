@@ -4,28 +4,28 @@ import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
-from urllib.parse import urlsplit
 
 import pulumi
 import pulumiverse_grafana as grafana
 import pulumiverse_scaleway as scaleway
 
 from infra_lib import InfraContext, export_stack_data
+from infra_lib.cockpit_api import (
+    CockpitAlertmanagerConfig,
+    CockpitRuleGroup,
+    validate_cockpit_endpoint_url,
+    validate_cockpit_grafana_url,
+    validate_webhook_url,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
     sys.path.append(_STACKS_DIR)
 
 from base import BaseStackOutput, get_base_stack_output  # noqa: E402
-from observability.cockpit_api import (  # noqa: E402
-    CockpitAlertmanagerConfig,
-    CockpitRuleGroup,
-    validate_cockpit_endpoint_url,
-    validate_webhook_url,
-)
 from observability.loaders import (  # noqa: E402
     load_alert_rule_groups,
     load_dashboards,
@@ -36,7 +36,6 @@ from observability.outputs import ObservabilityStackOutput  # noqa: E402
 _DEFAULT_BASE_ENV = "shared"
 _DEFAULT_GRAFANA_FOLDER_TITLE = "Document IA"
 _DEFAULT_GRAFANA_FOLDER_UID = "document-ia"
-_DEFAULT_LOKI_SOURCE_NAME = "logs-documentia-shared"
 _DEFAULT_RULE_NAMESPACE = "document-ia"
 _DEFAULT_PRECONFIGURED_ALERT_PRODUCTS: tuple[str, ...] = (
     "Kubernetes",
@@ -64,13 +63,13 @@ class ObservabilityStackConfig:
     base_env: str = _DEFAULT_BASE_ENV
     grafana_folder_title: str = _DEFAULT_GRAFANA_FOLDER_TITLE
     grafana_folder_uid: str = _DEFAULT_GRAFANA_FOLDER_UID
-    loki_source_name: str = _DEFAULT_LOKI_SOURCE_NAME
+    grafana_loki_datasource_name: str | None = None
     rule_namespace: str = _DEFAULT_RULE_NAMESPACE
     preconfigured_alert_products: Sequence[str] = _DEFAULT_PRECONFIGURED_ALERT_PRODUCTS
     preconfigured_alert_ids: Sequence[str] = ()
     preconfigured_alert_exclude_names: Sequence[str] = ()
     webhook_type: str = _DEFAULT_WEBHOOK_TYPE
-    webhook_url: pulumi.Output[str] | None = None
+    webhook_url: pulumi.Output[str] | None = field(default=None, repr=False)
     webhook_send_resolved: bool = True
 
 
@@ -124,9 +123,9 @@ def load_observability_config(config: pulumi.Config) -> ObservabilityStackConfig
         _DEFAULT_GRAFANA_FOLDER_UID if raw_folder_uid is None else raw_folder_uid.strip()
     )
 
-    raw_loki_source_name = config.get("loki_source_name")
-    loki_source_name = (
-        _DEFAULT_LOKI_SOURCE_NAME if raw_loki_source_name is None else raw_loki_source_name.strip()
+    raw_grafana_ds_name = config.get("grafana_loki_datasource_name")
+    grafana_loki_datasource_name = (
+        None if raw_grafana_ds_name is None else raw_grafana_ds_name.strip()
     )
 
     raw_rule_namespace = config.get("rule_namespace")
@@ -162,7 +161,7 @@ def load_observability_config(config: pulumi.Config) -> ObservabilityStackConfig
         base_env=base_env,
         grafana_folder_title=grafana_folder_title,
         grafana_folder_uid=grafana_folder_uid,
-        loki_source_name=loki_source_name,
+        grafana_loki_datasource_name=grafana_loki_datasource_name,
         rule_namespace=rule_namespace,
         preconfigured_alert_products=preconfigured_alert_products,
         preconfigured_alert_ids=preconfigured_alert_ids,
@@ -208,11 +207,16 @@ def validate_observability_config(ctx: InfraContext, cfg: ObservabilityStackConf
             "(attendu : slug [a-z0-9_-] de 1 à 40 caractères)."
         )
 
-    if not isinstance(cfg.loki_source_name, str) or not cfg.loki_source_name.strip():
-        raise ValueError("loki_source_name ne peut pas être vide.")
+    if cfg.grafana_loki_datasource_name is not None and (
+        not isinstance(cfg.grafana_loki_datasource_name, str)
+        or not cfg.grafana_loki_datasource_name.strip()
+    ):
+        raise ValueError("grafana_loki_datasource_name ne peut pas être vide.")
 
-    if not isinstance(cfg.rule_namespace, str) or not _RULE_NAMESPACE_RE.fullmatch(
-        cfg.rule_namespace
+    if (
+        not isinstance(cfg.rule_namespace, str)
+        or not _RULE_NAMESPACE_RE.fullmatch(cfg.rule_namespace)
+        or ".." in cfg.rule_namespace
     ):
         raise ValueError(
             f"rule_namespace invalide : {cfg.rule_namespace!r} "
@@ -256,18 +260,30 @@ def resolve_scw_secret_key(secret_key: str | None = None) -> str:
     return resolved
 
 
-def _resolve_base_https_url(base_output: Mapping[str, object], key: str) -> str:
-    """Extrait une URL HTTPS non vide depuis `BaseStackOutput` avec erreur explicite."""
+def _resolve_base_cockpit_url(
+    base_output: Mapping[str, object],
+    key: str,
+    *,
+    region: str,
+) -> str:
+    """Extrait et valide (anti-SSRF Cockpit régional) une URL depuis `BaseStackOutput`."""
     value = base_output.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Champ {key!r} absent ou vide dans BaseStackOutput (reçu : {value!r}).")
-    clean = value.strip()
-    parsed = urlsplit(clean)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError(
-            f"Champ {key!r} dans BaseStackOutput doit être une URL HTTPS valide (reçu : {clean!r})."
-        )
-    return clean
+    return validate_cockpit_endpoint_url(value.strip(), region, field_name=key)
+
+
+def _resolve_base_cockpit_grafana_url(
+    base_output: Mapping[str, object],
+    key: str,
+    *,
+    region: str,
+) -> str:
+    """Extrait et valide (anti-SSRF Cockpit Grafana) l'URL Grafana depuis `BaseStackOutput`."""
+    value = base_output.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Champ {key!r} absent ou vide dans BaseStackOutput (reçu : {value!r}).")
+    return validate_cockpit_grafana_url(value.strip(), region, field_name=key)
 
 
 def _resolve_grafana_datasource_uid(uid: str, *, source_name: str) -> str:
@@ -329,29 +345,40 @@ def select_preconfigured_alert_ids(
     return sorted(selected_ids)
 
 
-def _resolve_loki_source_url(
+def _resolve_loki_source_from_push_url(
     sources_result: scaleway.observability.GetSourcesResult,
     *,
-    expected_name: str,
+    expected_push_url: str,
     region: str,
-) -> str:
-    """Résout et valide (anti-SSRF) l'URL de base de la source Loki Cockpit."""
+) -> tuple[str, str]:
+    """Découvre la source Loki par `push_url` et retourne `(source.name, validated_url)`."""
+    target_push_url = expected_push_url.rstrip("/")
     matches = [
         source
         for source in (sources_result.sources or [])
-        if source.name == expected_name and source.type == "logs"
+        if source.type == "logs" and source.push_url.rstrip("/") == target_push_url
     ]
     if not matches:
         available = sorted(
             f"{source.name} ({source.type})" for source in (sources_result.sources or [])
         )
         raise ValueError(
-            f"Source Cockpit Loki {expected_name!r} introuvable dans la région {region!r} "
-            f"(sources disponibles : {available})."
+            f"Source Cockpit Loki introuvable dans la région {region!r} pour "
+            f"push_url={expected_push_url!r} (sources disponibles : {available})."
         )
 
-    raw_url = matches[0].url
-    return validate_cockpit_endpoint_url(raw_url, region, field_name="loki_source_url")
+    matched = matches[0]
+    source_name = matched.name.strip()
+    if not source_name:
+        raise ValueError(
+            f"La source Cockpit Loki correspondant à push_url={expected_push_url!r} a un nom vide."
+        )
+    validated_url = validate_cockpit_endpoint_url(
+        matched.url,
+        region,
+        field_name="loki_source_url",
+    )
+    return source_name, validated_url
 
 
 def build_observability_stack(
@@ -375,13 +402,28 @@ def build_observability_stack(
     loaded_rule_groups = load_alert_rule_groups(effective_alerts_dir)
 
     cockpit_grafana_url = base_output.apply(
-        lambda out: _resolve_base_https_url(out, "cockpit_grafana_url")
+        lambda out: _resolve_base_cockpit_grafana_url(out, "cockpit_grafana_url", region=ctx.region)
     )
     cockpit_loki_push_url = base_output.apply(
-        lambda out: _resolve_base_https_url(out, "cockpit_loki_url")
+        lambda out: _resolve_base_cockpit_url(out, "cockpit_loki_url", region=ctx.region)
     )
 
-    # 1. Provider Grafana (Scaleway IAM SSO — zéro user/password, en-tête X-Auth-Token secret)
+    # 1. Découverte dynamique de la source Loki créée par `stacks/base` via `cockpit_loki_url`
+    loki_sources = scaleway.observability.get_sources_output(
+        project_id=project_id,
+        region=ctx.region,
+        type="logs",
+    )
+    resolved_loki_source = pulumi.Output.all(loki_sources, cockpit_loki_push_url).apply(
+        lambda pair: _resolve_loki_source_from_push_url(
+            pair[0],
+            expected_push_url=pair[1],
+            region=ctx.region,
+        )
+    )
+    loki_ruler_url = resolved_loki_source.apply(lambda pair: pair[1])
+
+    # 2. Provider Grafana (Scaleway IAM SSO — zéro user/password, en-tête X-Auth-Token secret)
     grafana_provider = grafana.Provider(
         ctx.resource_name("grafana-provider"),
         url=cockpit_grafana_url,
@@ -392,13 +434,18 @@ def build_observability_stack(
         retry_wait=2,
     )
 
-    # 2. Résolution dynamique de l'UID Grafana de la datasource Loki (zéro UUID hardcodé dans Git)
+    # 3. Résolution dynamique de l'UID Grafana de la datasource Loki (zéro UUID hardcodé dans Git)
+    effective_grafana_ds_name: pulumi.Input[str] = (
+        cfg.grafana_loki_datasource_name.strip()
+        if cfg.grafana_loki_datasource_name
+        else resolved_loki_source.apply(lambda pair: f"{pair[0]} - {ctx.region}")
+    )
     loki_datasource = grafana.oss.get_data_source_output(
-        name=cfg.loki_source_name,
+        name=effective_grafana_ds_name,
         opts=pulumi.InvokeOutputOptions(provider=grafana_provider),
     )
-    loki_datasource_uid = loki_datasource.uid.apply(
-        lambda uid: _resolve_grafana_datasource_uid(uid, source_name=cfg.loki_source_name)
+    loki_datasource_uid = pulumi.Output.all(loki_datasource.uid, effective_grafana_ds_name).apply(
+        lambda pair: _resolve_grafana_datasource_uid(pair[0], source_name=pair[1])
     )
 
     # 3. Dossier Grafana & Dashboards JSON versionnés (triés alphabétiquement, protect=False)
@@ -500,21 +547,7 @@ def build_observability_stack(
             'observability:webhook_url "https://..."'
         )
 
-    # 7. Résolution de la source Loki Cockpit + déploiement des groupes de règles Loki Ruler
-    loki_sources = scaleway.observability.get_sources_output(
-        project_id=project_id,
-        region=ctx.region,
-        name=cfg.loki_source_name,
-        type="logs",
-    )
-    loki_ruler_url = loki_sources.apply(
-        lambda result: _resolve_loki_source_url(
-            result,
-            expected_name=cfg.loki_source_name,
-            region=ctx.region,
-        )
-    )
-
+    # 7. Déploiement des groupes de règles Loki Ruler sur la source Loki découverte dynamiquement
     rule_groups: list[CockpitRuleGroup] = []
     for loaded_group in loaded_rule_groups:
         rule_group_resource = CockpitRuleGroup(
