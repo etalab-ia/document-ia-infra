@@ -87,6 +87,7 @@ class PostgresAnalyticsStackResources(TypedDict):
     """Ressources Pulumi et contrats exportés par `build_postgres_analytics_stack`."""
 
     pg_provider: postgresql.Provider
+    database: postgresql.Database
     schemas: dict[str, postgresql.Schema]
     roles: dict[str, postgresql.Role]
     grant_roles: dict[str, postgresql.GrantRole]
@@ -402,13 +403,23 @@ def build_postgres_analytics_stack(
         ctx.resource_name("pg-analytics-provider"),
         host=provider_host,
         port=provider_port,
-        database=analytics_db_name,
+        database="rdb",
         username=analytics_db_admin_user,
         password=analytics_db_admin_password,
         sslmode="require",
         superuser=False,
     )
     pg_opts = pulumi.ResourceOptions(provider=pg_provider)
+
+    # Création de docia_analytics via postgresql.Database (owner=docia_analytics_admin)
+    # Sur Scaleway RDB, scaleway.databases.Database assigne _rdb_superadmin comme owner,
+    # ce qui empêche docia_analytics_admin d'exécuter GRANT/REVOKE sur la base et public.
+    pg_database = postgresql.Database(
+        ctx.resource_name("pg-analytics-db"),
+        name=analytics_db_name,
+        owner=analytics_db_admin_user,
+        opts=ctx.protect_options(protect=True, opts=pg_opts),
+    )
 
     schemas: dict[str, postgresql.Schema] = {}
     roles: dict[str, postgresql.Role] = {}
@@ -420,20 +431,20 @@ def build_postgres_analytics_stack(
     public_revocations: list[postgresql.Grant] = [
         postgresql.Grant(
             ctx.resource_name("pg-revoke-public-db"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role="public",
             object_type="database",
             privileges=[],
-            opts=pg_opts,
+            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[pg_database]),
         ),
         postgresql.Grant(
             ctx.resource_name("pg-revoke-public-schema"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role="public",
             schema="public",
             object_type="schema",
             privileges=[],
-            opts=pg_opts,
+            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[pg_database]),
         ),
     ]
     grants.extend(public_revocations)
@@ -444,7 +455,7 @@ def build_postgres_analytics_stack(
         schemas[schema_name] = postgresql.Schema(
             ctx.resource_name(f"pg-schema-data-{env_name}"),
             name=schema_name,
-            database=analytics_db_name,
+            database=pg_database.name,
             owner=analytics_db_admin_user,
             opts=ctx.protect_options(protect=True, opts=pg_opts),
         )
@@ -453,7 +464,7 @@ def build_postgres_analytics_stack(
         schemas[dbt_schema_name] = postgresql.Schema(
             ctx.resource_name(f"pg-schema-{dbt_schema_name.replace('_', '-')}"),
             name=dbt_schema_name,
-            database=analytics_db_name,
+            database=pg_database.name,
             owner=analytics_db_admin_user,
             opts=ctx.protect_options(protect=True, opts=pg_opts),
         )
@@ -504,7 +515,7 @@ def build_postgres_analytics_stack(
             [
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-{env_name}-db-connect"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=env_role.name,
                     object_type="database",
                     privileges=["CONNECT"],
@@ -512,7 +523,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-{env_name}-schema"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=env_role.name,
                     schema=env_schema.name,
                     object_type="schema",
@@ -524,7 +535,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-{env_name}-tables"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=env_role.name,
                     schema=env_schema.name,
                     object_type="table",
@@ -536,7 +547,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-{env_name}-sequences"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=env_role.name,
                     schema=env_schema.name,
                     object_type="sequence",
@@ -580,7 +591,7 @@ def build_postgres_analytics_stack(
     grants.append(
         postgresql.Grant(
             ctx.resource_name("pg-grant-dbt-db-connect"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=dbt_role.name,
             object_type="database",
             privileges=["CONNECT", "TEMPORARY"],
@@ -595,7 +606,7 @@ def build_postgres_analytics_stack(
             [
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-dbt-{slug}-schema"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=dbt_role.name,
                     schema=dbt_schema.name,
                     object_type="schema",
@@ -607,7 +618,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-dbt-{slug}-tables"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=dbt_role.name,
                     schema=dbt_schema.name,
                     object_type="table",
@@ -619,7 +630,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-dbt-{slug}-sequences"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=dbt_role.name,
                     schema=dbt_schema.name,
                     object_type="sequence",
@@ -643,7 +654,7 @@ def build_postgres_analytics_stack(
             [
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-dbt-data-{env_name}-schema"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=dbt_role.name,
                     schema=env_schema.name,
                     object_type="schema",
@@ -655,7 +666,7 @@ def build_postgres_analytics_stack(
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-dbt-data-{env_name}-tables"),
-                    database=analytics_db_name,
+                    database=pg_database.name,
                     role=dbt_role.name,
                     schema=env_schema.name,
                     object_type="table",
@@ -670,7 +681,7 @@ def build_postgres_analytics_stack(
         default_privileges.append(
             postgresql.DefaultPrivileges(
                 ctx.resource_name(f"pg-defpriv-dbt-data-{env_name}-tables"),
-                database=analytics_db_name,
+                database=pg_database.name,
                 owner=owner_role.name,
                 role=dbt_role.name,
                 schema=env_schema.name,
@@ -706,7 +717,7 @@ def build_postgres_analytics_stack(
     metabase_grants: list[postgresql.Grant] = [
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-db-connect"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             object_type="database",
             privileges=["CONNECT", "TEMPORARY"],
@@ -714,7 +725,7 @@ def build_postgres_analytics_stack(
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-schema"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             schema="public",
             object_type="schema",
@@ -723,7 +734,7 @@ def build_postgres_analytics_stack(
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-tables"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             schema="public",
             object_type="table",
@@ -732,7 +743,7 @@ def build_postgres_analytics_stack(
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-sequences"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             schema="public",
             object_type="sequence",
@@ -741,7 +752,7 @@ def build_postgres_analytics_stack(
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-dbt-prod-schema"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             schema=dbt_prod_schema.name,
             object_type="schema",
@@ -753,7 +764,7 @@ def build_postgres_analytics_stack(
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-dbt-prod-tables"),
-            database=analytics_db_name,
+            database=pg_database.name,
             role=metabase_role.name,
             schema=dbt_prod_schema.name,
             object_type="table",
@@ -768,7 +779,7 @@ def build_postgres_analytics_stack(
 
     metabase_defpriv = postgresql.DefaultPrivileges(
         ctx.resource_name("pg-defpriv-metabase-dbt-prod-tables"),
-        database=analytics_db_name,
+        database=pg_database.name,
         owner=dbt_role.name,
         role=metabase_role.name,
         schema=dbt_prod_schema.name,
@@ -828,7 +839,7 @@ def build_postgres_analytics_stack(
     metabase_db_uri = pulumi.Output.all(
         analytics_db_private_host,
         analytics_db_port,
-        analytics_db_name,
+        pg_database.name,
     ).apply(lambda values: f"jdbc:postgresql://{values[0]}:{values[1]}/{values[2]}?sslmode=require")
 
     metabase_depends_on: list[pulumi.Resource] = [
@@ -893,7 +904,7 @@ def build_postgres_analytics_stack(
     stack_data: dict[str, Any] = {
         "analytics_db_private_host": analytics_db_private_host,
         "analytics_db_port": analytics_db_port,
-        "analytics_db_name": analytics_db_name,
+        "analytics_db_name": pg_database.name,
         "metabase_cname_target": metabase_cname_target,
         "metabase_url": metabase_url,
         "metabase_db_user": _METABASE_DB_USER,
@@ -923,6 +934,7 @@ def build_postgres_analytics_stack(
 
     return {
         "pg_provider": pg_provider,
+        "database": pg_database,
         "schemas": schemas,
         "roles": roles,
         "grant_roles": grant_roles,

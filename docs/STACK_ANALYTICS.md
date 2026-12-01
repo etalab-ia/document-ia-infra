@@ -11,14 +11,15 @@ Layer 1B is intentionally split into **two singleton stacks** (`env="shared"` st
 1. **`stacks/analytics` (`env=shared`, 100% Scaleway cloud-native, zero SSH)**:
    - Private Network `pn-analytics-documentia-shared` (`172.16.0.0/24`) inside `vpc-documentia-shared`.
    - Managed PostgreSQL 16 `pg-analytics-documentia-shared` (`enable_ipam=True`, zero public IP / zero Load Balancer endpoint, Scaleway Block Storage `sbs_5k` with `encryption_at_rest=True`, 30-day same-region backups in `fr-par`, `protect=True`).
-   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`) + database `docia_analytics` (`protect=True`).
+   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`).
    - Dual-stack **VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, `protect=True`) on `vpc-documentia-shared`:
      - **IPv4** (`vpc-acl-documentia-shared`): dynamically pinned to the IPAM-allocated `/32` private IP of `pg-analytics-documentia-shared`, with 6 stateless rules (forward `:5432` + return Linux ephemeral ports `32768–65535`) for `staging`, `sandbox`, and `prod` (each boundary CIDR validated as RFC 1918).
      - **IPv6** (`vpc-acl-ipv6-documentia-shared`): `default_policy="drop"`, `rules=[]`.
    - **Security invariant (ADR-009)**: `stacks/analytics` **MUST** be deployed before `stacks/data`, `stacks/cluster`, and `stacks/apps`.
 
 2. **`stacks/postgres_analytics` (`env=shared`, executed through `scripts/with_analytics_tunnel.sh`)**:
-   - Connects to `docia_analytics` over TLS (`sslmode="require"`, `superuser=False`) via the `staging` Public Gateway SSH Bastion (`127.0.0.1:15432 -> <analytics_db_ip>:5432`) or directly in intra-VPC CI (`ANALYTICS_DIRECT_CONNECT=1`).
+   - Connects to Scaleway RDB's default maintenance database `rdb` over TLS (`sslmode="require"`, `superuser=False`) via the `staging` Public Gateway SSH Bastion (`127.0.0.1:15432 -> <analytics_db_ip>:5432`) or directly in intra-VPC CI (`ANALYTICS_DIRECT_CONNECT=1`).
+   - Provisions database `docia_analytics` via `postgresql.Database(owner="docia_analytics_admin", protect=True)` so `docia_analytics_admin` is the true `pg_database_owner` (on Scaleway Managed RDB, `scaleway.databases.Database` assigns `_rdb_superadmin` as owner, which silently blocks `GRANT`/`REVOKE` on `docia_analytics` and schema `public`).
    - Explicitly revokes default `PUBLIC` pseudo-role privileges (`privileges=[]`) on both database `docia_analytics` and schema `public`.
    - Provisions 5 isolated schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, `protect=True`) alongside built-in `public`.
    - Provisions 5 least-privilege login roles (`docia_staging_analytics`, `docia_sandbox_analytics`, `docia_prod_analytics`, `dbt`, `metabase`), PostgreSQL 16 `GrantRole` memberships for `ALTER DEFAULT PRIVILEGES`, and strict explicit `Grant` / `DefaultPrivileges`.
@@ -33,12 +34,10 @@ flowchart TD
         PN["PrivateNetwork<br/>pn-analytics-documentia-shared<br/>172.16.0.0/24"]
         PG["PostgreSQL 16 (RDB)<br/>pg-analytics-documentia-shared<br/>enable_ipam=True, sbs_5k, encryption_at_rest=True<br/>backup 30d fr-par, protect=True"]
         PG_ACL["databases.Acl<br/>acl_rules=[]"]
-        PG_DB["databases.Database<br/>docia_analytics"]
         VPC4["network.Acl IPv4 (drop, protect=True)<br/>6 rules pinned to &lt;db_ip&gt;/32<br/>fwd :5432 / ret 32768-65535"]
         VPC6["network.Acl IPv6 (drop, rules=[], protect=True)"]
         PN --> PG
         PG --> PG_ACL
-        PG --> PG_DB
         PG -. "&lt;analytics_db_ip&gt;/32" .-> VPC4
     end
 
@@ -47,14 +46,16 @@ flowchart TD
     BASE --> VPC6
 
     subgraph S2["Stack 2: stacks/postgres_analytics (env=shared — SSH Tunnel)"]
-        PG_PROV["postgresql.Provider<br/>127.0.0.1:15432 / direct<br/>sslmode=require, superuser=False"]
+        PG_PROV["postgresql.Provider (database=rdb)<br/>127.0.0.1:15432 / direct<br/>sslmode=require, superuser=False"]
+        PG_DB["postgresql.Database<br/>docia_analytics (owner=docia_analytics_admin, protect=True)"]
         SCHEMAS["Schemas (protect=True)<br/>data_staging, data_sandbox, data_prod<br/>dbt_dev, dbt_prod"]
         RBAC["PUBLIC revocations + Roles + GrantRole + Grants + DefaultPrivileges<br/>docia_&lt;env&gt;_analytics | dbt | metabase"]
         REG["Verify Registry Image + Ready Tag + Digest<br/>registry-documentia-shared/metabase@sha256:..."]
         MB["Serverless Container<br/>metabase-documentia-shared<br/>min=1, max=1, port=3000, https_connections_only=True, TLS JDBC"]
         DOM["containers.Domain (optional)<br/>if metabase_custom_domain is set"]
-        PG_PROV --> SCHEMAS
-        PG_PROV --> RBAC
+        PG_PROV --> PG_DB
+        PG_DB --> SCHEMAS
+        PG_DB --> RBAC
         REG --> MB
         RBAC --> MB
         MB -. "optional" .-> DOM
@@ -72,9 +73,9 @@ flowchart TD
 | `analytics` | `random.RandomPassword` | `pg-analytics-admin-pwd-documentia-shared` | `True` |
 | `analytics` | `scaleway.databases.Instance` | `pg-analytics-documentia-shared` | `True` |
 | `analytics` | `scaleway.databases.Acl` | `pg-analytics-acl-documentia-shared` | `False` |
-| `analytics` | `scaleway.databases.Database` | `pg-analytics-db-documentia-shared` (`docia_analytics`) | `True` |
 | `analytics` | `scaleway.network.Acl` (IPv4) | `vpc-acl-documentia-shared` | `True` |
 | `analytics` | `scaleway.network.Acl` (IPv6) | `vpc-acl-ipv6-documentia-shared` | `True` |
+| `postgres_analytics` | `postgresql.Database` | `pg-analytics-db-documentia-shared` (`docia_analytics`) | `True` |
 | `postgres_analytics` | `postgresql.Schema` (x5) | `pg-schema-<schema>-documentia-shared` | `True` |
 | `postgres_analytics` | `postgresql.Role` (x5) | `pg-role-<role>-documentia-shared` | `False` |
 | `postgres_analytics` | `scaleway.containers.Namespace` | `metabase-ns-documentia-shared` | `False` |
@@ -113,7 +114,7 @@ Two explicit `postgresql.Grant` resources revoke all default privileges of the `
 | `dbt` | `CONNECT, TEMPORARY` | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges`) | **RW** (`USAGE, CREATE`, explicit RW tables/seq) | **RW** (`USAGE, CREATE`, explicit RW tables/seq) |
 | `metabase` | `CONNECT, TEMPORARY` | **RW** (`USAGE, CREATE`, explicit RW tables/seq) | **None** | **None** | **None** | **None** | **RO** (`USAGE`, `SELECT` + `DefaultPrivileges` owner `dbt`) |
 
-> **PostgreSQL 16 + Managed RDB (`superuser=False`)**: On Scaleway Managed PostgreSQL 16, `docia_analytics_admin` is a non-superuser role with `CREATEROLE`. `stacks/postgres_analytics` explicitly provisions `postgresql.GrantRole(role="docia_analytics_admin", grant_role=<owner_role>)` for each `docia_<env>_analytics` role and `dbt` so `ALTER DEFAULT PRIVILEGES FOR ROLE <owner_role>` succeeds without superuser privileges.
+> **PostgreSQL 16 + Managed RDB (`superuser=False`)**: On Scaleway Managed PostgreSQL 16, `scaleway.databases.Database` creates databases owned by `_rdb_superadmin`, which prevents `docia_analytics_admin` (a non-superuser role with `CREATEDB`/`CREATEROLE`) from executing `GRANT`/`REVOKE` on `docia_analytics` and schema `public`. Therefore, `stacks/postgres_analytics` connects to Scaleway's default maintenance database `rdb` and provisions `docia_analytics` via `postgresql.Database(owner="docia_analytics_admin", protect=True)` so `docia_analytics_admin` is the true `pg_database_owner`. It also explicitly provisions `postgresql.GrantRole(role="docia_analytics_admin", grant_role=<owner_role>)` for each `docia_<env>_analytics` role and `dbt` so `ALTER DEFAULT PRIVILEGES FOR ROLE <owner_role>` succeeds without superuser privileges.
 
 ### 2.4 Dedicated Bastion SSH Key & ControlSocket Tunnel (`scripts/load_env.sh` & `scripts/with_analytics_tunnel.sh`)
 - **Isolated project SSH key auto-managed by `nix develop` (`scripts/load_env.sh`)**:

@@ -71,8 +71,6 @@ class AnalyticsStackResources(TypedDict):
     admin_password: random.RandomPassword
     pg_instance: scaleway.databases.Instance
     pg_acl: scaleway.databases.Acl
-    pg_database: scaleway.databases.Database
-    pg_admin_privilege: scaleway.databases.Privilege
     vpc_acl_ipv4: scaleway.network.Acl
     vpc_acl_ipv6: scaleway.network.Acl
     stack_data: dict[str, Any]
@@ -353,24 +351,6 @@ def build_analytics_stack(
         region=ctx.region,
     )
 
-    pg_database = scaleway.databases.Database(
-        ctx.resource_name("pg-analytics-db"),
-        instance_id=pg_instance.id,
-        name=ANALYTICS_DB_NAME,
-        region=ctx.region,
-        opts=ctx.protect_options(protect=True),
-    )
-
-    pg_admin_privilege = scaleway.databases.Privilege(
-        ctx.resource_name("pg-analytics-admin-priv"),
-        instance_id=pg_instance.id,
-        user_name=ANALYTICS_DB_ADMIN_USER,
-        database_name=pg_database.name,
-        permission="all",
-        region=ctx.region,
-        opts=pulumi.ResourceOptions(depends_on=[pg_database]),
-    )
-
     analytics_db_ip = pg_instance.private_network.apply(_extract_private_network_ip)
     analytics_db_port = pg_instance.private_network.apply(_extract_private_network_port)
 
@@ -404,7 +384,7 @@ def build_analytics_stack(
         "analytics_instance_id": pg_instance.id,
         "analytics_db_private_host": analytics_db_ip,
         "analytics_db_port": analytics_db_port,
-        "analytics_db_name": pg_database.name,
+        "analytics_db_name": ANALYTICS_DB_NAME,
         "analytics_db_admin_user": ANALYTICS_DB_ADMIN_USER,
     }
     if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
@@ -430,8 +410,6 @@ def build_analytics_stack(
         "admin_password": admin_password,
         "pg_instance": pg_instance,
         "pg_acl": pg_acl,
-        "pg_database": pg_database,
-        "pg_admin_privilege": pg_admin_privilege,
         "vpc_acl_ipv4": vpc_acl_ipv4,
         "vpc_acl_ipv6": vpc_acl_ipv6,
         "stack_data": stack_data,

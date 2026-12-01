@@ -216,7 +216,7 @@ def test_build_analytics_stack_nominal() -> None:
         # Résoudre les outputs clés pour forcer l'enregistrement complet des ressources
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         secrets_out = await resolve_output(pulumi.Output.from_input(resources["stack_secrets"]))
-        await resolve_output(resources["pg_admin_privilege"].id)
+        await resolve_output(resources["pg_acl"].id)
         await resolve_output(resources["vpc_acl_ipv4"].id)
         await resolve_output(resources["vpc_acl_ipv6"].id)
 
@@ -259,23 +259,14 @@ def test_build_analytics_stack_nominal() -> None:
         assert pg.inputs["backupScheduleFrequency"] == 24
         assert pg.inputs["backupScheduleRetention"] == 30
 
-        # 4. databases.Acl vide + Database docia_analytics
+        # 4. databases.Acl vide (docia_analytics est créée dans stacks/postgres_analytics)
         pg_acl = mocks.find_resource("pg-analytics-acl-documentia-shared")
         assert pg_acl is not None
         assert pg_acl.type_token == "scaleway:databases/acl:Acl"
         assert pg_acl.inputs["aclRules"] == []
 
-        pg_db = mocks.find_resource("pg-analytics-db-documentia-shared")
-        assert pg_db is not None
-        assert pg_db.type_token == "scaleway:databases/database:Database"
-        assert pg_db.inputs["name"] == ANALYTICS_DB_NAME
-
-        pg_priv = mocks.find_resource("pg-analytics-admin-priv-documentia-shared")
-        assert pg_priv is not None
-        assert pg_priv.type_token == "scaleway:databases/privilege:Privilege"
-        assert pg_priv.inputs["userName"] == ANALYTICS_DB_ADMIN_USER
-        assert pg_priv.inputs["databaseName"] == ANALYTICS_DB_NAME
-        assert pg_priv.inputs["permission"] == "all"
+        assert mocks.resources_by_type("scaleway:databases/database:Database") == []
+        assert mocks.resources_by_type("scaleway:databases/privilege:Privilege") == []
 
         # 5. VPC Network ACLs IPv4 (/32 x 3 boundaries = 6 règles) + IPv6 drop
         acl_v4 = mocks.find_resource("vpc-acl-documentia-shared")
@@ -317,7 +308,6 @@ def test_build_analytics_stack_nominal() -> None:
             "private_network",
             "admin_password",
             "pg_instance",
-            "pg_database",
             "vpc_acl_ipv4",
             "vpc_acl_ipv6",
         ):
@@ -592,6 +582,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         secrets_out = await resolve_output(pulumi.Output.from_input(resources["stack_secrets"]))
         await resolve_output(resources["pg_provider"].id)
+        await resolve_output(resources["database"].id)
         for schema_res in resources["schemas"].values():
             await resolve_output(schema_res.id)
         for role_res in resources["roles"].values():
@@ -604,15 +595,23 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             await resolve_output(defpriv_res.id)
         await resolve_output(resources["metabase_container"].id)
 
-        # 1. Provider PostgreSQL (mode tunnel 127.0.0.1:15432, sslmode=require, superuser=False)
+        # 1. Provider PostgreSQL (base rdb, tunnel 127.0.0.1:15432, TLS, superuser=False)
         pg_prov = mocks.find_resource("pg-analytics-provider-documentia-shared")
         assert pg_prov is not None
         assert pg_prov.inputs["host"] == "127.0.0.1"
         assert int(pg_prov.inputs["port"]) == 15432
         assert pg_prov.inputs["sslmode"] == "require"
         assert str(pg_prov.inputs["superuser"]).lower() == "false"
-        assert pg_prov.inputs["database"] == ANALYTICS_DB_NAME
+        assert pg_prov.inputs["database"] == "rdb"
         assert pg_prov.inputs["username"] == ANALYTICS_DB_ADMIN_USER
+
+        # 1b. Base docia_analytics (postgresql.Database, owner=admin, protect=True)
+        pg_db = mocks.find_resource("pg-analytics-db-documentia-shared")
+        assert pg_db is not None
+        assert pg_db.type_token == "postgresql:index/database:Database"
+        assert pg_db.inputs["name"] == ANALYTICS_DB_NAME
+        assert pg_db.inputs["owner"] == ANALYTICS_DB_ADMIN_USER
+        assert getattr(resources["database"], "_protect", None) is True
 
         # 2. 5 schémas SQL créés
         schema_names = {
