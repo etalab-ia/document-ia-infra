@@ -1365,3 +1365,137 @@ def test_mirror_metabase_rejects_malformed_registry_endpoint(
     )
     assert res.returncode != 0
     assert "Format de registry_endpoint invalide" in res.stderr
+
+
+def test_gitignore_excludes_project_ssh_dir() -> None:
+    gitignore_lines = (_REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".ssh/" in gitignore_lines
+
+
+def test_load_env_script_syntax() -> None:
+    script_path = _REPO_ROOT / "scripts" / "load_env.sh"
+    assert script_path.is_file()
+    res = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_with_analytics_tunnel_uses_docia_bastion_ssh_key(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    ssh_log = tmp_path / "ssh.log"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    _write_executable(
+        bin_dir / "pulumi",
+        """#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+elif [[ "$*" == *"stacks/analytics"* ]]; then
+  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+else
+  exit 0
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f'#!/usr/bin/env bash\necho "$*" >> "{ssh_log}"\nexit 0\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_analytics_tunnel.sh"), "preview", "shared"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    ssh_calls = ssh_log.read_text(encoding="utf-8")
+    assert f"-i {key_file}" in ssh_calls
+    assert "-o IdentitiesOnly=yes" in ssh_calls
+
+
+def test_with_analytics_tunnel_rejects_symlink_ssh_key(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real_key = tmp_path / "real_key"
+    real_key.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    real_key.chmod(0o600)
+    symlink_key = tmp_path / "symlink_key"
+    symlink_key.symlink_to(real_key)
+
+    _write_executable(bin_dir / "pulumi", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env["ANALYTICS_SSH_KEY_FILE"] = str(symlink_key)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_analytics_tunnel.sh"), "preview", "shared"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Clé SSH Bastion invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_with_analytics_tunnel_prints_ssh_help_on_failure(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    _write_executable(
+        bin_dir / "pulumi",
+        """#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+elif [[ "$*" == *"stacks/analytics"* ]]; then
+  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+else
+  exit 0
+fi
+""",
+    )
+    _write_executable(bin_dir / "ssh", "#!/usr/bin/env bash\nexit 255\n")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_analytics_tunnel.sh"), "preview", "shared"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert f"{key_file}.pub" in res.stderr
+    assert "Scaleway Console" in res.stderr
+    assert "SSH Keys" in res.stderr

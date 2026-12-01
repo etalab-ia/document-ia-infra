@@ -7,7 +7,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 ## 1. Security Principles
 
 1. **Zero secrets and zero internal identifiers in Git**: Neither credentials, nor the DINUM Scaleway Project UUID (`SCW_DEFAULT_PROJECT_ID`), nor the Pulumi state bucket name (`PULUMI_STATE_BUCKET`) are stored in version control. The repository is safe to host publicly (e.g., under `etalab-ia`).
-2. **No host configuration pollution**: Developer machines often hold personal or multi-project `~/.pulumi`, `~/.config/scw`, `~/.aws`, `~/.kube`, `~/.config/helm`, `~/.pgpass`, `~/.psql_history`, and `~/.rediscli_history` files. All CLI state, caches, and credentials are strictly confined to the project or an ephemeral `0700` runtime directory, and interactive database/Redis histories are redirected to `/dev/null`.
+2. **No host configuration pollution**: Developer machines often hold personal or multi-project `~/.pulumi`, `~/.config/scw`, `~/.aws`, `~/.kube`, `~/.config/helm`, `~/.pgpass`, `~/.psql_history`, `~/.rediscli_history`, and `~/.ssh` files. All CLI state, caches, credentials, and Bastion SSH keys are strictly confined to the project or an ephemeral `0700` runtime directory, and interactive database/Redis histories are redirected to `/dev/null`.
 3. **No shared human credentials**: Every developer uses their own Scaleway IAM API key to preserve per-user attribution in Scaleway Audit Trail and Cockpit (Grafana) logs.
 4. **No secret leakage via process arguments or stdout**:
    * `PULUMI_CONFIG_PASSPHRASE` is never exported as a plain environment variable once loaded; it is written to a `chmod 600` ephemeral file and referenced via `PULUMI_CONFIG_PASSPHRASE_FILE`.
@@ -28,8 +28,9 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 |---|---|---|---|
 | `infra.env` | `SCW_DEFAULT_REGION`, `SCW_DEFAULT_ZONE`, `SCW_VAULT_SECRET_PATH`, `SCW_VAULT_SECRET_NAME` | Yes | Public / non-sensitive |
 | `.env.local` | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` | **No** (`.gitignore`) | Auto-enforced `chmod 600` |
+| `.ssh/` | Project-dedicated Bastion Ed25519 keypair (`id_ed25519_docia_bastion`, `.pub`) | **No** (`.gitignore`) | Auto-enforced `chmod 700` (dir) / `chmod 600` (private key), isolated from `~/.ssh`, symlinks rejected |
 | Scaleway Secret Manager (`/pulumi/config`) | `PULUMI_CONFIG_PASSPHRASE` (256-bit random), `PULUMI_STATE_BUCKET` | **No** | `type=key_value`, `protected=true`, IAM-gated |
-| Ephemeral runtime dir (`$DOCIA_INFRA_RUNTIME_DIR`) | `scw-config.yaml`, `aws-credentials`, `aws-config`, `pulumi-passphrase`, `kubeconfig`, `kube/cache`, `helm/{cache,config,data}`, `pgpass` | **No** (outside repo) | Dirs `chmod 700`, files `chmod 600` (symlink-checked for `kubeconfig`) |
+| Ephemeral runtime dir (`$DOCIA_INFRA_RUNTIME_DIR`) | `scw-config.yaml`, `aws-credentials`, `aws-config`, `pulumi-passphrase`, `kubeconfig`, `kube/cache`, `helm/{cache,config,data}`, `pgpass`, `ssh_known_hosts` | **No** (outside repo) | Dirs `chmod 700`, files `chmod 600` (symlink-checked for `kubeconfig`) |
 | `.pulumi/` | Pulumi CLI plugin cache & workspace metadata | **No** (`.gitignore`) | Local to repository |
 | `stacks/*/Pulumi.<env>.yaml` | Stack configs & `secure:` encrypted secrets | Yes | Encrypted via `PULUMI_CONFIG_PASSPHRASE` |
 
@@ -54,6 +55,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 | **Helm CLI (`helm`)** | `unset HELM_KUBECONTEXT HELM_NAMESPACE HELM_KUBEAPISERVER HELM_KUBETOKEN HELM_REPOSITORY_CONFIG HELM_REPOSITORY_CACHE HELM_PLUGINS HELM_DRIVER`<br>`HELM_CACHE_HOME="$RUNTIME_DIR/helm/cache"`<br>`HELM_CONFIG_HOME="$RUNTIME_DIR/helm/config"`<br>`HELM_DATA_HOME="$RUNTIME_DIR/helm/data"` | Inherited Helm overrides cleared; `~/.cache/helm`, `~/.config/helm`, and `~/.local/share/helm` untouched |
 | **PostgreSQL CLI (`psql`)** | `unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM`<br>`PGPASSFILE="$RUNTIME_DIR/pgpass"`<br>`PSQL_HISTORY="/dev/null"` | Inherited `PG*` vars cleared; `~/.pgpass` ignored and `~/.psql_history` never written |
 | **Redis CLI (`redis-cli`)** | `unset REDISCLI_AUTH`<br>`REDISCLI_HISTFILE="/dev/null"` | Inherited Redis auth cleared; `~/.rediscli_history` never written (prevents plaintext `AUTH` leakage) |
+| **SSH Bastion (`ssh`)** | `DOCIA_BASTION_SSH_KEY="$PROJECT_ROOT/.ssh/id_ed25519_docia_bastion"`<br>`-i "$DOCIA_BASTION_SSH_KEY" -o IdentitiesOnly=yes`<br>`-o UserKnownHostsFile="$RUNTIME_DIR/ssh_known_hosts"` | `~/.ssh/id_*` and `~/.ssh/known_hosts` untouched |
 | **Python / `uv`** | `UV_PYTHON="<nix-store>/bin/python3.14"`<br>`UV_PYTHON_DOWNLOADS=never` | System/pyenv/Homebrew Python untouched |
 
 ---

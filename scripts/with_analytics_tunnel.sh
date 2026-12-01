@@ -137,6 +137,24 @@ LOCAL_PORT="${ANALYTICS_TUNNEL_PORT:-15432}"
 validate_port "$BASTION_PORT" "ANALYTICS_BASTION_PORT"
 validate_port "$LOCAL_PORT" "ANALYTICS_TUNNEL_PORT"
 
+SSH_KEY_FILE=""
+if [ -n "${ANALYTICS_SSH_KEY_FILE:-}" ]; then
+  SSH_KEY_FILE="$ANALYTICS_SSH_KEY_FILE"
+elif [ -n "${DOCIA_BASTION_SSH_KEY:-}" ]; then
+  SSH_KEY_FILE="$DOCIA_BASTION_SSH_KEY"
+elif [ -f "${PROJECT_ROOT}/.ssh/id_ed25519_docia_bastion" ] && [ ! -L "${PROJECT_ROOT}/.ssh/id_ed25519_docia_bastion" ]; then
+  SSH_KEY_FILE="${PROJECT_ROOT}/.ssh/id_ed25519_docia_bastion"
+fi
+
+SSH_IDENTITY_ARGS=()
+if [ -n "$SSH_KEY_FILE" ]; then
+  if [ -L "$SSH_KEY_FILE" ] || [ ! -f "$SSH_KEY_FILE" ]; then
+    echo "❌ Clé SSH Bastion invalide (fichier régulier non-symlink requis) : '${SSH_KEY_FILE}'." >&2
+    exit 1
+  fi
+  SSH_IDENTITY_ARGS=(-i "$SSH_KEY_FILE" -o IdentitiesOnly=yes)
+fi
+
 NETWORK_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/network" stack output --stack "$BASTION_ENV" --json)"
 BASTION_IP="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_public_ip // empty')"
 if [ -z "$BASTION_IP" ]; then
@@ -176,7 +194,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"
-ssh -M -S "$CTL_SOCK" -f -N \
+if ! ssh -M -S "$CTL_SOCK" -f -N \
   -o ExitOnForwardFailure=yes \
   -o BatchMode=yes \
   -o ControlPersist=no \
@@ -185,9 +203,21 @@ ssh -M -S "$CTL_SOCK" -f -N \
   -o ConnectTimeout=10 \
   -o StrictHostKeyChecking=accept-new \
   -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
+  ${SSH_IDENTITY_ARGS[@]+"${SSH_IDENTITY_ARGS[@]}"} \
   -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \
   -p "${BASTION_PORT}" \
-  -- "bastion@${BASTION_IP}"
+  -- "bastion@${BASTION_IP}"; then
+  echo "❌ Échec de l'ouverture du tunnel SSH vers le Bastion Scaleway (${BASTION_ENV})." >&2
+  if [ -n "$SSH_KEY_FILE" ]; then
+    echo "   → Vérifiez que la clé publique '${SSH_KEY_FILE}.pub' est bien enregistrée dans" >&2
+    echo "     Scaleway Console (Projet DocumentIA → IAM & API Keys → SSH Keys → Add SSH Key)." >&2
+    echo "   → Si votre clé a une passphrase, chargez-la dans ssh-agent : ssh-add '${SSH_KEY_FILE}'" >&2
+  else
+    echo "   → Aucune clé SSH dédiée détectée : relancez 'nix develop' pour générer .ssh/id_ed25519_docia_bastion" >&2
+    echo "     puis ajoutez sa clé publique dans Scaleway Console (Projet DocumentIA → IAM → SSH Keys)." >&2
+  fi
+  exit 1
+fi
 
 export ANALYTICS_TUNNEL_PORT="$LOCAL_PORT"
 run_pulumi
