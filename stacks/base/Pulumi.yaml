@@ -1,0 +1,8 @@
+name: base
+description: Layer 0 Document IA — VPC partage, VPC ACL stateless /32, Cockpit logs, Container Registry prive et credentials CI
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

@@ -98,6 +98,25 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         )
         if args.token in self._call_handlers:
             return self._call_handlers[args.token](args), []
+        if args.token == "scaleway:observability/getGrafana:getGrafana":
+            project_id = str(args.args.get("projectId") or "mock-project-id")
+            return {
+                "id": f"fr-par/{project_id}",
+                "projectId": project_id,
+                "grafanaUrl": f"https://{project_id}.dashboard.obs.fr-par.scw.cloud",
+                "srn": f"scw:cockpit:fr-par:project:{project_id}:grafana",
+            }, []
+        if args.token == "scaleway:observability/getConfig:getConfig":
+            region = str(args.args.get("region") or "fr-par")
+            return {
+                "id": f"{region}/cockpit-config",
+                "region": region,
+                "customLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "customMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "customTracesRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "productLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "productMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+            }, []
         return dict(args.args), []
 
     def resources_by_type(self, type_token: str) -> list[RecordedResource]:
@@ -157,6 +176,25 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             resource_id = f"{region}/{bucket_name}"
             state.setdefault("endpoint", f"https://{bucket_name}.s3.{region}.scw.cloud")
             state.setdefault("apiEndpoint", f"https://s3.{region}.scw.cloud")
+        elif args.typ == "scaleway:observability/source:Source":
+            region = str(state.get("region", "fr-par"))
+            source_type = str(state.get("type", "logs"))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault(
+                "pushUrl",
+                f"https://{source_type}.cockpit.{region}.scw.cloud/loki/api/v1/push",
+            )
+            state.setdefault("url", f"https://{source_type}.cockpit.{region}.scw.cloud")
+            state.setdefault("synchronizedWithGrafana", True)
+        elif args.typ == "scaleway:registry/namespace:Namespace":
+            region = str(state.get("region", "fr-par"))
+            namespace_name = str(state.get("name", args.name))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("endpoint", f"rg.{region}.scw.cloud/{namespace_name}")
+        elif args.typ == "scaleway:iam/apiKey:ApiKey":
+            resource_id = f"mock-access-key-{args.name}"
+            state.setdefault("accessKey", resource_id)
+            state.setdefault("secretKey", f"mock-secret-key-{args.name}")
         elif args.typ.startswith("scaleway:"):
             location = str(state.get("zone") or state.get("region") or "fr-par")
             resource_id = f"{location}/{args.name}-id"
