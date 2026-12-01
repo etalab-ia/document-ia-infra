@@ -1459,7 +1459,7 @@ flowchart LR
     REF_BASE[["StackReference: stacks/base (shared)<br/>-> cockpit_grafana_url, cockpit_loki_url"]]
 
     REF_BASE --> G_PROV["pulumiverse_grafana.Provider<br/>(auth='anonymous', secret X-Auth-Token, store_dashboard_sha256=True)"]
-    G_PROV --> G_DS["grafana.oss.get_data_source_output<br/>('logs-documentia-shared' -> UID)"]
+    G_PROV --> G_DS["grafana.oss.get_data_source_output<br/>('<source.name> - <region>' -> UID)"]
     G_PROV --> G_FLD["grafana.oss.Folder<br/>('Document IA', uid='document-ia')"]
     G_FLD & G_DS --> G_DASH["grafana.oss.Dashboard[]<br/>(Versioned dashboards/*.json + dynamic UID)"]
 

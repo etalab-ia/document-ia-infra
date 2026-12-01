@@ -93,7 +93,7 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
             not isinstance(url, str)
             or not url
             or url != url.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in url)
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url)
         ):
             raise ValueError(
                 "URL webhook invalide : chaîne vide, espaces ou caractères de contrôle."
@@ -105,9 +105,11 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("URL webhook invalide : identifiants intégrés dans l'URL interdits.")
         try:
-            _ = parsed.port
+            port = parsed.port
         except ValueError:
             raise ValueError("URL webhook invalide : port invalide.") from None
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("URL webhook invalide : port hors plage [1..65535].")
 
         raw_host = parsed.hostname
         if not raw_host:
@@ -194,12 +196,15 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
         if isinstance(template_files, dict) and template_files:
             normalized_outer["template_files"] = template_files
 
-        canonical_json = json.dumps(
-            normalized_outer,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
+        try:
+            canonical_json = json.dumps(
+                normalized_outer,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        except TypeError, ValueError:
+            return fallback
         return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
     @classmethod
@@ -270,11 +275,13 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
         secrets_to_redact: tuple[str, ...] = (),
         allow_404: bool = False,
     ) -> tuple[int, str]:
+        import http.client
         import re
         import ssl
         import time
         import urllib.error
         import urllib.request
+        from contextlib import suppress
 
         if not token or not token.strip():
             raise ValueError("Token Cockpit manquant pour l'appel Alertmanager API.")
@@ -307,7 +314,7 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
                 lambda m: m.group(0) if m.group(0).startswith(url) else "[REDACTED_URL]",
                 sanitized,
             )
-            sanitized = re.sub(r"[\r\n\t]+", " ", sanitized)
+            sanitized = re.sub(r"[\x00-\x1f\x7f]+", " ", sanitized)
             return sanitized[:512]
 
         headers: dict[str, str] = {"X-Token": token}
@@ -331,13 +338,17 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
                     raw_body = response.read(1024 * 1024).decode("utf-8", errors="replace")
                     return status, raw_body
             except urllib.error.HTTPError as exc:
-                if allow_404 and exc.code == 404:
-                    return 404, ""
-                err_body = ""
                 try:
-                    err_body = exc.read(4096).decode("utf-8", errors="replace")
-                except Exception:
+                    if allow_404 and exc.code == 404:
+                        return 404, ""
                     err_body = ""
+                    try:
+                        err_body = exc.read(4096).decode("utf-8", errors="replace")
+                    except Exception:
+                        err_body = ""
+                finally:
+                    with suppress(Exception):
+                        exc.close()
                 safe_err = _redact(err_body or str(exc.reason))
                 if exc.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                     last_error = RuntimeError(
@@ -349,7 +360,7 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
                 raise RuntimeError(
                     f"Cockpit Alertmanager API ({method} {url}) HTTP {exc.code}: {safe_err}"
                 ) from None
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
                 safe_reason = _redact(str(exc))
                 last_error = RuntimeError(
                     f"Cockpit Alertmanager API ({method} {url}) erreur réseau: {safe_reason}"
@@ -524,7 +535,10 @@ class CockpitAlertmanagerConfig(pulumi.dynamic.Resource):
     ) -> None:
         merged_opts = pulumi.ResourceOptions.merge(
             opts,
-            pulumi.ResourceOptions(additional_secret_outputs=["token", "webhook_url"]),
+            pulumi.ResourceOptions(
+                additional_secret_outputs=["token", "webhook_url"],
+                delete_before_replace=True,
+            ),
         )
         props: dict[str, Any] = {
             "alert_manager_url": alert_manager_url,
@@ -644,12 +658,15 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
                     normalized_rules.append(rule)
             normalized["rules"] = normalized_rules
 
-        canonical_json = json.dumps(
-            normalized,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
+        try:
+            canonical_json = json.dumps(
+                normalized,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        except TypeError, ValueError:
+            return fallback
         return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
     def _http_request(
@@ -661,11 +678,13 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         body: str | None = None,
         allow_404: bool = False,
     ) -> tuple[int, str]:
+        import http.client
         import re
         import ssl
         import time
         import urllib.error
         import urllib.request
+        from contextlib import suppress
 
         if not token or not token.strip():
             raise ValueError("Token Cockpit manquant pour l'appel Loki Ruler API.")
@@ -695,7 +714,7 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
                 lambda m: m.group(0) if m.group(0).startswith(url) else "[REDACTED_URL]",
                 sanitized,
             )
-            sanitized = re.sub(r"[\r\n\t]+", " ", sanitized)
+            sanitized = re.sub(r"[\x00-\x1f\x7f]+", " ", sanitized)
             return sanitized[:512]
 
         headers: dict[str, str] = {"X-Token": token}
@@ -719,13 +738,17 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
                     raw_body = response.read(1024 * 1024).decode("utf-8", errors="replace")
                     return status, raw_body
             except urllib.error.HTTPError as exc:
-                if allow_404 and exc.code == 404:
-                    return 404, ""
-                err_body = ""
                 try:
-                    err_body = exc.read(4096).decode("utf-8", errors="replace")
-                except Exception:
+                    if allow_404 and exc.code == 404:
+                        return 404, ""
                     err_body = ""
+                    try:
+                        err_body = exc.read(4096).decode("utf-8", errors="replace")
+                    except Exception:
+                        err_body = ""
+                finally:
+                    with suppress(Exception):
+                        exc.close()
                 safe_err = _redact(err_body or str(exc.reason))
                 if exc.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                     last_error = RuntimeError(
@@ -737,7 +760,7 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
                 raise RuntimeError(
                     f"Cockpit Loki Ruler API ({method} {url}) HTTP {exc.code}: {safe_err}"
                 ) from None
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
                 safe_reason = _redact(str(exc))
                 last_error = RuntimeError(
                     f"Cockpit Loki Ruler API ({method} {url}) erreur réseau: {safe_reason}"
@@ -754,6 +777,8 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
     def create(self, props: dict[str, Any]) -> pulumi.dynamic.CreateResult:
         from urllib.parse import quote
 
+        import yaml
+
         region = str(props["region"])
         base_url = self._validate_ruler_url(str(props["ruler_base_url"]), region)
         namespace = self._validate_segment(str(props["namespace"]), "namespace")
@@ -761,6 +786,16 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         canonical_yaml = str(props["canonical_yaml"])
         if not canonical_yaml.strip():
             raise ValueError("canonical_yaml ne peut pas être vide.")
+        try:
+            parsed_doc = yaml.safe_load(canonical_yaml)
+        except Exception as exc:
+            raise ValueError(f"canonical_yaml invalide : {exc}") from exc
+        if not isinstance(parsed_doc, dict) or parsed_doc.get("name") != group_name:
+            yaml_name = parsed_doc.get("name") if isinstance(parsed_doc, dict) else None
+            raise ValueError(
+                f"Incohérence entre group_name ({group_name!r}) et le champ YAML 'name' "
+                f"({yaml_name!r})."
+            )
         token = str(props["token"])
         content_sha256 = self._canonical_rule_group_sha256(canonical_yaml)
 
@@ -845,6 +880,8 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
     ) -> pulumi.dynamic.UpdateResult:
         from urllib.parse import quote
 
+        import yaml
+
         region = str(_news["region"])
         base_url = self._validate_ruler_url(str(_news["ruler_base_url"]), region)
         namespace = self._validate_segment(str(_news["namespace"]), "namespace")
@@ -852,6 +889,16 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         canonical_yaml = str(_news["canonical_yaml"])
         if not canonical_yaml.strip():
             raise ValueError("canonical_yaml ne peut pas être vide.")
+        try:
+            parsed_doc = yaml.safe_load(canonical_yaml)
+        except Exception as exc:
+            raise ValueError(f"canonical_yaml invalide : {exc}") from exc
+        if not isinstance(parsed_doc, dict) or parsed_doc.get("name") != group_name:
+            yaml_name = parsed_doc.get("name") if isinstance(parsed_doc, dict) else None
+            raise ValueError(
+                f"Incohérence entre group_name ({group_name!r}) et le champ YAML 'name' "
+                f"({yaml_name!r})."
+            )
         token = str(_news["token"])
         content_sha256 = self._canonical_rule_group_sha256(canonical_yaml)
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -9,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from infra_lib.cockpit_api import CockpitRuleGroupProvider
 
 LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
 
@@ -199,13 +200,19 @@ def _is_valid_prometheus_duration(value: Any, *, allow_zero: bool = False) -> bo
 
 
 def _has_balanced_delimiters(expr: str) -> bool:
-    """Vérifie l'équilibre de `()`, `{}` et `[]` dans une expression LogQL hors littéraux."""
+    """Vérifie l'équilibre de `()`, `{}` et `[]` hors littéraux et commentaires LogQL."""
     stack: list[str] = []
     matching = {")": "(", "}": "{", "]": "["}
     in_quote: str | None = None
+    in_comment = False
     escaped = False
 
     for ch in expr:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            continue
+
         if in_quote is not None:
             if in_quote == "`":
                 if ch == "`":
@@ -219,7 +226,9 @@ def _has_balanced_delimiters(expr: str) -> bool:
                     in_quote = None
             continue
 
-        if ch in ('"', "'", "`"):
+        if ch == "#":
+            in_comment = True
+        elif ch in ('"', "`"):
             in_quote = ch
         elif ch in ("(", "{", "["):
             stack.append(ch)
@@ -311,6 +320,14 @@ def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
     if not alerts_dir.is_dir():
         raise ValueError(f"Le dossier d'alertes est introuvable : {alerts_dir}")
 
+    yml_files = sorted(alerts_dir.glob("*.yml"))
+    if yml_files:
+        names = ", ".join(p.name for p in yml_files)
+        raise ValueError(
+            f"Fichier(s) avec extension '.yml' détecté(s) dans {alerts_dir} ({names}) : "
+            "utilisez l'extension '.yaml' pour qu'ils soient chargés."
+        )
+
     loaded: list[LoadedRuleGroup] = []
     seen_names: dict[str, Path] = {}
 
@@ -369,7 +386,7 @@ def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
             allow_unicode=True,
             default_flow_style=False,
         )
-        content_sha256 = hashlib.sha256(canonical_yaml.strip().encode("utf-8")).hexdigest()
+        content_sha256 = CockpitRuleGroupProvider._canonical_rule_group_sha256(canonical_yaml)
 
         loaded.append(
             LoadedRuleGroup(

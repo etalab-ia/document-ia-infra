@@ -373,6 +373,12 @@ def _resolve_loki_source_from_push_url(
         raise ValueError(
             f"La source Cockpit Loki correspondant à push_url={expected_push_url!r} a un nom vide."
         )
+    if getattr(matched, "synchronized_with_grafana", True) is False:
+        pulumi.log.warn(
+            f"La source Cockpit Loki {source_name!r} (région {region}) n'est pas marquée "
+            "synchronisée avec Grafana. Exécutez 'scw cockpit grafana sync-data-sources' "
+            "si la résolution de la datasource échoue."
+        )
     validated_url = validate_cockpit_endpoint_url(
         matched.url,
         region,

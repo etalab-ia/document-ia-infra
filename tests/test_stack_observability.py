@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+import email.message
+import hashlib
+import http.client
 import io
 import json
 import os
@@ -8,6 +11,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import urllib.response
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -530,7 +534,9 @@ def test_resolve_scw_secret_key_requires_non_empty_value(monkeypatch: pytest.Mon
         "https://0177.0.0.1/hook",
         "https://0x7f.0.0.1/hook",
         "https://2130706433/hook",
+        "https://chat.example.org:0/hook",
         "https://chat.example.org:99999/hook",
+        "https://chat.example.org/hook with space",
         "https://chat.example.123/hook",
         "https://chat.example.org/hooks/1\ninjected: true",
     ],
@@ -1794,3 +1800,367 @@ def test_render_alertmanager_slack_templates_are_null_safe_for_minimal_alerts() 
     assert "{{ else }}{{ .Labels.SortedPairs }}{{ end }}" in text
     assert "{{ if .Annotations.description }}" in text
     assert '{{ "\\n" }}' in text
+
+
+# ---------------------------------------------------------------------------
+# 6. Correctifs revue PR #23 (SEC-01..03, QUAL-01..08, TEST-01)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("redirect_code", [302, 307])
+def test_no_redirect_handler_blocks_302_and_307_without_mocking_build_opener(
+    redirect_code: int,
+) -> None:
+    """`_NoRedirectHandler` bloque réellement les redirections 302/307 sur les 2 providers."""
+    called_urls: list[str] = []
+
+    class _RedirectResponse(urllib.response.addinfourl):
+        msg: str
+
+    def _fake_https_open(
+        _self: urllib.request.HTTPSHandler,
+        req: urllib.request.Request,
+    ) -> _RedirectResponse:
+        called_urls.append(req.full_url)
+        headers = email.message.Message()
+        headers["Location"] = "https://evil.example.com/steal-token"
+        resp = _RedirectResponse(
+            io.BytesIO(b""),
+            headers,
+            req.full_url,
+            code=redirect_code,
+        )
+        resp.msg = "Found" if redirect_code == 302 else "Temporary Redirect"
+        return resp
+
+    am_provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    am_props = {
+        "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+        "region": "fr-par",
+        "token": "tok-redirect-am",
+        "webhook_url": _MOCK_WEBHOOK_URL,
+        "webhook_type": "slack",
+        "send_resolved": True,
+    }
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open),
+        pytest.raises(RuntimeError, match=f"HTTP {redirect_code}") as exc_am,
+    ):
+        am_provider.create(am_props)
+
+    assert len(called_urls) == 1
+    assert "Redirects are disabled" in str(exc_am.value)
+    assert "evil.example.com" not in str(exc_am.value)
+    assert "tok-redirect-am" not in str(exc_am.value)
+
+    called_urls.clear()
+    rg_provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    rg_props = {
+        "ruler_base_url": _MOCK_LOKI_RULER_URL,
+        "region": "fr-par",
+        "namespace": "document-ia",
+        "group_name": "docia-api",
+        "canonical_yaml": _valid_rule_group_yaml(name="docia-api"),
+        "token": "tok-redirect-rg",
+    }
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open),
+        pytest.raises(RuntimeError, match=f"HTTP {redirect_code}") as exc_rg,
+    ):
+        rg_provider.create(rg_props)
+
+    assert len(called_urls) == 1
+    assert "Redirects are disabled" in str(exc_rg.value)
+    assert "evil.example.com" not in str(exc_rg.value)
+    assert "tok-redirect-rg" not in str(exc_rg.value)
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda tok, hook: urllib.error.URLError(f"dns failed for {tok} {hook}"),
+        lambda tok, hook: TimeoutError(f"timed out for {tok} {hook}"),
+        lambda tok, hook: http.client.RemoteDisconnected(f"closed {tok} {hook}"),
+        lambda tok, hook: ConnectionResetError(f"reset by peer {tok} {hook}"),
+    ],
+)
+def test_providers_retry_and_redact_on_network_and_http_client_errors(
+    exc_factory: Any,
+) -> None:
+    """Retries (3 tentatives) + redaction sur URLError, TimeoutError, RemoteDisconnected."""
+    secret_tok = "tok-net-err-secret"
+    secret_hook = "https://chat.example.org/hooks/net-secret"
+
+    # 1. Alertmanager provider
+    am_attempts = {"count": 0}
+
+    class _NetworkFailAMOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            am_attempts["count"] += 1
+            raise exc_factory(secret_tok, secret_hook)
+
+    am_provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    with (
+        patch("urllib.request.build_opener", return_value=_NetworkFailAMOpener()),
+        pytest.raises(RuntimeError, match="erreur réseau") as exc_am,
+    ):
+        am_provider.create(
+            {
+                "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+                "region": "fr-par",
+                "token": secret_tok,
+                "webhook_url": secret_hook,
+                "webhook_type": "slack",
+                "send_resolved": True,
+            }
+        )
+
+    assert am_attempts["count"] == 3
+    assert secret_tok not in str(exc_am.value)
+    assert secret_hook not in str(exc_am.value)
+    assert "[REDACTED]" in str(exc_am.value)
+
+    # 2. RuleGroup provider
+    rg_attempts = {"count": 0}
+
+    class _NetworkFailRGOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            rg_attempts["count"] += 1
+            raise exc_factory(secret_tok, secret_hook)
+
+    rg_provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    with (
+        patch("urllib.request.build_opener", return_value=_NetworkFailRGOpener()),
+        pytest.raises(RuntimeError, match="erreur réseau") as exc_rg,
+    ):
+        rg_provider.create(
+            {
+                "ruler_base_url": _MOCK_LOKI_RULER_URL,
+                "region": "fr-par",
+                "namespace": "document-ia",
+                "group_name": "docia-api",
+                "canonical_yaml": _valid_rule_group_yaml(name="docia-api"),
+                "token": secret_tok,
+            }
+        )
+
+    assert rg_attempts["count"] == 3
+    assert secret_tok not in str(exc_rg.value)
+    assert secret_hook not in str(exc_rg.value)
+    assert "[REDACTED]" in str(exc_rg.value)
+
+
+def test_providers_redact_ansi_escapes_and_nul_bytes() -> None:
+    """`_redact()` neutralise les séquences ANSI (`\x1b[31m`) et les octets NUL (`\x00`)."""
+    raw_payload = b"boom \x1b[31mALERT\x1b[0m\x00tok-ansi-secret"
+
+    class _AnsiErrorOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                cast(Any, {}),
+                io.BytesIO(raw_payload),
+            )
+
+    am_provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    with (
+        patch("urllib.request.build_opener", return_value=_AnsiErrorOpener()),
+        pytest.raises(RuntimeError, match="HTTP 400") as exc_am,
+    ):
+        am_provider.create(
+            {
+                "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+                "region": "fr-par",
+                "token": "tok-ansi-secret",
+                "webhook_url": _MOCK_WEBHOOK_URL,
+                "webhook_type": "slack",
+                "send_resolved": True,
+            }
+        )
+    am_msg = str(exc_am.value)
+    assert "\x1b" not in am_msg
+    assert "\x00" not in am_msg
+    assert "tok-ansi-secret" not in am_msg
+    assert "[REDACTED]" in am_msg
+
+    rg_provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    with (
+        patch("urllib.request.build_opener", return_value=_AnsiErrorOpener()),
+        pytest.raises(RuntimeError, match="HTTP 400") as exc_rg,
+    ):
+        rg_provider.create(
+            {
+                "ruler_base_url": _MOCK_LOKI_RULER_URL,
+                "region": "fr-par",
+                "namespace": "document-ia",
+                "group_name": "docia-api",
+                "canonical_yaml": _valid_rule_group_yaml(name="docia-api"),
+                "token": "tok-ansi-secret",
+            }
+        )
+    rg_msg = str(exc_rg.value)
+    assert "\x1b" not in rg_msg
+    assert "\x00" not in rg_msg
+    assert "tok-ansi-secret" not in rg_msg
+    assert "[REDACTED]" in rg_msg
+
+
+def test_alertmanager_webhook_resource_sets_delete_before_replace() -> None:
+    """`CockpitAlertmanagerConfig` active `delete_before_replace=True` (QUAL-01)."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    captured_opts: dict[str, pulumi.ResourceOptions | None] = {}
+    orig_dynamic_init = pulumi.dynamic.Resource.__init__
+
+    def _spy_dynamic_init(
+        self: pulumi.dynamic.Resource,
+        provider: pulumi.dynamic.ResourceProvider,
+        name: str,
+        props: dict[str, Any],
+        opts: pulumi.ResourceOptions | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        captured_opts[name] = opts
+        orig_dynamic_init(self, provider, name, props, opts, *args, **kwargs)
+
+    async def _scenario() -> None:
+        cfg = ObservabilityStackConfig(
+            webhook_url=pulumi.Output.secret(_MOCK_WEBHOOK_URL),
+        )
+        with patch.object(pulumi.dynamic.Resource, "__init__", _spy_dynamic_init):
+            resources = build_observability_stack(
+                ctx,
+                cfg,
+                pulumi.Output.from_input(_mock_base_output()),
+                scw_secret_key=_MOCK_SCW_SECRET,
+            )
+        assert resources["alertmanager_webhook"] is not None
+        await resolve_output(resources["alertmanager_webhook"].id)
+        webhook_opts = captured_opts.get("alertmanager-webhook-documentia-shared")
+        assert webhook_opts is not None
+        assert webhook_opts.delete_before_replace is True
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_rule_group_provider_rejects_yaml_name_mismatch_on_create_and_update() -> None:
+    """Rejette tout décalage entre `group_name` et le champ YAML `name:` (QUAL-02)."""
+    provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    mismatched_props = {
+        "ruler_base_url": _MOCK_LOKI_RULER_URL,
+        "region": "fr-par",
+        "namespace": "document-ia",
+        "group_name": "docia-api",
+        "canonical_yaml": _valid_rule_group_yaml(name="other-group-name"),
+        "token": "tok-ruler-secret",
+    }
+
+    with pytest.raises(ValueError, match="Incohérence entre group_name"):
+        provider.create(mismatched_props)
+
+    with pytest.raises(ValueError, match="Incohérence entre group_name"):
+        provider.update(
+            "loki-rule-group:fr-par:document-ia/docia-api",
+            {},
+            mismatched_props,
+        )
+
+
+def test_canonical_sha256_falls_back_cleanly_on_non_json_serializable_yaml() -> None:
+    """`_canonical_*_sha256` ne lève jamais `TypeError` si le YAML contient une date (QUAL-08)."""
+    am_yaml_with_date = (
+        "alertmanager_config: |\n  global:\n    resolve_timeout: 5m\n    updated_on: 2026-01-01\n"
+    )
+    expected_am_fallback = hashlib.sha256(am_yaml_with_date.strip().encode("utf-8")).hexdigest()
+    assert (
+        CockpitAlertmanagerConfigProvider._canonical_alertmanager_sha256(am_yaml_with_date)
+        == expected_am_fallback
+    )
+
+    rg_yaml_with_date = "name: docia-api\ninterval: 1m\ncreated_on: 2026-01-01\nrules: []\n"
+    expected_rg_fallback = hashlib.sha256(rg_yaml_with_date.strip().encode("utf-8")).hexdigest()
+    assert (
+        CockpitRuleGroupProvider._canonical_rule_group_sha256(rg_yaml_with_date)
+        == expected_rg_fallback
+    )
+
+
+def test_loaders_accepts_logql_comments_with_apostrophe_rejects_yml_and_aligns_sha256(
+    tmp_path: Path,
+) -> None:
+    """Vérifie QUAL-03 (`.yml` rejeté), QUAL-04 (commentaire `# don't ...`) et QUAL-05 (SHA-256)."""
+    multiline_expr = (
+        "# don't fire during backup (unclosed paren in comment\n"
+        'sum(rate({app="api", level="error"}[5m])) > 0.1\n'
+    )
+    (tmp_path / "10-api.yaml").write_text(
+        _valid_rule_group_yaml(name="docia-api", expr=multiline_expr, for_duration="0s"),
+        encoding="utf-8",
+    )
+
+    groups = load_alert_rule_groups(tmp_path)
+    assert len(groups) == 1
+    assert groups[0].content_sha256 == CockpitRuleGroupProvider._canonical_rule_group_sha256(
+        groups[0].canonical_yaml
+    )
+
+    # Présence d'un fichier .yml -> rejet explicite
+    (tmp_path / "20-ignored.yml").write_text(
+        _valid_rule_group_yaml(name="docia-yml"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\.yml"):
+        load_alert_rule_groups(tmp_path)
+
+
+def test_build_observability_stack_warns_when_loki_source_not_synchronized_with_grafana() -> None:
+    """Émet un `pulumi.log.warn` si `synchronized_with_grafana` est False (QUAL-07)."""
+    loki_url = "https://logs.cockpit.fr-par.scw.cloud"
+    loki_push_url = f"{loki_url}/loki/api/v1/push"
+
+    def _unsynced_sources(_args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        return {
+            "id": "fr-par/sources",
+            "region": "fr-par",
+            "sources": [
+                {
+                    "id": "fr-par/src-unsynced",
+                    "name": "logs-documentia-shared",
+                    "type": "logs",
+                    "origin": "custom",
+                    "projectId": _PROJECT_ID,
+                    "region": "fr-par",
+                    "retentionDays": 30,
+                    "synchronizedWithGrafana": False,
+                    "url": loki_url,
+                    "pushUrl": loki_push_url,
+                    "srn": f"scw:cockpit:fr-par:project:{_PROJECT_ID}:source:unsynced",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                }
+            ],
+        }
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getSources:getSources": _unsynced_sources}
+    )
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+    warnings: list[str] = []
+
+    async def _scenario() -> None:
+        with patch("pulumi.log.warn", side_effect=lambda msg, *a, **kw: warnings.append(str(msg))):
+            build_observability_stack(
+                ctx,
+                cfg,
+                pulumi.Output.from_input(_mock_base_output(loki_url=loki_push_url)),
+                scw_secret_key=_MOCK_SCW_SECRET,
+            )
+            exported = get_exported_outputs()
+            await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+    assert any("scw cockpit grafana sync-data-sources" in msg for msg in warnings)
