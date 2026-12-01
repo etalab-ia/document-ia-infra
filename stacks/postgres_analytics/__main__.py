@@ -519,7 +519,10 @@ def build_postgres_analytics_stack(
                     role=env_role.name,
                     object_type="database",
                     privileges=["CONNECT"],
-                    opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[env_role]),
+                    opts=pulumi.ResourceOptions(
+                        provider=pg_provider,
+                        depends_on=[*public_revocations, env_role],
+                    ),
                 ),
                 postgresql.Grant(
                     ctx.resource_name(f"pg-grant-{env_name}-schema"),
@@ -595,7 +598,10 @@ def build_postgres_analytics_stack(
             role=dbt_role.name,
             object_type="database",
             privileges=["CONNECT", "TEMPORARY"],
-            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[dbt_role]),
+            opts=pulumi.ResourceOptions(
+                provider=pg_provider,
+                depends_on=[*public_revocations, dbt_role],
+            ),
         )
     )
 
@@ -721,7 +727,10 @@ def build_postgres_analytics_stack(
             role=metabase_role.name,
             object_type="database",
             privileges=["CONNECT", "TEMPORARY"],
-            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
+            opts=pulumi.ResourceOptions(
+                provider=pg_provider,
+                depends_on=[*public_revocations, metabase_role],
+            ),
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-schema"),
@@ -730,7 +739,10 @@ def build_postgres_analytics_stack(
             schema="public",
             object_type="schema",
             privileges=["USAGE", "CREATE"],
-            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
+            opts=pulumi.ResourceOptions(
+                provider=pg_provider,
+                depends_on=[*public_revocations, metabase_role],
+            ),
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-tables"),
@@ -739,7 +751,10 @@ def build_postgres_analytics_stack(
             schema="public",
             object_type="table",
             privileges=list(_TABLE_RW_PRIVILEGES),
-            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
+            opts=pulumi.ResourceOptions(
+                provider=pg_provider,
+                depends_on=[*public_revocations, metabase_role],
+            ),
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-public-sequences"),
@@ -748,7 +763,10 @@ def build_postgres_analytics_stack(
             schema="public",
             object_type="sequence",
             privileges=list(_SEQUENCE_RW_PRIVILEGES),
-            opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
+            opts=pulumi.ResourceOptions(
+                provider=pg_provider,
+                depends_on=[*public_revocations, metabase_role],
+            ),
         ),
         postgresql.Grant(
             ctx.resource_name("pg-grant-metabase-dbt-prod-schema"),

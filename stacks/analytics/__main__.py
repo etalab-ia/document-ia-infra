@@ -180,6 +180,25 @@ def _resolve_base_str(base_output: Mapping[str, object], key: str) -> str:
     return value
 
 
+def _validate_rfc1918_cidr(cidr: object, label: str) -> str:
+    """Valide un CIDR IPv4 strict appartenant à RFC 1918."""
+    if not isinstance(cidr, str) or not cidr.strip():
+        raise ValueError(f"CIDR invalide pour {label} dans BaseStackOutput : {cidr!r}.")
+    try:
+        network = ipaddress.IPv4Network(cidr, strict=True)
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError) as exc:
+        raise ValueError(f"CIDR IPv4 strict invalide pour {label} : {cidr!r}.") from exc
+    if not any(network.subnet_of(rfc1918) for rfc1918 in _RFC1918_NETWORKS):
+        raise ValueError(f"Le CIDR de {label} doit être privé (RFC 1918) : {network}.")
+    return str(network)
+
+
+def _resolve_analytics_subnet_cidr(base_output: Mapping[str, object]) -> str:
+    """Résout et valide `analytics_subnet_cidr` (CIDR IPv4 strict RFC 1918)."""
+    raw = _resolve_base_str(base_output, "analytics_subnet_cidr")
+    return _validate_rfc1918_cidr(raw, "'analytics_subnet_cidr'")
+
+
 def _resolve_boundary_cidrs(base_output: Mapping[str, object]) -> dict[str, str]:
     """Résout et valide `boundary_subnet_cidrs` depuis `BaseStackOutput`."""
     raw = base_output.get("boundary_subnet_cidrs")
@@ -191,21 +210,7 @@ def _resolve_boundary_cidrs(base_output: Mapping[str, object]) -> dict[str, str]
     for boundary_name, cidr in raw.items():
         if not isinstance(boundary_name, str) or not boundary_name.strip():
             raise ValueError(f"Nom de boundary invalide dans BaseStackOutput : {boundary_name!r}.")
-        if not isinstance(cidr, str) or not cidr.strip():
-            raise ValueError(
-                f"CIDR invalide pour le boundary {boundary_name!r} dans BaseStackOutput : {cidr!r}."
-            )
-        try:
-            network = ipaddress.IPv4Network(cidr, strict=True)
-        except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError) as exc:
-            raise ValueError(
-                f"CIDR IPv4 strict invalide pour le boundary {boundary_name!r} : {cidr!r}."
-            ) from exc
-        if not any(network.subnet_of(rfc1918) for rfc1918 in _RFC1918_NETWORKS):
-            raise ValueError(
-                f"Le CIDR du boundary {boundary_name!r} doit être privé (RFC 1918) : {network}."
-            )
-        result[boundary_name] = str(network)
+        result[boundary_name] = _validate_rfc1918_cidr(cidr, f"le boundary {boundary_name!r}")
     return result
 
 
@@ -291,9 +296,7 @@ def build_analytics_stack(
     project_id = ctx.require_project_id()
 
     vpc_id = base_output.apply(lambda out: _resolve_base_str(out, "vpc_id"))
-    analytics_subnet_cidr = base_output.apply(
-        lambda out: _resolve_base_str(out, "analytics_subnet_cidr")
-    )
+    analytics_subnet_cidr = base_output.apply(_resolve_analytics_subnet_cidr)
     boundary_subnet_cidrs = base_output.apply(_resolve_boundary_cidrs)
 
     pn_analytics = scaleway.network.PrivateNetwork(

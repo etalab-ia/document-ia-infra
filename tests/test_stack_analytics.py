@@ -37,6 +37,8 @@ from postgres_analytics import (
 from postgres_analytics.__main__ import (
     PostgresAnalyticsStackConfig,
     _resolve_required_port,
+    _resolve_required_str,
+    _resolve_tunnel_port,
     build_postgres_analytics_stack,
     load_postgres_analytics_config,
     validate_postgres_analytics_config,
@@ -89,12 +91,13 @@ def _pg_analytics_ctx(*, env: str = "shared", project_id: str = _PROJECT_ID) -> 
 
 def _mock_base_output(
     *,
+    analytics_subnet_cidr: str = "172.16.0.0/24",
     boundaries: dict[str, str] | None = None,
 ) -> BaseStackOutput:
     return {
         "region": "fr-par",
         "vpc_id": "fr-par/vpc-documentia-shared-id",
-        "analytics_subnet_cidr": "172.16.0.0/24",
+        "analytics_subnet_cidr": analytics_subnet_cidr,
         "boundary_subnet_cidrs": boundaries
         if boundaries is not None
         else {
@@ -1592,20 +1595,25 @@ fi
     assert "SSH Keys" in res.stderr
 
 
+def _dummy_test_sentinel(label: str) -> str:
+    return f"dummy-{label}-value"
+
+
 @pytest.mark.parametrize(
-    ("role_args", "expected_user", "expected_secret"),
+    ("role_args", "expected_user", "sentinel_label"),
     [
-        ([], "docia_analytics_admin", "unit-test-admin-secret-never-leaked"),
-        (["dbt"], "dbt", "unit-test-dbt-secret-never-leaked"),
-        (["staging"], "docia_staging_analytics", "unit-test-staging-secret-never-leaked"),
+        ([], "docia_analytics_admin", "admin"),
+        (["dbt"], "dbt", "dbt"),
+        (["staging"], "docia_staging_analytics", "staging"),
     ],
 )
 def test_db_analytics_connection_opens_tunnel_and_copies_password_without_leaking(
     tmp_path: Path,
     role_args: list[str],
     expected_user: str,
-    expected_secret: str,
+    sentinel_label: str,
 ) -> None:
+    expected_secret = _dummy_test_sentinel(sentinel_label)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     runtime_dir = tmp_path / "runtime"
@@ -1626,7 +1634,7 @@ def test_db_analytics_connection_opens_tunnel_and_copies_password_without_leakin
         {
             "stack_data": analytics_data,
             "stack_secrets": {
-                "analytics_db_admin_password": "unit-test-admin-secret-never-leaked",
+                "analytics_db_admin_password": _dummy_test_sentinel("admin"),
             },
         }
     )
@@ -1645,9 +1653,9 @@ def test_db_analytics_connection_opens_tunnel_and_copies_password_without_leakin
         {
             "stack_data": pg_data,
             "stack_secrets": {
-                "dbt_db_password": "unit-test-dbt-secret-never-leaked",
-                "metabase_db_password": "unit-test-mb-secret-never-leaked",
-                "env_db_passwords": {"staging": "unit-test-staging-secret-never-leaked"},
+                "dbt_db_password": _dummy_test_sentinel("dbt"),
+                "metabase_db_password": _dummy_test_sentinel("metabase"),
+                "env_db_passwords": {"staging": _dummy_test_sentinel("staging")},
             },
         }
     )
@@ -1768,3 +1776,293 @@ def test_db_analytics_connection_rejects_unknown_role() -> None:
     )
     assert res.returncode != 0
     assert "Rôle invalide" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_cidr", ["0.0.0.0/0", "198.51.100.0/24", "172.16.0.1/24", "not-a-cidr"]
+)
+def test_build_analytics_stack_rejects_invalid_or_public_analytics_subnet_cidr(
+    bad_cidr: str,
+) -> None:
+    mocks = DocumentIAMocks()
+
+    def _run() -> None:
+        build_analytics_stack(
+            _analytics_ctx(),
+            AnalyticsStackConfig(),
+            pulumi.Output.from_input(_mock_base_output(analytics_subnet_cidr=bad_cidr)),
+        )
+
+    with pytest.raises(ValueError, match=r"CIDR|RFC 1918"):
+        run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+
+
+def test_analytics_ssh_common_script_syntax() -> None:
+    script_path = _REPO_ROOT / "scripts" / "lib" / "analytics_ssh_common.sh"
+    assert script_path.is_file()
+    res = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_db_analytics_connection_metabase_role_and_no_clipboard(tmp_path: Path) -> None:
+    expected_secret = _dummy_test_sentinel("metabase")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    ssh_log = tmp_path / "ssh.log"
+    clipboard_marker = tmp_path / "clipboard_called"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    analytics_data = {
+        "analytics_db_private_host": "172.16.0.10",
+        "analytics_db_port": 5432,
+        "analytics_db_name": "docia_analytics",
+        "analytics_db_admin_user": "docia_analytics_admin",
+    }
+    analytics_public = json.dumps({"stack_data": analytics_data, "stack_secrets": "[secret]"})
+    pg_data = {"dbt_db_user": "dbt", "metabase_db_user": "metabase", "env_schemas": {}}
+    pg_public = json.dumps({"stack_data": pg_data, "stack_secrets": "[secret]"})
+    pg_secret = json.dumps(
+        {
+            "stack_data": pg_data,
+            "stack_secrets": {"metabase_db_password": expected_secret},
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+elif [[ "$*" == *"stacks/analytics"* ]]; then
+  echo '{analytics_public}'
+elif [[ "$*" == *"stacks/postgres_analytics"* ]]; then
+  if [[ "$*" == *"--show-secrets"* ]]; then
+    echo '{pg_secret}'
+  else
+    echo '{pg_public}'
+  fi
+else
+  exit 1
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f'#!/usr/bin/env bash\necho "$*" >> "{ssh_log}"\nexit 0\n',
+    )
+    _write_executable(
+        bin_dir / "pbcopy",
+        f'#!/usr/bin/env bash\ntouch "{clipboard_marker}"\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env["NO_CLIPBOARD"] = "1"
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), "metabase"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not clipboard_marker.exists()
+    assert "User     : metabase" in res.stdout
+    assert "non copié (NO_CLIPBOARD=1)" in res.stdout
+    assert expected_secret not in res.stdout
+    assert expected_secret not in res.stderr
+    assert "-L 127.0.0.1:15432:172.16.0.10:5432" in ssh_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_password", ["", "[secret]"])
+def test_db_analytics_connection_rejects_empty_or_unrevealed_secret(
+    tmp_path: Path,
+    bad_password: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    analytics_data = {
+        "analytics_db_private_host": "172.16.0.10",
+        "analytics_db_port": 5432,
+        "analytics_db_name": "docia_analytics",
+        "analytics_db_admin_user": "docia_analytics_admin",
+    }
+    analytics_payload = json.dumps(
+        {
+            "stack_data": analytics_data,
+            "stack_secrets": {"analytics_db_admin_password": bad_password},
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+else
+  echo '{analytics_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["NO_CLIPBOARD"] = "1"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), "admin"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Impossible de récupérer le mot de passe PostgreSQL" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_db_analytics_connection_rejects_symlink_ssh_key(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real_key = tmp_path / "real_key"
+    real_key.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    real_key.chmod(0o600)
+    symlink_key = tmp_path / "symlink_key"
+    symlink_key.symlink_to(real_key)
+
+    _write_executable(bin_dir / "pulumi", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["ANALYTICS_SSH_KEY_FILE"] = str(symlink_key)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), "admin"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Clé SSH Bastion invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("script_name", "script_args"),
+    [
+        ("with_analytics_tunnel.sh", ["preview", "shared"]),
+        ("dbAnalyticsConnection.sh", ["admin"]),
+    ],
+)
+def test_analytics_tunnel_scripts_reject_symlink_known_hosts_file(
+    tmp_path: Path,
+    script_name: str,
+    script_args: list[str],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    target_file = tmp_path / "real_known_hosts"
+    target_file.write_text("", encoding="utf-8")
+    symlink_known_hosts = tmp_path / "known_hosts_link"
+    symlink_known_hosts.symlink_to(target_file)
+
+    analytics_data = {
+        "analytics_db_private_host": "172.16.0.10",
+        "analytics_db_port": 5432,
+        "analytics_db_name": "docia_analytics",
+        "analytics_db_admin_user": "docia_analytics_admin",
+    }
+    analytics_payload = json.dumps(
+        {
+            "stack_data": analytics_data,
+            "stack_secrets": {"analytics_db_admin_password": _dummy_test_sentinel("admin")},
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+else
+  echo '{analytics_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["ANALYTICS_SSH_KNOWN_HOSTS_FILE"] = str(symlink_known_hosts)
+    env["NO_CLIPBOARD"] = "1"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / script_name), *script_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Fichier known_hosts invalide (lien symbolique refusé)" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize("raw_port", ["abc", "0", "70000"])
+def test_resolve_tunnel_port_rejects_invalid_env_values(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_port: str,
+) -> None:
+    monkeypatch.setenv("ANALYTICS_TUNNEL_PORT", raw_port)
+    with pytest.raises(ValueError, match=r"ANALYTICS_TUNNEL_PORT (invalide|hors plage)"):
+        _resolve_tunnel_port()
+
+
+@pytest.mark.parametrize("bad_value", [None, "", "   ", 123456])
+def test_resolve_required_str_redacts_secret_value_on_error(bad_value: object) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        _resolve_required_str(
+            {"analytics_db_admin_password": bad_value},
+            "analytics_db_admin_password",
+            "AnalyticsStackSecrets",
+            redact_value=True,
+        )
+    message = str(exc_info.value)
+    assert "analytics_db_admin_password" in message
+    assert f"type={type(bad_value).__name__}" in message
+    assert "reçu :" not in message
+    if bad_value not in (None, ""):
+        assert str(bad_value) not in message
