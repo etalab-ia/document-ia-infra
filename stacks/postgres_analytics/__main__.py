@@ -847,6 +847,8 @@ def build_postgres_analytics_stack(
         max_scale=1,
         port=_METABASE_PORT,
         # L'API Scaleway Serverless Containers stocke la mémoire en MB décimaux (1_000_000 octets)
+        # Ratio 1:2 mvCPU/MB toujours dans la contrainte Scaleway [cpu, 4 * cpu]
+        cpu_limit=cfg.metabase_memory_limit // 2,
         memory_limit_bytes=cfg.metabase_memory_limit * 1_000_000,
         private_network_id=analytics_private_network_id,
         privacy="public",
