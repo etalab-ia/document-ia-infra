@@ -8,6 +8,8 @@ import pulumi
 
 _K8S_LABEL_VALUE_RE = re.compile(r"^[a-z0-9]([-a-z0-9_.]*[a-z0-9])?$")
 _K8S_LABEL_MAX_LEN = 63
+_DNS_1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+_DNS_1123_MAX_LEN = 63
 
 
 def _validate_k8s_label_value(value: str, field_name: str) -> str:
@@ -21,6 +23,17 @@ def _validate_k8s_label_value(value: str, field_name: str) -> str:
         raise ValueError(
             f"Valeur de label Kubernetes invalide pour {field_name} : {value!r} "
             "(1 à 63 caractères alphanumériques, '-', '_' ou '.')."
+        )
+    return normalized
+
+
+def _validate_dns_1123_segment(value: str, field_name: str) -> str:
+    """Valide et normalise un segment DNS-1123 / OCI / S3 (minuscules, chiffres, tirets)."""
+    normalized = value.strip().lower()
+    if not normalized or not _DNS_1123_LABEL_RE.fullmatch(normalized):
+        raise ValueError(
+            f"Segment de nom de ressource invalide pour {field_name} : {value!r} "
+            "(minuscules alphanumériques et '-' uniquement, sans '-' en début/fin)."
         )
     return normalized
 
@@ -50,15 +63,26 @@ class InfraContext:
 
         Format strictement en minuscules avec tirets (`-`), compatible avec les
         contraintes Scaleway Container Registry (OCI), Object Storage (S3),
-        Serverless Containers et Kubernetes (DNS-1123).
+        Serverless Containers et Kubernetes (DNS-1123, 63 caractères max).
 
         - Sans `suffix` : `<component>-documentia-<env>` (ex. `vpc-documentia-shared`).
         - Avec `suffix` : `<component>-<suffix>-documentia-<env>`
           (ex. `bucket-state-documentia-staging`).
         """
-        if suffix:
-            return f"{component}-{suffix}-documentia-{self.env}".lower()
-        return f"{component}-documentia-{self.env}".lower()
+        normalized_component = _validate_dns_1123_segment(component, "component")
+        normalized_env = _validate_dns_1123_segment(self.env, "env")
+        if suffix is not None and suffix != "":
+            normalized_suffix = _validate_dns_1123_segment(suffix, "suffix")
+            name = f"{normalized_component}-{normalized_suffix}-documentia-{normalized_env}"
+        else:
+            name = f"{normalized_component}-documentia-{normalized_env}"
+
+        if len(name) > _DNS_1123_MAX_LEN:
+            raise ValueError(
+                f"Nom de ressource trop long ({len(name)} caractères, max {_DNS_1123_MAX_LEN}) : "
+                f"{name!r}."
+            )
+        return name
 
     def default_tags(self) -> list[str]:
         """Tags Scaleway standards au format `key=value` (compatible API Scaleway IAM)."""

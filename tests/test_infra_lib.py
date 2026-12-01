@@ -128,6 +128,62 @@ def test_infra_context_resource_name(
     assert ctx.resource_name(component, suffix=suffix) == expected
 
 
+def test_infra_context_resource_name_allows_max_length_63() -> None:
+    """`resource_name` accepte exactement 63 caractères (limite DNS-1123 / OCI / S3)."""
+    ctx = _sample_context(env="prod", stack_name="core", project_id="proj-id")
+
+    component_47 = "a" * 47
+    name_no_suffix = ctx.resource_name(component_47)
+    assert len(name_no_suffix) == 63
+    assert name_no_suffix == f"{component_47}-documentia-prod"
+
+    component_30 = "a" * 30
+    suffix_16 = "b" * 16
+    name_with_suffix = ctx.resource_name(component_30, suffix=suffix_16)
+    assert len(name_with_suffix) == 63
+    assert name_with_suffix == f"{component_30}-{suffix_16}-documentia-prod"
+
+
+@pytest.mark.parametrize(
+    ("env", "component", "suffix", "expected_match"),
+    [
+        ("staging", "", None, "component"),
+        ("staging", "   ", None, "component"),
+        ("staging", "pg_main", None, "component"),
+        ("staging", "pg.main", None, "component"),
+        ("staging", "pg main", None, "component"),
+        ("staging", "pg@main", None, "component"),
+        ("staging", "pg/main", None, "component"),
+        ("staging", "-pg", None, "component"),
+        ("staging", "pg-", None, "component"),
+        ("staging", "vpc", "   ", "suffix"),
+        ("staging", "vpc", "bad_suffix", "suffix"),
+        ("staging", "vpc", "bad.suffix", "suffix"),
+        ("staging", "vpc", "bad suffix", "suffix"),
+        ("staging", "vpc", "-bad", "suffix"),
+        ("staging", "vpc", "bad-", "suffix"),
+        ("", "vpc", None, "env"),
+        ("   ", "vpc", None, "env"),
+        ("prod_eu", "vpc", None, "env"),
+        ("prod.1", "vpc", None, "env"),
+        ("-prod", "vpc", None, "env"),
+        ("prod-", "vpc", None, "env"),
+        ("prod", "a" * 48, None, "trop long"),
+        ("prod", "a" * 30, "b" * 17, "trop long"),
+    ],
+)
+def test_infra_context_resource_name_rejects_invalid_inputs(
+    env: str,
+    component: str,
+    suffix: str | None,
+    expected_match: str,
+) -> None:
+    """`resource_name` rejette les segments invalides ou noms dépassant 63 caractères."""
+    ctx = _sample_context(env=env, stack_name="core", project_id="proj-id")
+    with pytest.raises(ValueError, match=expected_match):
+        ctx.resource_name(component, suffix=suffix)
+
+
 def test_infra_context_default_tags() -> None:
     """`default_tags` retourne les tags Scaleway standards au format `key=value`."""
     ctx = _sample_context(env="preprod", stack_name="database", project_id="proj-id")
@@ -596,3 +652,14 @@ def test_stacks_test_build_with_pulumi_mocks(monkeypatch: pytest.MonkeyPatch) ->
         assert await resolve_output(exported_data) == result
 
     run_with_pulumi_mocks(mocks, _run, project="test", stack="staging")
+
+
+def test_load_env_unsets_pg_sysconf_and_locale_vars() -> None:
+    """Vérifie que `scripts/load_env.sh` nettoie `PGSYSCONFDIR` et `PGLOCALEDIR` pour `psql`."""
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "load_env.sh"
+    script_content = script_path.read_text(encoding="utf-8")
+
+    match = re.search(r"^\s*unset\s+PGHOST\b.*$", script_content, flags=re.MULTILINE)
+    assert match is not None, "Directive `unset PGHOST ...` introuvable dans scripts/load_env.sh"
+    unset_vars = set(match.group(0).split()[1:])
+    assert {"PGSYSCONFDIR", "PGLOCALEDIR"}.issubset(unset_vars)

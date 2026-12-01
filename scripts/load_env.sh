@@ -64,7 +64,7 @@ _docia_load_env() {
   export HELM_DATA_HOME="$runtime_dir/helm/data"
 
   # Isolation psql & redis-cli (éviter ~/.pgpass, ~/.psql_history et ~/.rediscli_history)
-  unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM
+  unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM PGSYSCONFDIR PGLOCALEDIR
   export PGPASSFILE="$runtime_dir/pgpass"
   export PSQL_HISTORY="/dev/null"
   unset REDISCLI_AUTH

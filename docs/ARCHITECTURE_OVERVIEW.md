@@ -105,7 +105,7 @@ flowchart LR
         METABASE["Metabase BI<br/>(metabase.* · Serverless Container)"]:::gateway
     end
 
-    subgraph VPC["VPC Prive Scaleway (docia-shared-vpc · fr-par · Zero IP Publique)"]
+    subgraph VPC["VPC Prive Scaleway (vpc-documentia-shared · fr-par · Zero IP Publique)"]
         subgraph PN_STG["pn-staging (172.16.4.0/22)"]
             STG_RES["Kapsule + PG Main + Redis"]:::nonprod
         end
