@@ -1,6 +1,7 @@
 config:
   postgres_analytics:base_env: "shared"
   postgres_analytics:analytics_env: "shared"
-  postgres_analytics:metabase_version: "v0.54.5"
-  postgres_analytics:metabase_image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  postgres_analytics:metabase_version: "v0.65.7"
+  postgres_analytics:metabase_image_digest: "sha256:a01f885103e59a752633b2f043b60db9f82add8735d607e9c4eb6c2372f3e2f0"
   postgres_analytics:metabase_memory_limit: "2048"
+encryptionsalt: v1:xvD32ggdMPE=:v1:gLyPUHck/3Y84AaG:4FtI9cWQHoeEEA27rWGB2Ioe9m74ZA==

@@ -240,9 +240,17 @@ def _resolve_required_str(
 def _resolve_required_port(mapping: Mapping[str, object], key: str, source_name: str) -> int:
     """Résout un port TCP valide depuis un output de stack amont."""
     value = mapping.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 65535:
+    if isinstance(value, bool):
         raise ValueError(f"Port {key!r} invalide dans {source_name} (reçu : {value!r}).")
-    return value
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, float) and value.is_integer():
+        port = int(value)
+    else:
+        raise ValueError(f"Port {key!r} invalide dans {source_name} (reçu : {value!r}).")
+    if port < 1 or port > 65535:
+        raise ValueError(f"Port {key!r} invalide dans {source_name} (reçu : {value!r}).")
+    return port
 
 
 def _resolve_tunnel_port() -> int:

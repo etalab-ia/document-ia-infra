@@ -36,6 +36,7 @@ from postgres_analytics import (
 )
 from postgres_analytics.__main__ import (
     PostgresAnalyticsStackConfig,
+    _resolve_required_port,
     build_postgres_analytics_stack,
     load_postgres_analytics_config,
     validate_postgres_analytics_config,
@@ -854,6 +855,58 @@ def test_build_postgres_analytics_direct_connect_and_custom_domain(
             data_out["metabase_cname_target"]
             == "metabase-documentia-shared.functions.fnc.fr-par.scw.cloud"
         )
+
+    run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
+
+
+@pytest.mark.parametrize(("raw_port", "expected"), [(5432, 5432), (5432.0, 5432)])
+def test_resolve_required_port_accepts_int_and_integer_float(
+    raw_port: object,
+    expected: int,
+) -> None:
+    port = _resolve_required_port({"analytics_db_port": raw_port}, "analytics_db_port", "Test")
+    assert port == expected
+    assert type(port) is int
+
+
+@pytest.mark.parametrize(
+    "invalid_port",
+    [5432.5, True, False, 0, 0.0, 70000, 70000.0, "5432", None, float("inf"), float("nan")],
+)
+def test_resolve_required_port_rejects_invalid_values(invalid_port: object) -> None:
+    with pytest.raises(ValueError, match="Port 'analytics_db_port' invalide"):
+        _resolve_required_port({"analytics_db_port": invalid_port}, "analytics_db_port", "Test")
+
+
+def test_build_postgres_analytics_accepts_protobuf_float_db_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANALYTICS_DIRECT_CONNECT", "1")
+    mocks = DocumentIAMocks()
+    analytics_out = dict(_mock_analytics_output())
+    analytics_out["analytics_db_port"] = 5432.0
+
+    async def _run() -> None:
+        resources = build_postgres_analytics_stack(
+            _pg_analytics_ctx(),
+            _valid_pg_analytics_cfg(),
+            pulumi.Output.from_input(_mock_base_output()),
+            pulumi.Output.from_input(cast(AnalyticsStackOutput, analytics_out)),
+            pulumi.Output.secret(_mock_analytics_secrets()),
+        )
+
+        data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+        await resolve_output(resources["pg_provider"].id)
+        await resolve_output(resources["metabase_container"].id)
+
+        assert data_out["analytics_db_port"] == 5432
+        assert type(data_out["analytics_db_port"]) is int
+
+        ctr = mocks.find_resource("metabase-documentia-shared")
+        assert ctr is not None
+        uri = ctr.inputs["environmentVariables"]["MB_DB_CONNECTION_URI"]
+        assert uri == f"jdbc:postgresql://172.16.0.10:5432/{ANALYTICS_DB_NAME}?sslmode=require"
+        assert "5432.0" not in uri
 
     run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 

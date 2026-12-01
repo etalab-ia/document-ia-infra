@@ -6,3 +6,4 @@ config:
   analytics:volume_size_in_gb: "20"
   analytics:encryption_at_rest: "true"
   analytics:backup_schedule_retention: "30"
+encryptionsalt: v1:Mpx4ar2FCnE=:v1:UApG3OTYWYb2k+/8:hfGs+asCFsy3wyZ0eNqJrqWnHHTv2A==
