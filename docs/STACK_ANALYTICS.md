@@ -163,7 +163,7 @@ Two explicit `postgresql.Grant` resources revoke all default privileges of the `
 |---|---|---|
 | `base_env` | `"shared"` | Valid slug |
 | `analytics_env` | `"shared"` | Valid slug |
-| `metabase_version` | `"v0.54.5"` | Semantic version tag (no `:latest`) |
+| `metabase_version` | `"v0.65.7"` | Semantic version tag (no `:latest`) |
 | `metabase_image_digest` | *(placeholder until `make mirror-metabase`)* | Strict `^sha256:[0-9a-f]{64}$` (non-zero) matching ready registry tag |
 | `metabase_memory_limit` | `"2048"` | Allowed values: `2048`, `3072`, `4096`, `8192` (decimal MB, converted to `memory_limit_bytes = metabase_memory_limit * 1_000_000` and `cpu_limit = metabase_memory_limit // 2`) |
 | `metabase_custom_domain` | *(omitted — uses native Scaleway `public_endpoint`)* | Optional strict FQDN (e.g. `metabase.docia.beta.gouv.fr`) |
@@ -175,7 +175,7 @@ Scaleway Serverless Containers run on **`linux/amd64`** and pull Metabase from t
 ```bash
 # Inside `nix develop`, mirror the desired Metabase release (linux/amd64) into registry-documentia-shared
 # and automatically update metabase_version + metabase_image_digest in stacks/postgres_analytics/Pulumi.shared.yaml:
-make mirror-metabase version=v0.54.5
+make mirror-metabase version=v0.65.7
 ```
 
 `scripts/mirror_metabase.sh`:
@@ -220,7 +220,7 @@ make preview stack=analytics env=shared
 make up stack=analytics env=shared
 
 # 3. Mirror Metabase linux/amd64 image & pin digest in Pulumi.shared.yaml
-make mirror-metabase version=v0.54.5
+make mirror-metabase version=v0.65.7
 
 # 4. Deploy Stack 2 (SQL schemas/RBAC + Metabase — automatic SSH tunnel)
 make preview stack=postgres_analytics env=shared

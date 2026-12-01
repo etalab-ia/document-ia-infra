@@ -47,7 +47,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "  Layer 1B-2 (singleton, SSH via Bastion staging) : stacks/postgres_analytics (env=shared)"
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (staging), stacks/analytics (shared)"
 	@echo "           ├── Schémas SQL (data_*, dbt_dev, dbt_prod), RBAC PG 16, Metabase Serverless"
-	@echo "           ├── 1) Miroirer Metabase : make mirror-metabase version=v0.54.5"
+	@echo "           ├── 1) Miroirer Metabase : make mirror-metabase version=v0.65.7"
 	@echo "           └── 2) Déployer          : make up stack=postgres_analytics env=shared"
 	@echo "               (Fallback Bastion : ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared)"
 	@echo ""
@@ -96,7 +96,7 @@ output: ## Affiche les outputs de stacks/$(stack) pour $(env)
 	@pulumi -C stacks/$(stack) stack output --stack $(env) --json
 
 mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
-	@if [ -z "$(version)" ]; then echo "Usage: make mirror-metabase version=v0.54.5" >&2; exit 1; fi
+	@if [ -z "$(version)" ]; then echo "Usage: make mirror-metabase version=v0.65.7" >&2; exit 1; fi
 	@bash scripts/mirror_metabase.sh "$(version)"
 
 lint: ## Vérifie le linting Python avec Ruff

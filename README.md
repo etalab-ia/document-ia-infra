@@ -159,7 +159,7 @@ flowchart TD
 | **1. Layer 0** | `stacks/base` (`shared`) | Aucune | `make up stack=base env=shared` |
 | **2. Layer 1A** | `stacks/network` (`staging`, `sandbox`, `prod`) | `base (shared)` | `make up stack=network env=staging` *(puis `sandbox`, `prod`)* |
 | **3. Layer 1B-1** | `stacks/analytics` (`shared`) | `base (shared)` | `make up stack=analytics env=shared` |
-| **4. Miroir Metabase** | Image OCI `linux/amd64` → Registry privé | `base (shared)` | `make mirror-metabase version=v0.54.5` |
+| **4. Miroir Metabase** | Image OCI `linux/amd64` → Registry privé | `base (shared)` | `make mirror-metabase version=v0.65.7` |
 | **5. Layer 1B-2** | `stacks/postgres_analytics` (`shared`) | `base (shared)`, `network (staging)`, `analytics (shared)` | `make up stack=postgres_analytics env=shared` |
 
 > **Note Bastion SSH** : `stacks/postgres_analytics` réutilise le Bastion SSH de `stacks/network (staging)` via le routage natif du VPC partagé (`vpc-documentia-shared`, autorisé par la VPC ACL IPv4). En cas de maintenance sur `staging`, basculez sur `sandbox` via `ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared`. Le Bastion `prod` reste désactivé par défaut (mode *break-glass*).
