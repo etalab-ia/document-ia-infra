@@ -47,6 +47,7 @@ umask 077
 TMP_DIR="$(mktemp -d /tmp/docia-mirror.XXXXXX)"
 chmod 700 "$TMP_DIR"
 AUTH_FILE="${TMP_DIR}/auth.json"
+POLICY_FILE="${TMP_DIR}/policy.json"
 DIGEST_FILE="${TMP_DIR}/digest.txt"
 
 cleanup() {
@@ -62,11 +63,24 @@ jq -n --arg host "$REGISTRY_HOST" \
   > "$AUTH_FILE"
 chmod 600 "$AUTH_FILE"
 
+# Politique OCI éphémère moindre privilège (indépendante de ~/.config/containers/policy.json)
+cat > "$POLICY_FILE" <<'POLICY'
+{
+  "default": [{"type": "reject"}],
+  "transports": {
+    "docker": {
+      "docker.io/metabase/metabase": [{"type": "insecureAcceptAnything"}]
+    }
+  }
+}
+POLICY
+chmod 600 "$POLICY_FILE"
+
 SRC_REF="docker://docker.io/metabase/metabase:${VERSION}"
 DST_REF="docker://${REGISTRY_ENDPOINT}/metabase:${VERSION}"
 
 echo "--> Copie de ${SRC_REF} (linux/amd64) vers ${DST_REF}"
-skopeo copy \
+skopeo --policy "$POLICY_FILE" copy \
   --override-os linux \
   --override-arch amd64 \
   --dest-authfile "$AUTH_FILE" \

@@ -1244,6 +1244,9 @@ def test_mirror_metabase_uses_secure_authfile_and_updates_config(tmp_path: Path)
     pulumi_log = tmp_path / "pulumi.log"
     auth_mode_file = tmp_path / "auth_mode.txt"
     auth_dir_file = tmp_path / "auth_dir.txt"
+    policy_path_file = tmp_path / "policy_path.txt"
+    policy_mode_file = tmp_path / "policy_mode.txt"
+    policy_copy_file = tmp_path / "policy_copy.json"
     fake_secret = "unit-test-secret-never-in-argv"
 
     _write_executable(
@@ -1262,7 +1265,14 @@ fi
 echo "$*" >> "{skopeo_log}"
 args=("$@")
 for ((i=0; i<${{#args[@]}}; i++)); do
-  if [ "${{args[$i]}}" = "--dest-authfile" ]; then
+  if [ "${{args[$i]}}" = "--policy" ]; then
+    policy_path="${{args[$((i+1))]}}"
+    printf '%s' "$policy_path" > "{policy_path_file}"
+    cp "$policy_path" "{policy_copy_file}"
+    "{sys.executable}" -c \
+      'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' \
+      "$policy_path" > "{policy_mode_file}"
+  elif [ "${{args[$i]}}" = "--dest-authfile" ]; then
     auth_path="${{args[$((i+1))]}}"
     dirname "$auth_path" > "{auth_dir_file}"
     "{sys.executable}" -c \
@@ -1289,6 +1299,11 @@ done
     assert res.returncode == 0, res.stderr
 
     skopeo_args = skopeo_log.read_text(encoding="utf-8")
+    policy_path = Path(policy_path_file.read_text(encoding="utf-8").strip())
+    auth_dir = Path(auth_dir_file.read_text(encoding="utf-8").strip())
+    assert policy_path == auth_dir / "policy.json"
+    assert skopeo_args.startswith(f"--policy {policy_path} copy ")
+    assert "--insecure-policy" not in skopeo_args
     assert "--override-os linux --override-arch amd64" in skopeo_args
     assert "--dest-authfile" in skopeo_args
     assert "--dest-creds" not in skopeo_args
@@ -1296,9 +1311,23 @@ done
     assert fake_secret not in res.stdout
     assert fake_secret not in res.stderr
     assert auth_mode_file.read_text(encoding="utf-8").strip() == "600"
+    assert policy_mode_file.read_text(encoding="utf-8").strip() == "600"
 
-    # Le répertoire temporaire contenant auth.json doit être purgé par trap EXIT
-    auth_dir = Path(auth_dir_file.read_text(encoding="utf-8").strip())
+    policy_raw = policy_copy_file.read_text(encoding="utf-8")
+    assert '"type": "reject"' in policy_raw
+    assert "docker.io/metabase/metabase" in policy_raw
+    policy_data = json.loads(policy_raw)
+    assert policy_data == {
+        "default": [{"type": "reject"}],
+        "transports": {
+            "docker": {
+                "docker.io/metabase/metabase": [{"type": "insecureAcceptAnything"}],
+            }
+        },
+    }
+
+    # Le répertoire temporaire contenant auth.json et policy.json doit être purgé par trap EXIT
+    assert not policy_path.exists()
     assert not auth_dir.exists()
 
     pulumi_lines = pulumi_log.read_text(encoding="utf-8").splitlines()
