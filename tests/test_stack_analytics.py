@@ -646,7 +646,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
                 assert role_res.inputs["searchPaths"] == [f"data_{env_slug}"]
         assert role_resources["dbt"].inputs["searchPaths"] == ["dbt_dev", "dbt_prod"]
 
-        # 4. GrantRole PG 16 pour ALTER DEFAULT PRIVILEGES (3 envs + dbt)
+        # 4. GrantRole PG 16 pour ALTER DEFAULT PRIVILEGES & REVOKE/GRANT (3 envs + dbt + metabase)
         grant_roles = mocks.resources_by_type("postgresql:index/grantRole:GrantRole")
         granted_memberships = {(r.inputs["role"], r.inputs["grantRole"]) for r in grant_roles}
         assert granted_memberships == {
@@ -654,6 +654,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             (ANALYTICS_DB_ADMIN_USER, "docia_sandbox_analytics"),
             (ANALYTICS_DB_ADMIN_USER, "docia_staging_analytics"),
             (ANALYTICS_DB_ADMIN_USER, "dbt"),
+            (ANALYTICS_DB_ADMIN_USER, "metabase"),
         }
 
         # 5. Matrice RBAC stricte + révocation PUBLIC + zéro privileges=["ALL"]

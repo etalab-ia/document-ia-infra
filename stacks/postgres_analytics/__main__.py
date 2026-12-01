@@ -545,7 +545,7 @@ def build_postgres_analytics_stack(
                     privileges=list(_TABLE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
-                        depends_on=[env_role, env_schema],
+                        depends_on=[env_role, grant_roles[role_name], env_schema],
                     ),
                 ),
                 postgresql.Grant(
@@ -557,7 +557,7 @@ def build_postgres_analytics_stack(
                     privileges=list(_SEQUENCE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
-                        depends_on=[env_role, env_schema],
+                        depends_on=[env_role, grant_roles[role_name], env_schema],
                     ),
                 ),
             ]
@@ -631,7 +631,7 @@ def build_postgres_analytics_stack(
                     privileges=list(_TABLE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
-                        depends_on=[dbt_role, dbt_schema],
+                        depends_on=[dbt_role, dbt_grant_role, dbt_schema],
                     ),
                 ),
                 postgresql.Grant(
@@ -643,7 +643,7 @@ def build_postgres_analytics_stack(
                     privileges=list(_SEQUENCE_RW_PRIVILEGES),
                     opts=pulumi.ResourceOptions(
                         provider=pg_provider,
-                        depends_on=[dbt_role, dbt_schema],
+                        depends_on=[dbt_role, dbt_grant_role, dbt_schema],
                     ),
                 ),
             ]
@@ -719,6 +719,16 @@ def build_postgres_analytics_stack(
     )
     roles[_METABASE_DB_USER] = metabase_role
 
+    # PostgreSQL 16 + superuser=False : membre requis pour REVOKE/GRANT idempotents
+    # sur les objets créés par Metabase (Liquibase) dans le schéma public
+    metabase_grant_role = postgresql.GrantRole(
+        ctx.resource_name("pg-grant-role-admin-metabase"),
+        role=analytics_db_admin_user,
+        grant_role=metabase_role.name,
+        opts=pulumi.ResourceOptions(provider=pg_provider, depends_on=[metabase_role]),
+    )
+    grant_roles[_METABASE_DB_USER] = metabase_grant_role
+
     dbt_prod_schema = schemas[_DBT_PROD_SCHEMA]
     metabase_grants: list[postgresql.Grant] = [
         postgresql.Grant(
@@ -753,7 +763,7 @@ def build_postgres_analytics_stack(
             privileges=list(_TABLE_RW_PRIVILEGES),
             opts=pulumi.ResourceOptions(
                 provider=pg_provider,
-                depends_on=[*public_revocations, metabase_role],
+                depends_on=[*public_revocations, metabase_role, metabase_grant_role],
             ),
         ),
         postgresql.Grant(
@@ -765,7 +775,7 @@ def build_postgres_analytics_stack(
             privileges=list(_SEQUENCE_RW_PRIVILEGES),
             opts=pulumi.ResourceOptions(
                 provider=pg_provider,
-                depends_on=[*public_revocations, metabase_role],
+                depends_on=[*public_revocations, metabase_role, metabase_grant_role],
             ),
         ),
         postgresql.Grant(
@@ -863,6 +873,7 @@ def build_postgres_analytics_stack(
     metabase_depends_on: list[pulumi.Resource] = [
         *public_revocations,
         metabase_role,
+        metabase_grant_role,
         *metabase_grants,
         metabase_defpriv,
     ]
