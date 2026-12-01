@@ -7,13 +7,18 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 ## 1. Security Principles
 
 1. **Zero secrets and zero internal identifiers in Git**: Neither credentials, nor the DINUM Scaleway Project UUID (`SCW_DEFAULT_PROJECT_ID`), nor the Pulumi state bucket name (`PULUMI_STATE_BUCKET`) are stored in version control. The repository is safe to host publicly (e.g., under `etalab-ia`).
-2. **No host configuration pollution**: Developer machines often hold personal or multi-project `~/.pulumi`, `~/.config/scw`, and `~/.aws` profiles. All CLI state and credentials are strictly confined to the project or an ephemeral `0700` runtime directory.
+2. **No host configuration pollution**: Developer machines often hold personal or multi-project `~/.pulumi`, `~/.config/scw`, `~/.aws`, `~/.kube`, `~/.config/helm`, `~/.pgpass`, `~/.psql_history`, and `~/.rediscli_history` files. All CLI state, caches, and credentials are strictly confined to the project or an ephemeral `0700` runtime directory, and interactive database/Redis histories are redirected to `/dev/null`.
 3. **No shared human credentials**: Every developer uses their own Scaleway IAM API key to preserve per-user attribution in Scaleway Audit Trail and Cockpit (Grafana) logs.
 4. **No secret leakage via process arguments or stdout**:
    * `PULUMI_CONFIG_PASSPHRASE` is never exported as a plain environment variable once loaded; it is written to a `chmod 600` ephemeral file and referenced via `PULUMI_CONFIG_PASSPHRASE_FILE`.
    * During `scripts/bootstrap.sh`, the generated passphrase is written to a `0700`/`0600` temporary JSON file (cleaned via `trap EXIT`) and uploaded using `scw secret version create ... data=@<file>` so it never appears in `ps` output or terminal logs.
    * `scripts/load_env.sh` logs only **key names** loaded from Secret Manager, never values.
    * Secret Manager key/value parsing avoids `eval`, validates environment variable names against `^[A-Z_][A-Z0-9_]*$`, and passes pairs NUL-delimited from Python.
+5. **Strict cross-stack separation (`stack_data` vs. `stack_secrets`)**:
+   * Non-sensitive network and resource coordinates are exported under `STACK_DATA_KEY` (`"stack_data"`) via `infra_lib.export_stack_data(...)` and consumed via `infra_lib.get_stack_data(project_name, env)`.
+   * Infra-generated credentials (database/Redis passwords, S3 IAM keys, Cockpit tokens, kubeconfig) are strictly exported under `STACK_SECRETS_KEY` (`"stack_secrets"`) via `infra_lib.export_stack_secrets(...)`, which unconditionally wraps the payload in `pulumi.Output.secret(...)` so values are encrypted in the S3 state backend and masked as `[secret]` in `pulumi preview` / `pulumi stack output`.
+   * As defense-in-depth, `infra_lib.get_stack_secrets(project_name, env)` re-wraps the referenced output in `pulumi.Output.secret(...)` on the consumer side.
+   * Critical stateful production resources use `InfraContext.protect_options()` (`protect=True` by default in `prod`, explicitly overridable for shared resources such as `pg-analytics`) to guard against accidental deletion.
 
 ---
 
@@ -24,7 +29,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 | `infra.env` | `SCW_DEFAULT_REGION`, `SCW_DEFAULT_ZONE`, `SCW_VAULT_SECRET_PATH`, `SCW_VAULT_SECRET_NAME` | Yes | Public / non-sensitive |
 | `.env.local` | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` | **No** (`.gitignore`) | Auto-enforced `chmod 600` |
 | Scaleway Secret Manager (`/pulumi/config`) | `PULUMI_CONFIG_PASSPHRASE` (256-bit random), `PULUMI_STATE_BUCKET` | **No** | `type=key_value`, `protected=true`, IAM-gated |
-| Ephemeral runtime dir (`$DOCIA_INFRA_RUNTIME_DIR`) | `scw-config.yaml`, `aws-credentials`, `aws-config`, `pulumi-passphrase` | **No** (outside repo) | Dir `chmod 700`, files `chmod 600` |
+| Ephemeral runtime dir (`$DOCIA_INFRA_RUNTIME_DIR`) | `scw-config.yaml`, `aws-credentials`, `aws-config`, `pulumi-passphrase`, `kubeconfig`, `kube/cache`, `helm/{cache,config,data}`, `pgpass` | **No** (outside repo) | Dirs `chmod 700`, files `chmod 600` (symlink-checked for `kubeconfig`) |
 | `.pulumi/` | Pulumi CLI plugin cache & workspace metadata | **No** (`.gitignore`) | Local to repository |
 | `stacks/*/Pulumi.<env>.yaml` | Stack configs & `secure:` encrypted secrets | Yes | Encrypted via `PULUMI_CONFIG_PASSPHRASE` |
 
@@ -45,6 +50,10 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 | **Scaleway CLI (`scw`)** | `SCW_CONFIG_PATH="$RUNTIME_DIR/scw-config.yaml"` (empty `0600` file) | `~/.config/scw/config.yaml` untouched (no `0600 /dev/null` warning) |
 | **AWS SDK / S3 Backend** | `unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`<br>`AWS_SHARED_CREDENTIALS_FILE="$RUNTIME_DIR/aws-credentials"`<br>`AWS_CONFIG_FILE="$RUNTIME_DIR/aws-config"` | `~/.aws/credentials` and `~/.aws/config` ignored |
 | **AWS SDK Checksums** | `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`<br>`AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` | Prevents Scaleway S3 `InvalidDigest` errors |
+| **Kubernetes CLI (`kubectl`)** | `KUBECONFIG="$RUNTIME_DIR/kubeconfig"`<br>`KUBECACHEDIR="$RUNTIME_DIR/kube/cache"` | `~/.kube/config` and `~/.kube/cache` untouched (prevents accidental commands on unrelated clusters) |
+| **Helm CLI (`helm`)** | `unset HELM_KUBECONTEXT HELM_NAMESPACE HELM_KUBEAPISERVER HELM_KUBETOKEN HELM_REPOSITORY_CONFIG HELM_REPOSITORY_CACHE HELM_PLUGINS HELM_DRIVER`<br>`HELM_CACHE_HOME="$RUNTIME_DIR/helm/cache"`<br>`HELM_CONFIG_HOME="$RUNTIME_DIR/helm/config"`<br>`HELM_DATA_HOME="$RUNTIME_DIR/helm/data"` | Inherited Helm overrides cleared; `~/.cache/helm`, `~/.config/helm`, and `~/.local/share/helm` untouched |
+| **PostgreSQL CLI (`psql`)** | `unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM`<br>`PGPASSFILE="$RUNTIME_DIR/pgpass"`<br>`PSQL_HISTORY="/dev/null"` | Inherited `PG*` vars cleared; `~/.pgpass` ignored and `~/.psql_history` never written |
+| **Redis CLI (`redis-cli`)** | `unset REDISCLI_AUTH`<br>`REDISCLI_HISTFILE="/dev/null"` | Inherited Redis auth cleared; `~/.rediscli_history` never written (prevents plaintext `AUTH` leakage) |
 | **Python / `uv`** | `UV_PYTHON="<nix-store>/bin/python3.14"`<br>`UV_PYTHON_DOWNLOADS=never` | System/pyenv/Homebrew Python untouched |
 
 ---

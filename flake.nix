@@ -30,6 +30,11 @@
               pulumiPackages.pulumi-python
               scaleway-cli
               awscli2
+              kubectl
+              kubernetes-helm
+              postgresql
+              redis
+              bind.dnsutils
               jq
               gnumake
               openssl

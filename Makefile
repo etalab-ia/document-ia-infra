@@ -1,13 +1,14 @@
 env ?= dev
 stack ?= test
 
-.PHONY: help bootstrap stack-init preview up destroy output lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init preview up refresh destroy output lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
-	@echo "Usage: make <target> [stack=<nom_stack>] [env=<dev|preprod|prod>]"
+	@echo "Usage: make <target> [stack=<nom_stack>] [env=<shared|staging|sandbox|prod|dev>]"
 	@echo ""
 	@echo "Variables par défaut : stack=$(stack) | env=$(env)"
+	@echo "Environnements cibles : shared, staging, sandbox, prod (dev pour stacks/test)"
 	@echo ""
 	@echo "Cibles disponibles :"
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -28,6 +29,11 @@ up: ## Déploie stacks/$(stack) pour $(env)
 	@echo "--> Deploy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
 	@pulumi -C stacks/$(stack) up --stack $(env)
+
+refresh: ## Synchronise l'état Pulumi avec les ressources réelles (contrôle de drift)
+	@echo "--> Refresh stacks/$(stack) ($(env))"
+	@pulumi -C stacks/$(stack) stack select $(env)
+	@pulumi -C stacks/$(stack) refresh --stack $(env) --diff
 
 destroy: ## Détruit les ressources de stacks/$(stack) pour $(env)
 	@echo "--> Destroy stacks/$(stack) ($(env))"
