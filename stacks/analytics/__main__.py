@@ -35,6 +35,7 @@ _MAX_VOLUME_SIZE_GB = 10000
 _DEFAULT_DB_PORT = 5432
 _EPHEMERAL_PORT_LOW = 32768
 _EPHEMERAL_PORT_HIGH = 65535
+_MAX_TCP_PORT = 65535
 
 ANALYTICS_DB_NAME = "docia_analytics"
 ANALYTICS_DB_ADMIN_USER = "docia_analytics_admin"
@@ -262,6 +263,9 @@ def _build_vpc_ipv4_acl_rules(
         rules.append(
             scaleway.network.AclRuleArgs(
                 source=boundary_cidr,
+                # L'API Scaleway VPC ACL normalise src_port_high à 65535 lorsque la plage source
+                # est omise (src_port_low=0 reste omis par le bridge) : valeur explicite anti-drift.
+                src_port_high=_MAX_TCP_PORT,
                 destination=target_cidr,
                 protocol="TCP",
                 dst_port_low=analytics_db_port,

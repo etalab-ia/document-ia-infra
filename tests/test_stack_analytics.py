@@ -284,6 +284,8 @@ def test_build_analytics_stack_nominal() -> None:
             fwd = rules[idx * 2]
             ret = rules[idx * 2 + 1]
             assert fwd["source"] == boundary_cidr
+            assert fwd["srcPortHigh"] == 65535
+            assert "srcPortLow" not in fwd
             assert fwd["destination"] == "172.16.0.10/32"
             assert fwd["protocol"] == "TCP"
             assert fwd["dstPortLow"] == 5432
