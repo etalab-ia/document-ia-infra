@@ -1110,6 +1110,7 @@ def test_postgres_analytics_output_helpers() -> None:
     [
         "scripts/with_analytics_tunnel.sh",
         "scripts/mirror_metabase.sh",
+        "scripts/dbAnalyticsConnection.sh",
     ],
 )
 def test_bash_scripts_syntax_and_executable(script_rel: str) -> None:
@@ -1589,3 +1590,181 @@ fi
     assert f"{key_file}.pub" in res.stderr
     assert "Scaleway Console" in res.stderr
     assert "SSH Keys" in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("role_args", "expected_user", "expected_secret"),
+    [
+        ([], "docia_analytics_admin", "unit-test-admin-secret-never-leaked"),
+        (["dbt"], "dbt", "unit-test-dbt-secret-never-leaked"),
+        (["staging"], "docia_staging_analytics", "unit-test-staging-secret-never-leaked"),
+    ],
+)
+def test_db_analytics_connection_opens_tunnel_and_copies_password_without_leaking(
+    tmp_path: Path,
+    role_args: list[str],
+    expected_user: str,
+    expected_secret: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    ssh_log = tmp_path / "ssh.log"
+    clipboard_file = tmp_path / "clipboard.txt"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    analytics_data = {
+        "analytics_db_private_host": "172.16.0.10",
+        "analytics_db_port": 5432,
+        "analytics_db_name": "docia_analytics",
+        "analytics_db_admin_user": "docia_analytics_admin",
+    }
+    analytics_public = json.dumps({"stack_data": analytics_data, "stack_secrets": "[secret]"})
+    analytics_secret = json.dumps(
+        {
+            "stack_data": analytics_data,
+            "stack_secrets": {
+                "analytics_db_admin_password": "unit-test-admin-secret-never-leaked",
+            },
+        }
+    )
+    pg_data = {
+        "dbt_db_user": "dbt",
+        "metabase_db_user": "metabase",
+        "env_schemas": {
+            "staging": {
+                "schema_name": "data_staging",
+                "db_user": "docia_staging_analytics",
+            },
+        },
+    }
+    pg_public = json.dumps({"stack_data": pg_data, "stack_secrets": "[secret]"})
+    pg_secret = json.dumps(
+        {
+            "stack_data": pg_data,
+            "stack_secrets": {
+                "dbt_db_password": "unit-test-dbt-secret-never-leaked",
+                "metabase_db_password": "unit-test-mb-secret-never-leaked",
+                "env_db_passwords": {"staging": "unit-test-staging-secret-never-leaked"},
+            },
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+elif [[ "$*" == *"stacks/analytics"* ]]; then
+  if [[ "$*" == *"--show-secrets"* ]]; then
+    echo '{analytics_secret}'
+  else
+    echo '{analytics_public}'
+  fi
+elif [[ "$*" == *"stacks/postgres_analytics"* ]]; then
+  if [[ "$*" == *"--show-secrets"* ]]; then
+    echo '{pg_secret}'
+  else
+    echo '{pg_public}'
+  fi
+else
+  exit 1
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f'#!/usr/bin/env bash\necho "$*" >> "{ssh_log}"\nexit 0\n',
+    )
+    _write_executable(
+        bin_dir / "pbcopy",
+        f'#!/usr/bin/env bash\ncat > "{clipboard_file}"\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("NO_CLIPBOARD", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), *role_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+
+    ssh_calls = ssh_log.read_text(encoding="utf-8")
+    expected_known_hosts = runtime_dir / "ssh_known_hosts"
+    assert ssh_calls.startswith("-N ")
+    assert "-L 127.0.0.1:15432:172.16.0.10:5432" in ssh_calls
+    assert f"-i {key_file}" in ssh_calls
+    assert "-o IdentitiesOnly=yes" in ssh_calls
+    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
+    assert "ExitOnForwardFailure=yes" in ssh_calls
+    assert "BatchMode=yes" in ssh_calls
+    assert expected_known_hosts.is_file()
+    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
+
+    assert clipboard_file.read_text(encoding="utf-8") == expected_secret
+    assert expected_secret not in res.stdout
+    assert expected_secret not in res.stderr
+    assert expected_secret not in ssh_calls
+
+    assert "Host     : 127.0.0.1" in res.stdout
+    assert "Port     : 15432" in res.stdout
+    assert "Database : docia_analytics" in res.stdout
+    assert f"User     : {expected_user}" in res.stdout
+    assert "SSL Mode : require" in res.stdout
+    assert "pbcopy < /dev/null" in res.stdout
+
+
+def test_db_analytics_connection_rejects_non_rfc1918_db_host(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    _write_executable(
+        bin_dir / "pulumi",
+        """#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+else
+  echo '{"stack_data": {"analytics_db_private_host": "203.0.113.42", "analytics_db_port": 5432}}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), "admin"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "RFC 1918 requis" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_db_analytics_connection_rejects_unknown_role() -> None:
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbAnalyticsConnection.sh"), "superuser"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert "Rôle invalide" in res.stderr
