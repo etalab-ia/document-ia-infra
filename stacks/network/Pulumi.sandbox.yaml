@@ -1,0 +1,5 @@
+config:
+  network:gateway_type: "VPC-GW-S"
+  network:bastion_enabled: "true"
+  network:bastion_port: "61000"
+encryptionsalt: v1:36IbcFArkjU=:v1:uxN+HszWPHpuNmWV:DS3iF+z/d002Y/pRktTPKVjNLaoDaQ==

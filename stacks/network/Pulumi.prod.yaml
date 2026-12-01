@@ -1,0 +1,11 @@
+config:
+  network:gateway_type: "VPC-GW-M"
+  network:bastion_enabled: "false"
+  network:bastion_port: "61000"
+  # Mode break-glass (ADR-008) : Bastion SSH desactive par defaut en prod (surface SSH nulle).
+  # En cas d'intervention d'urgence, activer temporairement avec une allowlist IPv4 stricte
+  # (minimum /16, sans plage privee/non routable, sans commiter d'IP personnelle dans Git)
+  # puis desactiver immediatement apres :
+  #   pulumi -C stacks/network config set --stack prod network:bastion_enabled true
+  #   pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' '<IP>/32'
+encryptionsalt: v1:OAlxZJVB23s=:v1:yDwiX56BS6JnwmoR:upJvxmIylXihvRMBmNk/7YrqrEihgQ==
