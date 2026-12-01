@@ -1,0 +1,206 @@
+# Layer 1C — `stacks/observability` (`env=shared`) Technical Reference
+
+This document specifies the architecture, security controls (IAM SSO, anti-SSRF, secret handling), typed cross-stack contract, webhook alerting configuration, and operational runbook for **`stacks/observability`** (`env=shared`), the **Layer 1C** Observability-as-Code stack of **Document IA** on Scaleway Cockpit.
+
+---
+
+## 1. Scope & Position in the Stack DAG
+
+`stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
+
+- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`.
+- **Downstream consumers**: None required in the core infra DAG (optional consumption via `get_observability_stack_output("shared")`).
+- **Stateless reproducibility**: All resources provisioned in `stacks/observability` are 100 % declarative and stateless (`protect=False` across the stack), enabling clean teardowns and deterministic rebuilds from Git.
+- **Scope split with Issue #22**: Issue #10 delivers the complete declarative observability engine plus a generic validation dashboard (`dashboards/cockpit-logs-overview.json`). Domain-specific dashboards (`api-workers-overview.json`, `redis-pipeline-metrics.json`) and application LogQL alert rules (`5xx`, Redis DLQ, `event_stream` lag, CronJobs) are tracked in **Issue #22** once `stacks/apps` (#13) is live in `staging`.
+
+### Intra-Stack Resource Dependency Graph
+
+```mermaid
+flowchart LR
+    REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url"]]
+    CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, loki_source_name,<br/>rule_namespace, webhook_type + optional secure: webhook_url"]
+    ENV["Env: SCW_SECRET_KEY<br/>(Personal IAM Key — never in Git)"]
+
+    REF_BASE & ENV --> G_PROV["pulumiverse_grafana.Provider<br/>url=cockpit_grafana_url, auth='anonymous'<br/>http_headers={'X-Auth-Token': secret}<br/>store_dashboard_sha256=True"]
+
+    G_PROV --> DS_LOKI["grafana.oss.get_data_source_output<br/>name='logs-documentia-shared' -> uid"]
+    G_PROV --> G_FLD["grafana.oss.Folder<br/>title='Document IA', uid='document-ia'"]
+    G_FLD & DS_LOKI --> G_DASH["grafana.oss.Dashboard[]<br/>(sorted dashboards/*.json,<br/>placeholder UID injected)"]
+
+    CFG --> PRECONF["scaleway.observability.get_preconfigured_alert_output<br/>(Kubernetes, PostgreSQL, Redis, Load Balancer)"]
+    REF_BASE & PRECONF --> AM["scaleway.observability.AlertManager<br/>preconfigured_alert_ids + contact_points=[] (0 email)"]
+
+    REF_BASE --> SOURCES["scaleway.observability.get_sources_output<br/>-> base URL of logs-documentia-shared"]
+    REF_BASE --> C_TOK["scaleway.observability.Token<br/>(cockpit-rules-documentia-shared)<br/>setup_logs_rules=True, setup_alerts=True<br/>(all other 7 scopes False)"]
+
+    AM & C_TOK & CFG --> WH["CockpitAlertmanagerConfig (optional)<br/>POST/GET/DELETE &lt;alert_manager_url&gt;/api/v1/alerts<br/>(Slack/Mattermost or Generic JSON webhook)"]
+    SOURCES & C_TOK & AM --> RULES["CockpitRuleGroup[]<br/>sorted alerts/*.yaml -> Loki Ruler API<br/>POST/GET/DELETE &lt;loki_url&gt;/loki/api/v1/rules/&lt;ns&gt;"]
+
+    G_DASH & AM & WH & RULES --> OUT[["Export: ObservabilityStackOutput<br/>(stack_data — 5 non-sensitive keys)"]]
+```
+
+---
+
+## 2. Architecture & Design Decisions
+
+### 2.1 Grafana IAM SSO (`pulumiverse-grafana`) — Zero Legacy User/Password
+
+Scaleway Cockpit v2 authenticates Grafana natively via Scaleway IAM. `stacks/observability` configures `pulumiverse_grafana.Provider` with:
+- `url=cockpit_grafana_url` (validated HTTPS URL from `stacks/base`).
+- `auth="anonymous"` (disables legacy basic auth).
+- `http_headers=pulumi.Output.secret({"X-Auth-Token": resolved_scw_secret_key})` (uses the operator's personal `SCW_SECRET_KEY`, wrapped as a Pulumi secret so it never leaks in diffs or unencrypted state).
+- `store_dashboard_sha256=True` (prevents drift on volatile Grafana-side fields like `version` or internal numeric `id`).
+
+### 2.2 Zero Internal UUIDs in Git (`${DOCIA_LOKI_DATASOURCE_UID}`)
+
+In compliance with Core Design Goal #3 (*Zero sensitive or internal identifiers in Git*), dashboard JSON files committed under `stacks/observability/dashboards/` **must never contain hardcoded Scaleway datasource UUIDs**:
+- Dashboards reference the placeholder `"uid": "${DOCIA_LOKI_DATASOURCE_UID}"`.
+- `loaders.py` actively rejects any hardcoded UUID v4 found under `datasource.uid`.
+- At deploy time, `grafana.oss.get_data_source_output(name=cfg.loki_source_name, provider=grafana_provider)` resolves the live Grafana UID for `logs-documentia-shared`, substitutes `${DOCIA_LOKI_DATASOURCE_UID}`, and serializes canonical sorted JSON (`sort_keys=True`) to guarantee **0 diff** on subsequent previews.
+
+### 2.3 Scaleway AlertManager — 100 % Webhook Routing (Zero Email)
+
+Scaleway's managed `scaleway.observability.AlertManager` resource only supports `email` in its `contact_points` argument. Because Document IA routes alerts exclusively to a **webhook** (Slack / Mattermost incoming webhook, or generic JSON webhook) with **zero email notifications**:
+1. **`scaleway.observability.AlertManager`** enables the regional AlertManager and dynamically enables Scaleway's native managed-metric alerts (`preconfigured_alert_ids` filtered across `Kubernetes`, `PostgreSQL`, `Redis`, `Load Balancer` via `get_preconfigured_alert_output`, sorted and deduplicated) with **`contact_points=[]`**.
+   - **Fail-fast guard**: If any product configured in `observability:preconfigured_alert_products` matches zero rules returned by Scaleway, `select_preconfigured_alert_ids()` raises an explicit `ValueError` listing the available `product_name` and `product_family` values.
+2. **`CockpitAlertmanagerConfig`** (autonomous Pulumi dynamic resource in [`stacks/observability/cockpit_api.py`](../stacks/observability/cockpit_api.py)) pushes a declarative Mimir Alertmanager YAML configuration directly to `<alert_manager_url>/api/v1/alerts` using the dedicated scoped token (`setup_alerts=True`):
+   - Supports `observability:webhook_type`:
+     - `"slack"` *(default)*: renders `slack_configs` (compatible with both **Slack** and **Mattermost** incoming webhooks, including formatted status/severity/summary/description templates).
+     - `"generic"`: renders `webhook_configs` (standard Prometheus Alertmanager HTTP POST JSON payload).
+   - **Conditional provisioning**: If `observability:webhook_url` has not yet been set via `pulumi config set --secret`, `stacks/observability` still deploys cleanly (`alert_manager` enabled with preconfigured alerts and `contact_points=[]`, `alert_manager_webhook_configured=False`) and logs the exact `pulumi config set --secret` command required to activate webhook notifications.
+
+### 2.4 Custom Application Alerting — 100 % Loki Ruler (LogQL)
+
+Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) exclusively to Scaleway Cockpit Loki (`logs-documentia-shared`); no custom Prometheus/Mimir metrics source is provisioned. Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are already monitored by Scaleway's `preconfigured_alert_ids`.
+
+Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
+- The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_alerts=True`, and all other 7 scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`, `setup_metrics_rules`) set to `False`.
+- `scaleway.observability.get_sources_output(name=cfg.loki_source_name, type="logs")` resolves the regional Loki base URL without modifying `stacks/base`.
+- `CockpitRuleGroup` (autonomous Pulumi dynamic resource in [`stacks/observability/cockpit_api.py`](../stacks/observability/cockpit_api.py)) manages the full CRUD + drift-detection lifecycle (`POST /loki/api/v1/rules/<namespace>`, `GET` / `DELETE /loki/api/v1/rules/<namespace>/<group_name>`) using canonical YAML SHA-256 digests.
+
+---
+
+## 3. Security Controls Matrix
+
+| Control | Implementation | Threat Mitigated |
+|---|---|---|
+| **IAM SSO Only** | `pulumiverse_grafana.Provider(auth="anonymous", http_headers=Output.secret({"X-Auth-Token": SCW_SECRET_KEY}))` | Eliminates static Grafana admin passwords and preserves per-operator Audit Trail |
+| **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_alerts=True`; all 7 read/write/metrics/traces scopes explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
+| **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_endpoint_url()` enforces `https://`, port `443` only, no userinfo/query/fragment/path traversal, strict hostname suffix `.cockpit.<region>.scw.cloud`, HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Token`) to arbitrary hosts or via 30x redirects |
+| **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, rejects embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), unqualified hostnames, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
+| **Secret Redaction & Encryption** | `webhook_url` stored exclusively via `pulumi config set --secret`; `additional_secret_outputs=["token", "webhook_url"]`; error bodies sanitized (`[REDACTED]`) and truncated to 512 chars; `webhook_url` omitted from non-sensitive outputs | Prevents secret leakage in Pulumi previews, exception tracebacks, or S3 plaintext outputs |
+| **Static Declarative Scanning** | `loaders.py` rejects `SCW...`, `dia_...`, `hooks.slack.com`, `Bearer `, `X-Auth-Token`, `X-Token`, and hardcoded UUID v4 `datasource.uid` in every `dashboards/*.json` and `alerts/*.yaml` | Defense-in-depth alongside Gitleaks against accidental credential commits |
+
+---
+
+## 4. Configuration Reference (`stacks/observability/Pulumi.shared.yaml`)
+
+| Config Key | Type | Default | Description |
+|---|---|---|---|
+| `observability:base_env` | `str` | `"shared"` | Upstream `stacks/base` stack name |
+| `observability:grafana_folder_title` | `str` | `"Document IA"` | Grafana folder title |
+| `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
+| `observability:loki_source_name` | `str` | `"logs-documentia-shared"` | Scaleway Cockpit Loki data source name |
+| `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
+| `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
+| `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
+| `observability:preconfigured_alert_exclude_names` | `list[str]` | `[]` | Optional rule `name` or `display_name` values to exclude |
+| `observability:webhook_type` | `str` | `"slack"` | Alertmanager receiver type: `"slack"` (Slack / Mattermost) or `"generic"` |
+| `observability:webhook_send_resolved` | `bool` | `true` | Send resolved notifications to the webhook |
+| `observability:webhook_url` | `secret str` | *(unset)* | HTTPS webhook URL configured via `pulumi config set --secret` |
+
+---
+
+## 5. Typed Cross-Stack Contract (`stacks/observability/outputs.py`)
+
+```python
+class ObservabilityStackOutput(TypedDict):
+    grafana_url: str
+    grafana_folder_uid: str
+    dashboard_uids: list[str]
+    alert_manager_enabled: bool
+    alert_manager_webhook_configured: bool
+```
+
+All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret == False`).
+
+---
+
+## 6. Developer Guide: Adding Dashboards & Loki Alert Rules (PR Workflow)
+
+### 6.1 Adding a Grafana Dashboard (`stacks/observability/dashboards/*.json`)
+1. Drop a valid JSON file into `stacks/observability/dashboards/` (files are loaded in deterministic alphabetical order).
+2. Required fields: unique `uid` (`[a-z0-9_-]{1,40}`), non-empty `title`, non-empty `panels`, positive integer `schemaVersion`.
+3. Reference the Loki datasource exclusively with:
+   ```json
+   "datasource": {
+     "type": "loki",
+     "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+   }
+   ```
+4. Run `make check && make gitleaks` (automatically validates JSON structure, UID uniqueness, and absence of secrets/hardcoded UUIDs).
+
+### 6.2 Adding a Loki Alert Rule Group (`stacks/observability/alerts/*.yaml`)
+1. Drop a YAML file into `stacks/observability/alerts/` (loaded in deterministic alphabetical order):
+   ```yaml
+   name: document-ia-api-alerts
+   interval: 1m
+   rules:
+     - alert: DocumentIAApiHigh5xxRate
+       expr: sum(rate({app="document-ia-api"} | json | status_code >= 500 [5m])) > 0.5
+       for: 5m
+       labels:
+         severity: critical
+       annotations:
+         summary: "Elevated HTTP 5xx rate on document-ia-api"
+         description: "More than 0.5 HTTP 5xx errors/s observed over the last 5 minutes."
+   ```
+2. Required fields: unique `name`, valid positive Prometheus `interval`, non-empty `rules` where each rule defines `alert`, delimiter-balanced `expr`, valid `for` duration, `labels.severity` in `{"info", "warning", "critical"}`, and non-empty `annotations.summary` & `annotations.description`.
+3. Run `make check && make gitleaks`.
+
+---
+
+## 7. Operator Runbook & Live Smoke-Test Checklist
+
+### 7.1 Required Scaleway IAM Permissions
+- **Project `DocumentIA`**: `ObservabilityFullAccess`, plus Pulumi S3 state bucket access.
+
+### 7.2 Configuring the Webhook Secret (Once Available)
+```bash
+pulumi -C stacks/observability stack select shared --create
+pulumi -C stacks/observability config set --stack shared --secret \
+  observability:webhook_url "https://hooks.example.com/services/..."
+```
+*(Optional: set `observability:webhook_type generic` if using a raw JSON webhook instead of Slack/Mattermost.)*
+
+### 7.3 Deployment & Stage Gate Verification
+```bash
+# 1. Offline static checks, unit tests & secret scanning
+make check
+make gitleaks
+
+# 2. Plan & apply Layer 1C (shared)
+make preview stack=observability env=shared
+make up stack=observability env=shared
+make output stack=observability env=shared
+```
+
+Verify each Stage Gate criterion:
+1. **Non-sensitive outputs**: `make output stack=observability env=shared` prints all 5 `ObservabilityStackOutput` fields in plaintext (`alert_manager_enabled: true`).
+2. **Grafana Folder & Dashboards (IAM SSO)**:
+   ```bash
+   GRAFANA_URL=$(make output stack=observability env=shared | python3 -c 'import json,sys; print(json.load(sys.stdin)["stack_data"]["grafana_url"])')
+   curl -fsSL -H "X-Auth-Token: $SCW_SECRET_KEY" "$GRAFANA_URL/api/folders/document-ia"
+   curl -fsSL -H "X-Auth-Token: $SCW_SECRET_KEY" "$GRAFANA_URL/api/search?folderUIDs=document-ia"
+   ```
+   Confirm the `Document IA` folder and every UID in `dashboard_uids` (`docia-cockpit-logs-overview`, ...) exist.
+3. **AlertManager & Webhook Notification Test**:
+   ```bash
+   scw cockpit alert-manager get region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
+   scw cockpit test-alert send region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
+   ```
+   Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
+4. **Loki Ruler API** *(once rules are added under `alerts/*.yaml` in Issue #22)*:
+   Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
+5. **Idempotence (0 diff)**:
+   Re-run `make preview stack=observability env=shared` and confirm **0 resources to create/update/replace/delete**.
