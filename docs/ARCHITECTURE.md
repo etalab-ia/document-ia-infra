@@ -119,7 +119,7 @@ sequenceDiagram
 ### ADR-006: Multi-Stack Layout & Shared Typed Library (`lib/infra_lib`)
 
 * **Decision**: Organize infrastructure into **7 layered, independent Pulumi projects** under `stacks/<name>/` sharing a common editable Python package `lib/infra_lib/`:
-  * **Layer 0 — `stacks/base` (`env=shared`)**: Project-wide shared foundation unique to Scaleway project `DocumentIA`: **Shared Regional VPC** (`enable_routing=True`), Scaleway Cockpit log datasource (`scaleway.observability.get_grafana` + `scaleway.observability.Source(type="logs")`, assuming Cockpit is enabled on the project), and shared private Container Registry (+ CI push IAM App & Secret Manager credentials).
+  * **Layer 0 — `stacks/base` (`env=shared`)**: Project-wide shared foundation unique to Scaleway project `DocumentIA`: **Shared Regional VPC** (Scaleway VPC v2 native routing enabled by default, `enable_transitivity=False`, `protect=True`), Scaleway Cockpit log datasource (`scaleway.observability.get_grafana_output` + `scaleway.observability.get_config_output` + `scaleway.observability.Source(type="logs")`, `protect=True`), and shared private Container Registry (`is_public=False`, `protect=True`). Zero `scaleway.iam.*` / `scaleway.secrets.*` resources are provisioned in `stacks/base` (under DINUM organization governance, the CI push IAM Application `ci-registry-documentia-shared` is pre-created out-of-band by the DINUM organization administrator).
   * **Layer 1A — `stacks/network` (per network boundary)**: Isolated `PrivateNetwork` (dedicated non-overlapping CIDR inside the shared VPC), Public Gateway (NAT + static egress IP + SSH Bastion), Reserved Ingress Load Balancer IP, and scoped Cockpit logging token.
   * **Layer 1B — `stacks/analytics` (`env=shared`)**: Dedicated `pn-analytics` Private Network (`analytics-pn-documentia-shared`, `172.16.0.0/24`) inside the shared VPC, **100 % private** Shared Analytics PostgreSQL RDB (`enable_ipam=True`, zero public IP), **IPv4 + IPv6 VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, dynamically pinned to `<analytics_db_ip>/32:5432` with return ports `32768-65535`), schema-scoped roles/grants via `pulumi-postgresql`, and **Metabase** hosted as a **Scaleway Serverless Container** (`min_scale=1`, attached to `pn-analytics`) with managed TLS custom domain.
   * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`), `scaleway.observability.AlertManager` (preconfigured infra alerts + contact points), and versioned custom Loki/Mimir alerting rules.
@@ -138,7 +138,7 @@ sequenceDiagram
 flowchart TD
     LIB["lib/infra_lib/<br/>InfraContext, naming, tags, StackReference"]
     TEST["stacks/test/<br/>(Validation stack)"]
-    BASE["Layer 0: stacks/base (env=shared)<br/>Shared VPC (enable_routing=True),<br/>Cockpit Log Source, Shared Container Registry, CI IAM"]
+    BASE["Layer 0: stacks/base (env=shared)<br/>Shared VPC (enable_transitivity=False),<br/>Cockpit Log Source, Shared Container Registry"]
     NET["Layer 1A: stacks/network (per topology)<br/>Private Network (isolated CIDR), Public Gateway (NAT/Bastion),<br/>Reserved LB IP, Scoped Cockpit Token"]
     ANALYTICS["Layer 1B: stacks/analytics (env=shared)<br/>pn-analytics (analytics-pn-documentia-shared), Private PG 16 (enable_ipam=True),<br/>VPC ACL IPv4+IPv6 (DROP, /32), Schemas & Roles (pulumi-postgresql),<br/>Metabase Serverless Container (TLS Custom Domain)"]
     OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager & Custom Loki/Mimir Rules"]
@@ -213,8 +213,8 @@ flowchart TD
 ### ADR-011: Shared Private Scaleway Container Registry, Project-Level Cockpit & Observability-as-Code (`stacks/base` + `stacks/observability`)
 
 * **Decision**:
-  1. Provision a **single shared private Scaleway Container Registry** (`rg.fr-par.scw.cloud`) in `stacks/base` (`env=shared`), paired with a dedicated CI push IAM Application, so `document-ia` builds immutable multi-stage Nix `FROM scratch` images once and promotes them across `staging`, `sandbox`, and `prod`.
-  2. Rely on **Scaleway Cockpit** (project-level prerequisite, enabled by default on Scaleway projects) via **`scaleway.observability.get_grafana(...)`** and provision a dedicated custom **`scaleway.observability.Source` (`type="logs"`)** once in `stacks/base` (`env=shared`) — automatically wired as a Loki datasource in Cockpit Grafana and exposing its HTTPS `push_url` — while creating per-boundary **write-only** `scaleway.observability.Token` credentials (`write_logs=True`, `query_logs=False`, `write_metrics=False`, `setup_*_rules=False`) in `stacks/network` (no mTLS enrollment required; zero read/admin rights if a pod token leaks).
+  1. Provision a **single shared private Scaleway Container Registry** (`rg.fr-par.scw.cloud/registry-documentia-shared`, `is_public=False`, `protect=True`) in `stacks/base` (`env=shared`), paired with a dedicated CI push IAM Application (`ci-registry-documentia-shared`, pre-created out-of-band by the DINUM organization administrator — zero `scaleway.iam.*` / `scaleway.secrets.*` resources created by `stacks/base`), so `document-ia` builds immutable multi-stage Nix `FROM scratch` images once and promotes them across `staging`, `sandbox`, and `prod`.
+  2. Rely on **Scaleway Cockpit** (project-level prerequisite, enabled by default on Scaleway projects) via **`scaleway.observability.get_grafana_output(...)`** and **`scaleway.observability.get_config_output(...)`** (dynamic `retention_days` bounds validation) and provision a dedicated custom **`scaleway.observability.Source` (`type="logs"`)** once in `stacks/base` (`env=shared`) — automatically wired as a Loki datasource in Cockpit Grafana and exposing its HTTPS `push_url` — while creating per-boundary **write-only** `scaleway.observability.Token` credentials (`write_logs=True`, `query_logs=False`, `write_metrics=False`, `setup_*_rules=False`) in `stacks/network` (no mTLS enrollment required; zero read/admin rights if a pod token leaks).
   3. Manage **Grafana dashboards and alerting declaratively as code** in a dedicated stack **`stacks/observability` (`env=shared`)**:
      * **Dashboards**: Versioned JSON files (`stacks/observability/dashboards/*.json`) provisioned into a custom `Document IA` folder via **`pulumiverse-grafana`**, authenticating to Scaleway Cockpit's Grafana endpoint using Scaleway IAM (`auth="anonymous"` + `X-Auth-Token: <SCW_SECRET_KEY>` — no legacy Grafana user/password).
      * **Infrastructure Alerts**: Managed natively via **`scaleway.observability.AlertManager`** (`preconfigured_alert_ids` for Kapsule, PostgreSQL RDB, Redis, Load Balancer + notification `contact_points`).
@@ -1020,10 +1020,11 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 | Resource | Pulumi Class (`pulumiverse_scaleway`) | Key Configuration | Scope |
 |---|---|---|---|
-| **Shared Regional VPC** | `network.Vpc` | `enable_routing=True` (`vpc-documentia-shared`, `fr-par`); hosts all isolated Private Networks with non-overlapping CIDRs (VPC ACLs applied in `stacks/analytics`) | Project-wide |
-| **Scaleway Cockpit Log Source** | `observability.get_grafana` + `observability.Source` (`type="logs"`) | Assumes Cockpit is activated at the Scaleway project level (enabled by default); reads the Grafana endpoint and provisions the custom application Loki datasource (`push_url`, auto-wired in Cockpit Grafana; read access strictly via Scaleway IAM SSO) | Project singleton |
-| **Shared Container Registry** | `registry.Namespace` | `is_public=False`, regional `fr-par` OCI registry (`registry-documentia-shared`) hosting immutable images promoted across environments | Project-wide |
-| **CI Registry IAM App & Secret** | `iam.Application` + `iam.Policy` + `iam.ApiKey` + `secrets.Secret` + `secrets.Version` | Dedicated least-privilege `ContainerRegistryFullAccess` identity for GitHub Actions image pushes (`document-ia`), credentials stored in Scaleway Secret Manager | Project-wide |
+| **Shared Regional VPC** | `network.Vpc` | Native VPC v2 routing enabled by default, `enable_transitivity=False`, `protect=True` (`vpc-documentia-shared`, `fr-par`); hosts all isolated Private Networks with non-overlapping CIDRs (VPC ACLs applied in `stacks/analytics`) | Project-wide |
+| **Scaleway Cockpit Log Source** | `observability.get_grafana_output` + `observability.get_config_output` + `observability.Source` (`type="logs"`) | Assumes Cockpit is activated at the Scaleway project level (enabled by default); reads the Grafana endpoint, validates `retention_days` dynamically against regional `custom_logs_retentions`, and provisions the custom application Loki datasource (`logs-documentia-shared`, `protect=True`, `push_url`, auto-wired in Cockpit Grafana; read access strictly via Scaleway IAM SSO) | Project singleton |
+| **Shared Container Registry** | `registry.Namespace` | `is_public=False`, `protect=True`, regional `fr-par` OCI registry (`registry-documentia-shared`) hosting immutable images promoted across environments | Project-wide |
+
+> **DINUM Organization IAM Governance**: `stacks/base` provisions **zero** `scaleway.iam.*` and **zero** `scaleway.secrets.*` resources. The CI push IAM Application (`ci-registry-documentia-shared`, `ContainerRegistryFullAccess` scoped strictly to Project `DocumentIA`) is pre-created out-of-band by the DINUM organization administrator.
 
 #### Layer 1A — Stack `stacks/network` (Per Topology Boundary: `staging`/`sandbox`/`prod` in Option A, `non-prod`/`prod` in Option B)
 
@@ -1103,7 +1104,7 @@ To eliminate circular dependencies, separate cluster lifecycle from application 
 ```mermaid
 flowchart TB
     subgraph LAYER_0["Layer 0: Project-Wide Shared Foundation (Global: env=shared)"]
-        S_BASE["stacks/base (env=shared)<br/>Shared VPC (enable_routing=True) + Cockpit Log Source + Shared Registry + CI IAM<br/>Exports: BaseStackOutput"]
+        S_BASE["stacks/base (env=shared)<br/>Shared VPC (enable_transitivity=False) + Cockpit Log Source + Shared Registry<br/>Exports: BaseStackOutput"]
     end
 
     subgraph LAYER_1A["Layer 1A: Network & Egress (Opt A: staging/sandbox/prod · Opt B: non-prod/prod)"]
@@ -1149,7 +1150,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
 
 1. **Provisioning (`make up`) — Topology A (Fully Symmetric: 3 Clusters)**:
    ```bash
-   # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry + CI IAM
+   # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry
    make up stack=base env=shared
 
    # Layer 1A: Per-environment isolated Private Networks, PGWs (NAT/Bastion) & Reserved LB IPs
@@ -1184,7 +1185,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    ```
 2. **Provisioning (`make up`) — Topology B (2 Clusters: `non-prod` + `prod`)**:
    ```bash
-   # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry + CI IAM
+   # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry
    make up stack=base env=shared
 
    # Layer 1A: Two network boundaries (non-prod + prod) inside the shared VPC
@@ -1239,14 +1240,11 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
 
 ```mermaid
 flowchart LR
-    VPC["scaleway.network.Vpc<br/>(vpc-documentia-shared, enable_routing=True)"]
-    COCKPIT["scaleway.observability.get_grafana<br/>+ scaleway.observability.Source (type='logs')"]
-    REG["scaleway.registry.Namespace<br/>(registry-documentia-shared, is_public=False)"]
-    CI_APP["scaleway.iam.Application<br/>(ci-registry-documentia-shared)"] --> CI_POL["scaleway.iam.Policy<br/>(ContainerRegistryFullAccess)"]
-    CI_POL --> CI_KEY["scaleway.iam.ApiKey"]
-    CI_KEY --> CI_SEC["scaleway.secrets.Secret + scaleway.secrets.Version<br/>(/docia/shared/ci-registry-credentials)"]
+    VPC["scaleway.network.Vpc<br/>(vpc-documentia-shared, enable_transitivity=False, protect=True)"]
+    COCKPIT["scaleway.observability.get_grafana_output<br/>+ get_config_output + Source (type='logs', protect=True)"]
+    REG["scaleway.registry.Namespace<br/>(registry-documentia-shared, is_public=False, protect=True)"]
 
-    VPC & COCKPIT & REG & CI_SEC --> OUT[["Export: BaseStackOutput<br/>(stack_data)"]]
+    VPC & COCKPIT & REG --> OUT[["Export: BaseStackOutput<br/>(stack_data — 8 non-sensitive fields)"]]
 ```
 
 #### Typed Output Contract (`stacks/base/outputs.py`)
@@ -1261,7 +1259,6 @@ class BaseStackOutput(TypedDict):
     cockpit_loki_url: str             # https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push
     registry_namespace_id: str
     registry_endpoint: str            # rg.fr-par.scw.cloud/registry-documentia-shared
-    ci_registry_secret_id: str        # Scaleway Secret Manager UUID for CI image pushes
 ```
 
 ---
@@ -1663,7 +1660,7 @@ document-ia-infra/
 │   └── stack_output.py        # Typed StackReference helpers for S3 self-managed backend
 └── stacks/
     ├── test/                  # Initial validation stack (zero-cost by default)
-    ├── base/                  # Layer 0 (shared): Shared VPC, Cockpit Log Source, Shared Registry, CI IAM
+    ├── base/                  # Layer 0 (shared): Shared VPC, Cockpit Log Source, Shared Registry
     ├── network/               # Layer 1A (per boundary): Isolated Private Network, Public Gateway (NAT/Bastion), Reserved LB IP, Cockpit Token
     ├── analytics/             # Layer 1B (shared): pn-analytics, Private Analytics PG 16 (enable_ipam=True), VPC ACLs (IPv4+IPv6 DROP), Schemas/Roles (pulumi-postgresql), Metabase Serverless Container
     ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager & custom Loki/Mimir alert rules

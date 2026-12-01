@@ -106,6 +106,17 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 "grafanaUrl": f"https://{project_id}.dashboard.obs.fr-par.scw.cloud",
                 "srn": f"scw:cockpit:fr-par:project:{project_id}:grafana",
             }, []
+        if args.token == "scaleway:observability/getConfig:getConfig":
+            region = str(args.args.get("region") or "fr-par")
+            return {
+                "id": f"{region}/cockpit-config",
+                "region": region,
+                "customLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "customMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "customTracesRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "productLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+                "productMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+            }, []
         return dict(args.args), []
 
     def resources_by_type(self, type_token: str) -> list[RecordedResource]:

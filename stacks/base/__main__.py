@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
@@ -23,7 +23,6 @@ _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
 )
 
 _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 30
-_MAX_COCKPIT_LOGS_RETENTION_DAYS = 1825
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(BaseStackOutput.__annotations__)
 
@@ -121,12 +120,31 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
         isinstance(cfg.cockpit_logs_retention_days, bool)
         or not isinstance(cfg.cockpit_logs_retention_days, int)
         or cfg.cockpit_logs_retention_days < 1
-        or cfg.cockpit_logs_retention_days > _MAX_COCKPIT_LOGS_RETENTION_DAYS
     ):
         raise ValueError(
-            "cockpit_logs_retention_days doit être un entier compris entre 1 et "
-            f"{_MAX_COCKPIT_LOGS_RETENTION_DAYS} (reçu : {cfg.cockpit_logs_retention_days!r})."
+            "cockpit_logs_retention_days doit être un entier strictement positif "
+            f"(>= 1, reçu : {cfg.cockpit_logs_retention_days!r})."
         )
+
+
+def _validate_cockpit_logs_retention(
+    retention_days: int,
+    retentions: Sequence[scaleway.observability.outputs.GetConfigCustomLogsRetentionResult],
+) -> int:
+    """Valide `retention_days` contre les bornes dynamiques Cockpit (`get_config_output`)."""
+    if not retentions:
+        raise ValueError(
+            "La configuration Scaleway Cockpit ne retourne aucune borne "
+            "`custom_logs_retentions` pour valider `cockpit_logs_retention_days`."
+        )
+    bounds = retentions[0]
+    if retention_days < bounds.min_days or retention_days > bounds.max_days:
+        raise ValueError(
+            "cockpit_logs_retention_days doit être compris entre "
+            f"{bounds.min_days} et {bounds.max_days} jours selon la configuration "
+            f"Scaleway Cockpit (reçu : {retention_days!r})."
+        )
+    return retention_days
 
 
 def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResources:
@@ -151,6 +169,13 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
     )
 
     grafana = scaleway.observability.get_grafana_output(project_id=project_id)
+    cockpit_config = scaleway.observability.get_config_output(region=ctx.region)
+    validated_retention_days = cockpit_config.custom_logs_retentions.apply(
+        lambda retentions: _validate_cockpit_logs_retention(
+            cfg.cockpit_logs_retention_days,
+            retentions,
+        )
+    )
 
     logs_source = scaleway.observability.Source(
         ctx.resource_name("logs"),
@@ -158,7 +183,7 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         type="logs",
         project_id=project_id,
         region=ctx.region,
-        retention_days=cfg.cockpit_logs_retention_days,
+        retention_days=validated_retention_days,
         opts=ctx.protect_options(protect=True),
     )
 

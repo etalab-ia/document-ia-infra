@@ -38,7 +38,7 @@ def _shared_context(*, project_id: str = _PROJECT_ID) -> InfraContext:
     )
 
 
-def _topology_a_config() -> BaseStackConfig:
+def _topology_a_config(*, retention_days: int = 30) -> BaseStackConfig:
     return BaseStackConfig(
         analytics_subnet_cidr="172.16.0.0/24",
         boundary_subnet_cidrs={
@@ -46,7 +46,7 @@ def _topology_a_config() -> BaseStackConfig:
             "sandbox": "172.16.8.0/22",
             "prod": "172.16.12.0/22",
         },
-        cockpit_logs_retention_days=30,
+        cockpit_logs_retention_days=retention_days,
     )
 
 
@@ -145,12 +145,6 @@ def test_validate_ipam_config_topology_a_nominal() -> None:
             "172.16.0.0/24",
             {"staging": "172.16.4.0/22"},
             -7,
-            "cockpit_logs_retention_days",
-        ),
-        (
-            "172.16.0.0/24",
-            {"staging": "172.16.4.0/22"},
-            1826,
             "cockpit_logs_retention_days",
         ),
         (
@@ -297,10 +291,14 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         acls = mocks.resources_by_type("scaleway:network/acl:Acl")
         assert acls == []
 
-        # 3. Cockpit Grafana + Logs Source (protect=True)
+        # 3. Cockpit Grafana + Config + Logs Source (protect=True)
         grafana_calls = mocks.calls_by_token("scaleway:observability/getGrafana:getGrafana")
         assert len(grafana_calls) == 1
         assert grafana_calls[0].args["projectId"] == _PROJECT_ID
+
+        config_calls = mocks.calls_by_token("scaleway:observability/getConfig:getConfig")
+        assert len(config_calls) == 1
+        assert config_calls[0].args["region"] == "fr-par"
 
         log_sources = mocks.resources_by_type("scaleway:observability/source:Source")
         assert len(log_sources) == 1
@@ -367,6 +365,115 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert "secret_key" not in serialized_stack_data
 
     run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+
+def test_build_base_stack_rejects_retention_above_dynamic_cockpit_max() -> None:
+    """`build_base_stack` rejette une rétention dépassant `maxDays` retourné par `getConfig`."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = _topology_a_config(retention_days=400)
+
+    def _scenario() -> None:
+        build_base_stack(ctx, cfg)
+
+    with pytest.raises(ValueError, match="1 et 365"):
+        run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+    config_calls = mocks.calls_by_token("scaleway:observability/getConfig:getConfig")
+    assert len(config_calls) == 1
+    assert mocks.resources_by_type("scaleway:observability/source:Source") == []
+
+
+def test_build_base_stack_accepts_retention_within_custom_cockpit_bounds() -> None:
+    """`build_base_stack` accepte une rétention dans des bornes dynamiques personnalisées."""
+
+    def _custom_config(args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        region = str(args.args.get("region") or "fr-par")
+        return {
+            "id": f"{region}/cockpit-config",
+            "region": region,
+            "customLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "customMetricsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "customTracesRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "productLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "productMetricsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+        }
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getConfig:getConfig": _custom_config}
+    )
+    ctx = _shared_context()
+    cfg = _topology_a_config(retention_days=90)
+
+    async def _scenario() -> None:
+        resources = build_base_stack(ctx, cfg)
+        await resolve_output(resources["logs_source"].id)
+
+        log_sources = mocks.resources_by_type("scaleway:observability/source:Source")
+        assert len(log_sources) == 1
+        assert log_sources[0].inputs["retentionDays"] == 90
+
+    run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+
+def test_build_base_stack_rejects_retention_below_custom_cockpit_min() -> None:
+    """`build_base_stack` rejette une rétention inférieure à `minDays` retourné par `getConfig`."""
+
+    def _custom_config(args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        region = str(args.args.get("region") or "fr-par")
+        return {
+            "id": f"{region}/cockpit-config",
+            "region": region,
+            "customLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "customMetricsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "customTracesRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "productLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "productMetricsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+        }
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getConfig:getConfig": _custom_config}
+    )
+    ctx = _shared_context()
+    cfg = _topology_a_config(retention_days=3)
+
+    def _scenario() -> None:
+        build_base_stack(ctx, cfg)
+
+    with pytest.raises(ValueError, match="7 et 90"):
+        run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+    assert mocks.resources_by_type("scaleway:observability/source:Source") == []
+
+
+def test_build_base_stack_rejects_empty_cockpit_retention_bounds() -> None:
+    """`build_base_stack` lève `ValueError` si `getConfig` ne retourne aucune borne logs."""
+
+    def _empty_config(args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        region = str(args.args.get("region") or "fr-par")
+        return {
+            "id": f"{region}/cockpit-config",
+            "region": region,
+            "customLogsRetentions": [],
+            "customMetricsRetentions": [],
+            "customTracesRetentions": [],
+            "productLogsRetentions": [],
+            "productMetricsRetentions": [],
+        }
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getConfig:getConfig": _empty_config}
+    )
+    ctx = _shared_context()
+    cfg = _topology_a_config(retention_days=30)
+
+    def _scenario() -> None:
+        build_base_stack(ctx, cfg)
+
+    with pytest.raises(ValueError, match="custom_logs_retentions"):
+        run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+    assert mocks.resources_by_type("scaleway:observability/source:Source") == []
 
 
 @pytest.mark.parametrize("invalid_env", ["dev", "prod", "staging", "sandbox"])
