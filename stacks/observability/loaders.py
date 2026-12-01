@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
+
+_DASHBOARD_UID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+_RULE_GROUP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_PROMETHEUS_DURATION_RE = re.compile(
+    r"^(?:(?P<y>\d+)y)?(?:(?P<w>\d+)w)?(?:(?P<d>\d+)d)?"
+    r"(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?(?:(?P<ms>\d+)ms)?$"
+)
+_UUID_V4_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+)
+_ALLOWED_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "critical"})
+
+# Motifs anti-secrets contrôlés sur chaque fichier déclaratif JSON/YAML
+_FORBIDDEN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Scaleway IAM access key (SCW...)", re.compile(r"SCW[A-Z0-9]{17}")),
+    ("Document IA token (dia_...)", re.compile(r"dia_[A-Za-z0-9_-]{12,}")),
+    ("Slack webhook URL", re.compile(r"hooks\.slack\.com", re.IGNORECASE)),
+    ("HTTP Bearer token", re.compile(r"Bearer\s+", re.IGNORECASE)),
+    ("HTTP header X-Auth-Token", re.compile(r"X-Auth-Token", re.IGNORECASE)),
+    ("HTTP header X-Token", re.compile(r"X-Token", re.IGNORECASE)),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedDashboard:
+    """Dashboard Grafana validé et prêt pour substitution d'UID et déploiement Pulumi."""
+
+    path: Path
+    uid: str
+    title: str
+    raw_document: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedRuleGroup:
+    """Groupe de règles Loki Ruler validé et sérialisé canoniquement en YAML."""
+
+    path: Path
+    name: str
+    canonical_yaml: str
+    content_sha256: str
+    rule_count: int
+
+
+def _scan_for_forbidden_secrets(raw_text: str, *, source: str) -> None:
+    """Rejette tout fichier déclaratif contenant un secret, token ou URL webhook en clair."""
+    for label, pattern in _FORBIDDEN_SECRET_PATTERNS:
+        if pattern.search(raw_text):
+            raise ValueError(
+                f"Secret ou jeton interdit détecté ({label}) dans {source}. "
+                "Aucun secret ne doit être versionné dans dashboards/ ou alerts/."
+            )
+
+
+def _validate_no_hardcoded_datasource_uids(node: Any, *, source: str) -> None:
+    """Rejette récursivement tout UUID v4 hardcodé dans `datasource.uid` d'un JSON Grafana."""
+    if isinstance(node, dict):
+        datasource = node.get("datasource")
+        if isinstance(datasource, dict):
+            ds_uid = datasource.get("uid")
+            if isinstance(ds_uid, str) and _UUID_V4_RE.fullmatch(ds_uid.strip()):
+                raise ValueError(
+                    f"UUID v4 hardcodé détecté dans datasource.uid de {source}. "
+                    f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r}."
+                )
+        for value in node.values():
+            _validate_no_hardcoded_datasource_uids(value, source=source)
+    elif isinstance(node, list):
+        for item in node:
+            _validate_no_hardcoded_datasource_uids(item, source=source)
+
+
+def _replace_placeholder(node: Any, placeholder: str, replacement: str) -> Any:
+    """Remplace récursivement `placeholder` par `replacement` dans les chaînes d'un objet JSON."""
+    if isinstance(node, str):
+        return node.replace(placeholder, replacement)
+    if isinstance(node, dict):
+        return {
+            key: _replace_placeholder(val, placeholder, replacement) for key, val in node.items()
+        }
+    if isinstance(node, list):
+        return [_replace_placeholder(item, placeholder, replacement) for item in node]
+    return node
+
+
+def load_dashboards(dashboards_dir: Path) -> list[LoadedDashboard]:
+    """Charge et valide tous les dashboards `*.json` d'un dossier, triés alphabétiquement."""
+    if not dashboards_dir.is_dir():
+        raise ValueError(f"Le dossier dashboards est introuvable : {dashboards_dir}")
+
+    loaded: list[LoadedDashboard] = []
+    seen_uids: dict[str, Path] = {}
+
+    for json_path in sorted(dashboards_dir.glob("*.json")):
+        raw_text = json_path.read_text(encoding="utf-8")
+        _scan_for_forbidden_secrets(raw_text, source=str(json_path))
+
+        try:
+            doc = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON invalide dans le dashboard {json_path} : {exc}") from exc
+
+        if not isinstance(doc, dict):
+            raise ValueError(f"Le dashboard {json_path} doit contenir un objet JSON racine (dict).")
+
+        uid = doc.get("uid")
+        if not isinstance(uid, str) or not _DASHBOARD_UID_RE.fullmatch(uid):
+            raise ValueError(
+                f"Champ 'uid' invalide dans {json_path} : {uid!r} "
+                "(attendu : slug [a-z0-9_-] de 1 à 40 caractères)."
+            )
+        if uid in seen_uids:
+            raise ValueError(
+                f"UID de dashboard dupliqué {uid!r} entre {seen_uids[uid]} et {json_path}."
+            )
+        seen_uids[uid] = json_path
+
+        title = doc.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(f"Champ 'title' manquant ou vide dans le dashboard {json_path}.")
+
+        panels = doc.get("panels")
+        if not isinstance(panels, list) or len(panels) == 0:
+            raise ValueError(
+                f"Champ 'panels' doit être une liste non vide dans le dashboard {json_path}."
+            )
+
+        schema_version = doc.get("schemaVersion")
+        if (
+            isinstance(schema_version, bool)
+            or not isinstance(schema_version, int)
+            or schema_version <= 0
+        ):
+            raise ValueError(
+                f"Champ 'schemaVersion' doit être un entier strictement positif dans {json_path} "
+                f"(reçu : {schema_version!r})."
+            )
+
+        _validate_no_hardcoded_datasource_uids(doc, source=str(json_path))
+
+        loaded.append(
+            LoadedDashboard(
+                path=json_path,
+                uid=uid,
+                title=title.strip(),
+                raw_document=doc,
+            )
+        )
+
+    return loaded
+
+
+def render_dashboard_json(dashboard: LoadedDashboard, loki_datasource_uid: str) -> str:
+    """Injecte l'UID Grafana de la datasource Loki et sérialise en JSON canonique trié."""
+    clean_uid = loki_datasource_uid.strip()
+    if not clean_uid:
+        raise ValueError(
+            "L'UID de la datasource Loki Grafana est vide : impossible de rendre le dashboard "
+            f"{dashboard.uid!r}."
+        )
+    rendered = _replace_placeholder(
+        dashboard.raw_document,
+        LOKI_DATASOURCE_UID_PLACEHOLDER,
+        clean_uid,
+    )
+    return json.dumps(rendered, sort_keys=True, ensure_ascii=False)
+
+
+def _is_valid_prometheus_duration(value: Any, *, allow_zero: bool = False) -> bool:
+    """Vérifie qu'une durée suit la grammaire Prometheus/Loki (ex. `30s`, `5m`, `1h30m`)."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    match = _PROMETHEUS_DURATION_RE.fullmatch(value)
+    if match is None:
+        return False
+    parts = [int(group) for group in match.groups() if group is not None]
+    if not parts:
+        return False
+    total = sum(parts)
+    return total >= 0 if allow_zero else total > 0
+
+
+def _has_balanced_delimiters(expr: str) -> bool:
+    """Vérifie l'équilibre de `()`, `{}` et `[]` dans une expression LogQL hors littéraux."""
+    stack: list[str] = []
+    matching = {")": "(", "}": "{", "]": "["}
+    in_quote: str | None = None
+    escaped = False
+
+    for ch in expr:
+        if in_quote is not None:
+            if in_quote == "`":
+                if ch == "`":
+                    in_quote = None
+            else:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+            continue
+
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        elif ch in ("(", "{", "["):
+            stack.append(ch)
+        elif ch in matching:
+            if not stack or stack[-1] != matching[ch]:
+                return False
+            stack.pop()
+
+    return in_quote is None and not stack
+
+
+def _validate_alert_rule(rule: Any, *, source: str, index: int) -> None:
+    """Valide une règle d'alerte Loki individuelle."""
+    if not isinstance(rule, dict):
+        raise ValueError(f"La règle #{index} dans {source} doit être un mapping YAML.")
+
+    alert_name = rule.get("alert")
+    if not isinstance(alert_name, str) or not alert_name.strip():
+        raise ValueError(f"Champ 'alert' manquant ou vide pour la règle #{index} dans {source}.")
+
+    expr = rule.get("expr")
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError(
+            f"Champ 'expr' manquant ou vide pour la règle {alert_name!r} dans {source}."
+        )
+    if not _has_balanced_delimiters(expr):
+        raise ValueError(
+            f"Expression LogQL déséquilibrée (parenthèses/accolades/crochets) pour la règle "
+            f"{alert_name!r} dans {source}."
+        )
+
+    for_duration = rule.get("for")
+    if not _is_valid_prometheus_duration(for_duration, allow_zero=True):
+        raise ValueError(
+            f"Champ 'for' invalide pour la règle {alert_name!r} dans {source} : {for_duration!r} "
+            "(attendu : durée Prometheus valide, ex. '5m', '30s', '0s')."
+        )
+
+    labels = rule.get("labels")
+    if not isinstance(labels, dict):
+        raise ValueError(
+            f"Champ 'labels' manquant ou invalide pour la règle {alert_name!r} dans {source}."
+        )
+    severity = labels.get("severity")
+    if not isinstance(severity, str) or severity not in _ALLOWED_SEVERITIES:
+        raise ValueError(
+            f"Label 'severity' invalide pour la règle {alert_name!r} dans {source} : {severity!r} "
+            f"(attendu parmi {sorted(_ALLOWED_SEVERITIES)})."
+        )
+
+    annotations = rule.get("annotations")
+    if not isinstance(annotations, dict):
+        raise ValueError(
+            f"Champ 'annotations' manquant ou invalide pour la règle {alert_name!r} dans {source}."
+        )
+    for field_name in ("summary", "description"):
+        val = annotations.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(
+                f"Annotation {field_name!r} manquante ou vide pour la règle {alert_name!r} "
+                f"dans {source}."
+            )
+
+
+def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
+    """Charge et valide tous les groupes de règles Loki `*.yaml` d'un dossier, triés."""
+    if not alerts_dir.is_dir():
+        raise ValueError(f"Le dossier d'alertes est introuvable : {alerts_dir}")
+
+    loaded: list[LoadedRuleGroup] = []
+    seen_names: dict[str, Path] = {}
+
+    for yaml_path in sorted(alerts_dir.glob("*.yaml")):
+        raw_text = yaml_path.read_text(encoding="utf-8")
+        _scan_for_forbidden_secrets(raw_text, source=str(yaml_path))
+
+        try:
+            doc = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            raise ValueError(
+                f"YAML invalide dans le fichier d'alertes {yaml_path} : {exc}"
+            ) from exc
+
+        if not isinstance(doc, dict):
+            raise ValueError(
+                f"Le fichier d'alertes {yaml_path} doit contenir un objet YAML racine (mapping)."
+            )
+
+        group_name = doc.get("name")
+        if not isinstance(group_name, str) or not _RULE_GROUP_NAME_RE.fullmatch(group_name):
+            raise ValueError(
+                f"Champ 'name' invalide dans {yaml_path} : {group_name!r} "
+                "(attendu : identifiant [a-zA-Z0-9._-] de 1 à 64 caractères)."
+            )
+        if group_name in seen_names:
+            raise ValueError(
+                f"Nom de groupe de règles dupliqué {group_name!r} entre "
+                f"{seen_names[group_name]} et {yaml_path}."
+            )
+        seen_names[group_name] = yaml_path
+
+        interval = doc.get("interval")
+        if not _is_valid_prometheus_duration(interval, allow_zero=False):
+            raise ValueError(
+                f"Champ 'interval' invalide dans {yaml_path} : {interval!r} "
+                "(attendu : durée Prometheus strictement positive, ex. '1m', '30s')."
+            )
+
+        rules = doc.get("rules")
+        if not isinstance(rules, list) or len(rules) == 0:
+            raise ValueError(
+                f"Champ 'rules' doit être une liste non vide dans le fichier d'alertes {yaml_path}."
+            )
+
+        for idx, rule in enumerate(rules):
+            _validate_alert_rule(rule, source=str(yaml_path), index=idx)
+
+        canonical_yaml = yaml.safe_dump(
+            doc,
+            sort_keys=True,
+            allow_unicode=True,
+            default_flow_style=False,
+        )
+        content_sha256 = hashlib.sha256(canonical_yaml.strip().encode("utf-8")).hexdigest()
+
+        loaded.append(
+            LoadedRuleGroup(
+                path=yaml_path,
+                name=group_name,
+                canonical_yaml=canonical_yaml,
+                content_sha256=content_sha256,
+                rule_count=len(rules),
+            )
+        )
+
+    return loaded

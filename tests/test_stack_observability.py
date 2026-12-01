@@ -1,0 +1,1189 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
+
+import dill
+import pulumi
+import pulumi.dynamic.dynamic as pulumi_dynamic_internal
+import pytest
+import yaml
+from pulumi.runtime.rpc import is_rpc_secret, unwrap_rpc_secret
+
+from base import BaseStackOutput
+from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
+from observability import ObservabilityStackOutput, get_observability_stack_output
+from observability.__main__ import (
+    ObservabilityStackConfig,
+    build_observability_stack,
+    load_observability_config,
+    resolve_scw_secret_key,
+    select_preconfigured_alert_ids,
+    validate_observability_config,
+)
+from observability.cockpit_api import (
+    CockpitAlertmanagerConfigProvider,
+    CockpitRuleGroupProvider,
+    render_alertmanager_webhook_yaml,
+    validate_cockpit_endpoint_url,
+    validate_webhook_url,
+)
+from observability.loaders import (
+    LOKI_DATASOURCE_UID_PLACEHOLDER,
+    load_alert_rule_groups,
+    load_dashboards,
+    render_dashboard_json,
+)
+from pulumi_mocks import (
+    DocumentIAMocks,
+    get_exported_outputs,
+    is_output_secret,
+    resolve_output,
+    run_with_pulumi_mocks,
+)
+
+_PROJECT_ID = "11111111-2222-3333-4444-555555555555"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_OBS_STACK_DIR = _REPO_ROOT / "stacks" / "observability"
+_MOCK_SCW_SECRET = "mock-iam-secret-for-unit-tests"
+_MOCK_WEBHOOK_URL = "https://chat.example.org/hooks/docia-alerts"
+_MOCK_ALERTMANAGER_URL = f"https://{_PROJECT_ID}.alertmanager.cockpit.fr-par.scw.cloud"
+_MOCK_LOKI_RULER_URL = f"https://{_PROJECT_ID}.logs.cockpit.fr-par.scw.cloud"
+
+
+def _shared_context(*, project_id: str = _PROJECT_ID, env: str = "shared") -> InfraContext:
+    return InfraContext(
+        env=env,
+        stack_name="observability",
+        project_id=project_id,
+        region="fr-par",
+        zone="fr-par-1",
+    )
+
+
+def _mock_base_output(
+    *,
+    grafana_url: str | None = None,
+    loki_url: str | None = None,
+) -> BaseStackOutput:
+    return {
+        "region": "fr-par",
+        "vpc_id": "fr-par/vpc-documentia-shared-id",
+        "analytics_subnet_cidr": "172.16.0.0/24",
+        "boundary_subnet_cidrs": {
+            "staging": "172.16.4.0/22",
+            "sandbox": "172.16.8.0/22",
+            "prod": "172.16.12.0/22",
+        },
+        "cockpit_grafana_url": (
+            f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud"
+            if grafana_url is None
+            else grafana_url
+        ),
+        "cockpit_loki_url": (
+            "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
+            if loki_url is None
+            else loki_url
+        ),
+        "registry_namespace_id": "fr-par/registry-documentia-shared-id",
+        "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
+    }
+
+
+class _FakeConfig:
+    """Stub minimal de `pulumi.Config` pour tester `load_observability_config` hors runtime."""
+
+    def __init__(self, values: dict[str, Any], *, secrets: dict[str, str] | None = None) -> None:
+        self._values = values
+        self._secrets = secrets or {}
+
+    def get(self, key: str) -> str | None:
+        val = self._values.get(key)
+        return str(val) if val is not None else None
+
+    def get_bool(self, key: str) -> bool | None:
+        val = self._values.get(key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return val
+        return str(val).lower() == "true"
+
+    def get_object(self, key: str) -> Any:
+        return self._values.get(key)
+
+    def get_secret(self, key: str) -> pulumi.Output[str] | None:
+        val = self._secrets.get(key)
+        if val is None:
+            return None
+        return pulumi.Output.secret(val)
+
+
+def _valid_dashboard_dict(*, uid: str = "sample-dash", title: str = "Sample") -> dict[str, Any]:
+    return {
+        "uid": uid,
+        "title": title,
+        "schemaVersion": 39,
+        "panels": [
+            {
+                "id": 1,
+                "type": "logs",
+                "title": "Logs",
+                "datasource": {"type": "loki", "uid": LOKI_DATASOURCE_UID_PLACEHOLDER},
+                "targets": [{"expr": '{job=~".+"}', "refId": "A"}],
+            }
+        ],
+    }
+
+
+def _valid_rule_group_yaml(
+    *,
+    name: str = "docia-api-errors",
+    interval: str = "1m",
+    alert: str = "HighApi5xxRate",
+    expr: str = 'sum(rate({app="api", level="error"}[5m])) > 0.1',
+    for_duration: str = "5m",
+    severity: str = "critical",
+    summary: str = "Taux d'erreurs 5xx élevé",
+    description: str = "Le taux d'erreurs API dépasse le seuil critique.",
+) -> str:
+    doc = {
+        "name": name,
+        "interval": interval,
+        "rules": [
+            {
+                "alert": alert,
+                "expr": expr,
+                "for": for_duration,
+                "labels": {"severity": severity},
+                "annotations": {
+                    "summary": summary,
+                    "description": description,
+                },
+            }
+        ],
+    }
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+
+
+class _FakeHTTPResponse:
+    """Stub de réponse `urllib` supportant le protocole context manager."""
+
+    def __init__(self, *, status: int = 200, body: str = "") -> None:
+        self._status = status
+        self._body = body.encode("utf-8")
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def getcode(self) -> int:
+        return self._status
+
+    def read(self) -> bytes:
+        return self._body
+
+
+# ---------------------------------------------------------------------------
+# 1. Chargeur Dashboards JSON (`loaders.load_dashboards`, `render_dashboard_json`)
+# ---------------------------------------------------------------------------
+
+
+def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
+    """Tous les dashboards réels de `stacks/observability/dashboards/` passent la validation."""
+    dashboards = load_dashboards(_OBS_STACK_DIR / "dashboards")
+    assert len(dashboards) >= 1
+    assert [d.uid for d in dashboards] == ["docia-cockpit-logs-overview"]
+    assert dashboards[0].title == "Document IA — Cockpit Logs Overview"
+
+    rendered = render_dashboard_json(dashboards[0], "resolved-loki-uid-123")
+    assert LOKI_DATASOURCE_UID_PLACEHOLDER not in rendered
+    parsed = json.loads(rendered)
+    assert parsed["uid"] == "docia-cockpit-logs-overview"
+    assert len(parsed["panels"]) == 2
+    for panel in parsed["panels"]:
+        assert panel["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
+        for target in panel["targets"]:
+            assert target["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
+
+
+def test_load_dashboards_sorts_alphabetically_and_rejects_duplicates(tmp_path: Path) -> None:
+    """`load_dashboards` trie par nom de fichier et rejette les doublons d'UID."""
+    (tmp_path / "b-second.json").write_text(
+        json.dumps(_valid_dashboard_dict(uid="dash-b", title="B")), encoding="utf-8"
+    )
+    (tmp_path / "a-first.json").write_text(
+        json.dumps(_valid_dashboard_dict(uid="dash-a", title="A")), encoding="utf-8"
+    )
+    loaded = load_dashboards(tmp_path)
+    assert [d.uid for d in loaded] == ["dash-a", "dash-b"]
+
+    (tmp_path / "c-dup.json").write_text(
+        json.dumps(_valid_dashboard_dict(uid="dash-a", title="Dup")), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="UID de dashboard dupliqué"):
+        load_dashboards(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("mutator", "error_fragment"),
+    [
+        (lambda d: d.pop("uid"), "Champ 'uid' invalide"),
+        (lambda d: d.__setitem__("uid", "INVALID UID!"), "Champ 'uid' invalide"),
+        (lambda d: d.__setitem__("uid", "a" * 41), "Champ 'uid' invalide"),
+        (lambda d: d.__setitem__("title", "   "), "Champ 'title'"),
+        (lambda d: d.__setitem__("panels", []), "Champ 'panels'"),
+        (lambda d: d.pop("panels"), "Champ 'panels'"),
+        (lambda d: d.__setitem__("schemaVersion", 0), "schemaVersion"),
+        (lambda d: d.__setitem__("schemaVersion", True), "schemaVersion"),
+        (
+            lambda d: d["panels"][0]["datasource"].__setitem__(
+                "uid", "12345678-1234-4abc-9def-1234567890ab"
+            ),
+            "UUID v4 hardcodé",
+        ),
+    ],
+)
+def test_load_dashboards_rejects_invalid_structure(
+    tmp_path: Path,
+    mutator: Any,
+    error_fragment: str,
+) -> None:
+    """`load_dashboards` rejette toute structure invalide ou UUID v4 hardcodé."""
+    doc = _valid_dashboard_dict()
+    mutator(doc)
+    (tmp_path / "bad.json").write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match=error_fragment):
+        load_dashboards(tmp_path)
+
+
+def test_load_dashboards_rejects_malformed_json_and_non_dict_root(tmp_path: Path) -> None:
+    """`load_dashboards` rejette un JSON invalide ou une racine non-objet."""
+    (tmp_path / "broken.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON invalide"):
+        load_dashboards(tmp_path)
+
+    (tmp_path / "broken.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="objet JSON racine"):
+        load_dashboards(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "secret_payload",
+    [
+        "SCW" + "A1B2C3D4E5F6G7H89",
+        "dia_" + "x" * 44,
+        "https://hooks." + "slack.com/services/T000/B000/xxxx",
+        "Bearer " + "eyJhbGciOiJIUzI1NiJ9.mock",
+        "X-Auth-Token: dummy",
+        "X-Token: dummy",
+    ],
+)
+def test_load_dashboards_rejects_embedded_secrets(tmp_path: Path, secret_payload: str) -> None:
+    """`load_dashboards` bloque tout motif de secret ou header d'auth dans un dashboard JSON."""
+    doc = _valid_dashboard_dict(title=f"Dashboard {secret_payload}")
+    (tmp_path / "leak.json").write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="Secret ou jeton interdit"):
+        load_dashboards(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 2. Chargeur Règles Loki YAML (`loaders.load_alert_rule_groups`)
+# ---------------------------------------------------------------------------
+
+
+def test_real_repo_alerts_dir_loads_cleanly() -> None:
+    """Le dossier `stacks/observability/alerts/` charge proprement (prêt pour #22)."""
+    groups = load_alert_rule_groups(_OBS_STACK_DIR / "alerts")
+    assert groups == []
+
+
+def test_load_alert_rule_groups_sorts_and_computes_deterministic_sha256(tmp_path: Path) -> None:
+    """`load_alert_rule_groups` trie alphabétiquement et calcule un SHA-256 déterministe."""
+    (tmp_path / "20-workers.yaml").write_text(
+        _valid_rule_group_yaml(
+            name="docia-workers",
+            expr='count_over_time({app="worker"} |= "error (fatal)"[5m]) > 0',
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "10-api.yaml").write_text(
+        _valid_rule_group_yaml(name="docia-api", for_duration="0s"),
+        encoding="utf-8",
+    )
+
+    loaded_a = load_alert_rule_groups(tmp_path)
+    loaded_b = load_alert_rule_groups(tmp_path)
+    assert [g.name for g in loaded_a] == ["docia-api", "docia-workers"]
+    assert [g.content_sha256 for g in loaded_a] == [g.content_sha256 for g in loaded_b]
+    assert all(g.rule_count == 1 for g in loaded_a)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error_fragment"),
+    [
+        ({"name": "bad name!"}, "Champ 'name' invalide"),
+        ({"interval": "0s"}, "Champ 'interval' invalide"),
+        ({"interval": "invalid"}, "Champ 'interval' invalide"),
+        ({"alert": "  "}, "Champ 'alert'"),
+        ({"expr": ""}, "Champ 'expr'"),
+        ({"expr": 'sum(rate({app="api"}[5m])'}, "Expression LogQL déséquilibrée"),
+        ({"expr": 'sum(rate({app="api"[5m]))'}, "Expression LogQL déséquilibrée"),
+        ({"expr": 'sum(rate({app="api"}[5m])) "unclosed'}, "Expression LogQL déséquilibrée"),
+        ({"for_duration": "not-a-duration"}, "Champ 'for' invalide"),
+        ({"severity": "urgent"}, "Label 'severity' invalide"),
+        ({"summary": "   "}, "Annotation 'summary'"),
+        ({"description": ""}, "Annotation 'description'"),
+    ],
+)
+def test_load_alert_rule_groups_rejects_invalid_rules(
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    error_fragment: str,
+) -> None:
+    """`load_alert_rule_groups` rejette toute règle YAML invalide."""
+    (tmp_path / "bad.yaml").write_text(_valid_rule_group_yaml(**kwargs), encoding="utf-8")
+    with pytest.raises(ValueError, match=error_fragment):
+        load_alert_rule_groups(tmp_path)
+
+
+def test_load_alert_rule_groups_rejects_duplicates_empty_rules_and_secrets(tmp_path: Path) -> None:
+    """Rejette les doublons de nom de groupe, règles vides et secrets en clair."""
+    (tmp_path / "a.yaml").write_text(_valid_rule_group_yaml(name="same-group"), encoding="utf-8")
+    (tmp_path / "b.yaml").write_text(_valid_rule_group_yaml(name="same-group"), encoding="utf-8")
+    with pytest.raises(ValueError, match="Nom de groupe de règles dupliqué"):
+        load_alert_rule_groups(tmp_path)
+
+    (tmp_path / "b.yaml").unlink()
+    (tmp_path / "a.yaml").write_text("name: empty\ninterval: 1m\nrules: []\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="liste non vide"):
+        load_alert_rule_groups(tmp_path)
+
+    secret_token = "SCW" + "Z9Y8X7W6V5U4T3S21"
+    (tmp_path / "a.yaml").write_text(
+        _valid_rule_group_yaml(description=f"token={secret_token}"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Secret ou jeton interdit"):
+        load_alert_rule_groups(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 3. Configuration, `Pulumi.shared.yaml`, Guards & Validation URL/SSRF
+# ---------------------------------------------------------------------------
+
+
+def test_pulumi_shared_yaml_loads_and_validates_without_secrets_or_emails() -> None:
+    """`Pulumi.shared.yaml` est valide, sans secret, sans email ni faux `encryptionsalt`."""
+    yaml_path = _OBS_STACK_DIR / "Pulumi.shared.yaml"
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    assert "encryptionsalt" not in raw
+    config_map = raw["config"]
+    assert isinstance(config_map, dict)
+    assert "observability:webhook_url" not in config_map
+    assert not any("email" in str(k).lower() for k in config_map)
+
+    stripped = {str(k).removeprefix("observability:"): v for k, v in config_map.items()}
+    cfg = load_observability_config(cast(pulumi.Config, _FakeConfig(stripped)))
+    assert cfg.base_env == "shared"
+    assert cfg.grafana_folder_title == "Document IA"
+    assert cfg.grafana_folder_uid == "document-ia"
+    assert cfg.loki_source_name == "logs-documentia-shared"
+    assert cfg.rule_namespace == "document-ia"
+    assert cfg.preconfigured_alert_products == (
+        "Kubernetes",
+        "PostgreSQL",
+        "Redis",
+        "Load Balancer",
+    )
+    assert cfg.webhook_type == "slack"
+    assert cfg.webhook_send_resolved is True
+    assert cfg.webhook_url is None
+
+    validate_observability_config(_shared_context(), cfg)
+
+
+def test_load_observability_config_defaults_and_type_checks() -> None:
+    """`load_observability_config` applique les défauts et rejette les types invalides."""
+    cfg = load_observability_config(cast(pulumi.Config, _FakeConfig({})))
+    assert cfg.base_env == "shared"
+    assert cfg.webhook_type == "slack"
+    assert cfg.webhook_send_resolved is True
+    assert cfg.webhook_url is None
+
+    with pytest.raises(ValueError, match="liste de chaînes"):
+        load_observability_config(
+            cast(pulumi.Config, _FakeConfig({"preconfigured_alert_products": "Redis"}))
+        )
+    with pytest.raises(ValueError, match="de type str"):
+        load_observability_config(
+            cast(pulumi.Config, _FakeConfig({"preconfigured_alert_ids": [123]}))
+        )
+
+
+@pytest.mark.parametrize(
+    ("env", "cfg", "error_fragment"),
+    [
+        ("staging", ObservabilityStackConfig(), "env='shared'"),
+        ("prod", ObservabilityStackConfig(), "env='shared'"),
+        ("sandbox", ObservabilityStackConfig(), "env='shared'"),
+        ("shared", ObservabilityStackConfig(base_env="Shared"), "base_env invalide"),
+        ("shared", ObservabilityStackConfig(grafana_folder_title="   "), "grafana_folder_title"),
+        ("shared", ObservabilityStackConfig(grafana_folder_uid="BAD UID"), "grafana_folder_uid"),
+        ("shared", ObservabilityStackConfig(loki_source_name=""), "loki_source_name"),
+        ("shared", ObservabilityStackConfig(rule_namespace="bad/ns"), "rule_namespace"),
+        ("shared", ObservabilityStackConfig(webhook_type="email"), "webhook_type invalide"),
+        (
+            "shared",
+            ObservabilityStackConfig(webhook_send_resolved=cast(Any, "true")),
+            "webhook_send_resolved",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(preconfigured_alert_products=cast(Any, "Redis")),
+            "pas une chaîne brute",
+        ),
+    ],
+)
+def test_validate_observability_config_rejects_invalid_inputs(
+    env: str,
+    cfg: ObservabilityStackConfig,
+    error_fragment: str,
+) -> None:
+    """`validate_observability_config` applique le singleton guard et rejette les erreurs."""
+    with pytest.raises(ValueError, match=error_fragment):
+        validate_observability_config(_shared_context(env=env), cfg)
+
+
+def test_resolve_scw_secret_key_requires_non_empty_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`resolve_scw_secret_key` lève `ValueError` explicite si `SCW_SECRET_KEY` est absent."""
+    monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
+    with pytest.raises(ValueError, match="SCW_SECRET_KEY"):
+        resolve_scw_secret_key()
+
+    with pytest.raises(ValueError, match="SCW_SECRET_KEY"):
+        resolve_scw_secret_key("   ")
+
+    assert resolve_scw_secret_key("  valid-secret  ") == "valid-secret"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "http://chat.example.org/hooks/1",
+        "https://user:pass@chat.example.org/hooks/1",
+        "https://localhost/hooks/1",
+        "https://webhook.localhost/hooks/1",
+        "https://svc.local/hooks/1",
+        "https://pg.internal/hooks/1",
+        "https://metadata/latest",
+        "https://127.0.0.1/hooks/1",
+        "https://10.0.0.1/hooks/1",
+        "https://172.16.0.10/hooks/1",
+        "https://192.168.1.5/hooks/1",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/hooks/1",
+        "https://224.0.0.1/hooks/1",
+        "https://[::1]/hooks/1",
+        "https://[::ffff:127.0.0.1]/hooks/1",
+        "https://chat.example.org/hooks/1\ninjected: true",
+    ],
+)
+def test_validate_webhook_url_blocks_ssrf_and_non_https(bad_url: str) -> None:
+    """`validate_webhook_url` bloque HTTP, IPs privées/CGNAT/loopback/link-local et hôtes locaux."""
+    with pytest.raises(ValueError) as exc_info:
+        validate_webhook_url(bad_url)
+    # Ne jamais exposer la valeur brute de l'URL webhook dans l'exception
+    if bad_url:
+        assert bad_url not in str(exc_info.value)
+
+
+def test_validate_webhook_url_accepts_public_https() -> None:
+    assert validate_webhook_url(_MOCK_WEBHOOK_URL) == _MOCK_WEBHOOK_URL
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "http://proj.alertmanager.cockpit.fr-par.scw.cloud",
+        "https://evil.example.com/api/v1/alerts",
+        "https://proj.alertmanager.cockpit.nl-ams.scw.cloud",
+        "https://cockpit.fr-par.scw.cloud",
+        "https://user:pass@proj.alertmanager.cockpit.fr-par.scw.cloud",
+        "https://proj.alertmanager.cockpit.fr-par.scw.cloud:8443",
+        "https://proj.alertmanager.cockpit.fr-par.scw.cloud?foo=bar",
+        "https://proj.alertmanager.cockpit.fr-par.scw.cloud/../etc/passwd",
+    ],
+)
+def test_validate_cockpit_endpoint_url_enforces_strict_anti_ssrf(bad_endpoint: str) -> None:
+    """`validate_cockpit_endpoint_url` impose HTTPS et suffixe `.cockpit.<region>.scw.cloud`."""
+    with pytest.raises(ValueError):
+        validate_cockpit_endpoint_url(bad_endpoint, "fr-par")
+
+
+def test_validate_cockpit_endpoint_url_accepts_valid_scaleway_urls() -> None:
+    assert (
+        validate_cockpit_endpoint_url(f"{_MOCK_ALERTMANAGER_URL}/", "fr-par")
+        == _MOCK_ALERTMANAGER_URL
+    )
+    assert validate_cockpit_endpoint_url(_MOCK_LOKI_RULER_URL, "fr-par") == _MOCK_LOKI_RULER_URL
+
+
+# ---------------------------------------------------------------------------
+# 4. Exécution complète `build_observability_stack` avec `DocumentIAMocks`
+# ---------------------------------------------------------------------------
+
+
+def test_build_observability_stack_without_webhook_provisions_all_resources() -> None:
+    """Vérifie le graphe complet sans webhook (IAM SSO, Folder, Dashboard, AlertManager, Token)."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    async def _scenario() -> None:
+        base_out = pulumi.Output.from_input(_mock_base_output())
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            base_out,
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+        exported = get_exported_outputs()
+        assert STACK_DATA_KEY in exported
+        assert STACK_SECRETS_KEY not in exported
+
+        stack_data_output = pulumi.Output.from_input(exported[STACK_DATA_KEY])
+        assert await is_output_secret(stack_data_output) is False
+        resolved_data = await resolve_output(stack_data_output)
+
+        # 1. Provider Grafana IAM SSO (auth="anonymous", X-Auth-Token secret, SHA256)
+        providers = mocks.resources_by_type("pulumi:providers:grafana")
+        assert len(providers) == 1
+        prov_inputs = providers[0].inputs
+        assert prov_inputs["url"] == f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud"
+        assert is_rpc_secret(prov_inputs["auth"]) is True
+        assert unwrap_rpc_secret(prov_inputs["auth"]) == "anonymous"
+        assert is_rpc_secret(prov_inputs["httpHeaders"]) is True
+        assert json.loads(unwrap_rpc_secret(prov_inputs["httpHeaders"])) == {
+            "X-Auth-Token": _MOCK_SCW_SECRET
+        }
+        assert prov_inputs["storeDashboardSha256"] == "true"
+        assert prov_inputs["retries"] == "3"
+        assert prov_inputs["retryWait"] == "2"
+
+        # 2. Résolution dynamique de la datasource Loki
+        ds_calls = mocks.calls_by_token("grafana:oss/getDataSource:getDataSource")
+        assert len(ds_calls) == 1
+        assert ds_calls[0].args["name"] == "logs-documentia-shared"
+
+        # 3. Folder & Dashboards Grafana (protect=False, UID datasource injecté)
+        folders = mocks.resources_by_type("grafana:oss/folder:Folder")
+        assert len(folders) == 1
+        assert folders[0].inputs["title"] == "Document IA"
+        assert folders[0].inputs["uid"] == "document-ia"
+        assert getattr(resources["grafana_folder"], "_protect", None) is False
+
+        dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
+        assert len(dashboards) == 1
+        assert dashboards[0].name == "dashboard-docia-cockpit-logs-overview"
+        assert dashboards[0].inputs["folder"] == "document-ia"
+        assert dashboards[0].inputs["overwrite"] is True
+        config_json = json.loads(dashboards[0].inputs["configJson"])
+        assert config_json["uid"] == "docia-cockpit-logs-overview"
+        assert LOKI_DATASOURCE_UID_PLACEHOLDER not in dashboards[0].inputs["configJson"]
+        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-logs-documentia-shared"
+        assert getattr(resources["dashboards"][0], "_protect", None) is False
+
+        # 4. AlertManager Scaleway : 0 email (`contactPoints=[]`), 4 produits filtrés & triés
+        am_list = mocks.resources_by_type("scaleway:observability/alertManager:AlertManager")
+        assert len(am_list) == 1
+        am_inputs = am_list[0].inputs
+        assert am_inputs["projectId"] == _PROJECT_ID
+        assert am_inputs["region"] == "fr-par"
+        assert am_inputs["contactPoints"] == []
+        assert am_inputs["preconfiguredAlertIds"] == [
+            "rule-k8s-node-cpu",
+            "rule-lb-5xx",
+            "rule-pg-disk-full",
+            "rule-redis-mem-high",
+        ]
+        assert getattr(resources["alert_manager"], "_protect", None) is False
+
+        # 5. Token Cockpit scopé dédié (9 scopes explicites, protect=False)
+        tokens = mocks.resources_by_type("scaleway:observability/token:Token")
+        assert len(tokens) == 1
+        assert tokens[0].name == "cockpit-rules-documentia-shared"
+        assert tokens[0].inputs["scopes"] == {
+            "writeLogs": False,
+            "queryLogs": False,
+            "writeMetrics": False,
+            "queryMetrics": False,
+            "writeTraces": False,
+            "queryTraces": False,
+            "setupLogsRules": True,
+            "setupMetricsRules": False,
+            "setupAlerts": True,
+        }
+        assert getattr(resources["cockpit_rules_token"], "_protect", None) is False
+
+        # 6. Aucune ressource dynamique Webhook ni RuleGroup instanciée sans config/fichiers
+        assert resources["alertmanager_webhook"] is None
+        assert resources["rule_groups"] == []
+        assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+
+        # 7. Contrat ObservabilityStackOutput exact (5 clés, 100 % non sensible)
+        expected_keys = set(ObservabilityStackOutput.__annotations__)
+        assert len(expected_keys) == 5
+        assert set(resolved_data.keys()) == expected_keys
+        assert resolved_data == {
+            "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
+            "grafana_folder_uid": "document-ia",
+            "dashboard_uids": ["docia-cockpit-logs-overview"],
+            "alert_manager_enabled": True,
+            "alert_manager_webhook_configured": False,
+        }
+
+        serialized = json.dumps(resolved_data)
+        assert _MOCK_SCW_SECRET not in serialized
+        assert "mock-cockpit-token" not in serialized
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+@pytest.mark.parametrize("webhook_type", ["slack", "generic"])
+def test_build_observability_stack_with_webhook_and_rule_groups(
+    tmp_path: Path,
+    webhook_type: str,
+) -> None:
+    """Vérifie le provisioning du webhook (`slack`/`generic`) et des règles Loki YAML sans fuite."""
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+    (alerts_dir / "20-workers.yaml").write_text(
+        _valid_rule_group_yaml(name="docia-workers"), encoding="utf-8"
+    )
+    (alerts_dir / "10-api.yaml").write_text(
+        _valid_rule_group_yaml(name="docia-api"), encoding="utf-8"
+    )
+
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+
+    async def _scenario() -> None:
+        cfg = ObservabilityStackConfig(
+            webhook_type=webhook_type,
+            webhook_url=pulumi.Output.secret(_MOCK_WEBHOOK_URL),
+            webhook_send_resolved=True,
+            preconfigured_alert_ids=("rule-custom-extra",),
+            preconfigured_alert_exclude_names=("RedisMemoryUsageHigh",),
+        )
+        base_out = pulumi.Output.from_input(_mock_base_output())
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            base_out,
+            scw_secret_key=_MOCK_SCW_SECRET,
+            alerts_dir=alerts_dir,
+        )
+
+        exported = get_exported_outputs()
+        stack_data_output = pulumi.Output.from_input(exported[STACK_DATA_KEY])
+        assert await is_output_secret(stack_data_output) is False
+        resolved_data = await resolve_output(stack_data_output)
+
+        assert resolved_data["alert_manager_webhook_configured"] is True
+        assert resolved_data["alert_manager_enabled"] is True
+        assert _MOCK_WEBHOOK_URL not in json.dumps(resolved_data)
+        assert _MOCK_SCW_SECRET not in json.dumps(resolved_data)
+
+        # AlertManager : exclusion appliquée + ID explicite fusionné & trié
+        am_list = mocks.resources_by_type("scaleway:observability/alertManager:AlertManager")
+        assert am_list[0].inputs["preconfiguredAlertIds"] == [
+            "rule-custom-extra",
+            "rule-k8s-node-cpu",
+            "rule-lb-5xx",
+            "rule-pg-disk-full",
+        ]
+
+        # Attendre la résolution complète des ressources dynamiques avant inspection
+        assert resources["alertmanager_webhook"] is not None
+        await resolve_output(resources["alertmanager_webhook"].id)
+        for rg in resources["rule_groups"]:
+            await resolve_output(rg.id)
+
+        # Ressources dynamiques : 1 Webhook + 2 Loki RuleGroups triés
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert len(dynamic_resources) == 3
+
+        webhook_res = mocks.find_resource("alertmanager-webhook-documentia-shared")
+        assert webhook_res is not None
+        assert webhook_res.inputs["webhook_type"] == webhook_type
+        assert webhook_res.inputs["alert_manager_url"] == _MOCK_ALERTMANAGER_URL
+        assert getattr(resources["alertmanager_webhook"], "_protect", None) is False
+
+        instantiated_names = [getattr(rg, "_name", "") for rg in resources["rule_groups"]]
+        assert instantiated_names == ["loki-rule-group-docia-api", "loki-rule-group-docia-workers"]
+        registered_names = sorted(
+            r.name for r in dynamic_resources if r.name.startswith("loki-rule-group-")
+        )
+        assert registered_names == ["loki-rule-group-docia-api", "loki-rule-group-docia-workers"]
+        for rg in resources["rule_groups"]:
+            assert getattr(rg, "_protect", None) is False
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_build_observability_stack_fails_fast_on_unknown_preconfigured_product() -> None:
+    """Lève `ValueError` explicite si un produit demandé ne matche aucune alerte Scaleway."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig(preconfigured_alert_products=("Kubernetes", "UnknownService"))
+
+    def _scenario() -> None:
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match="UnknownService"):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_build_observability_stack_fails_fast_when_loki_source_missing() -> None:
+    """Lève `ValueError` explicite si `logs-documentia-shared` est absent de `getSources`."""
+    mocks = DocumentIAMocks(
+        call_handlers={
+            "scaleway:observability/getSources:getSources": lambda args: {
+                "id": "fr-par/sources",
+                "region": "fr-par",
+                "sources": [],
+            }
+        }
+    )
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    def _scenario() -> None:
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match="Source Cockpit Loki"):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+@pytest.mark.parametrize(
+    ("grafana_url", "loki_url", "error_fragment"),
+    [
+        ("", None, "cockpit_grafana_url"),
+        ("http://insecure.example.com", None, "HTTPS valide"),
+        (None, "", "cockpit_loki_url"),
+        (None, "http://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push", "HTTPS valide"),
+    ],
+)
+def test_build_observability_stack_rejects_invalid_base_urls(
+    grafana_url: str | None,
+    loki_url: str | None,
+    error_fragment: str,
+) -> None:
+    """Rejette toute URL Grafana ou Loki absente ou non-HTTPS venant de `stacks/base`."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    def _scenario() -> None:
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output(grafana_url=grafana_url, loki_url=loki_url)),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match=error_fragment):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_select_preconfigured_alert_ids_matches_product_family_case_insensitively() -> None:
+    """`select_preconfigured_alert_ids` matche `product_name` et `product_family` sans casse."""
+
+    class _FakeAlert:
+        def __init__(self, rule_id: str, name: str, product: str, family: str) -> None:
+            self.preconfigured_rule_id = rule_id
+            self.name = name
+            self.display_name = name
+            self.product_name = product
+            self.product_family = family
+
+    alerts = [
+        _FakeAlert("id-2", "RedisMem", "Redis", "Managed Databases"),
+        _FakeAlert("id-1", "PgDisk", "PostgreSQL", "Managed Databases"),
+    ]
+    selected = select_preconfigured_alert_ids(
+        cast(Any, alerts),
+        products=("managed databases",),
+    )
+    assert selected == ["id-1", "id-2"]
+
+
+def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
+    """`get_observability_stack_output()` lit `organization/observability/shared` par défaut."""
+    expected: ObservabilityStackOutput = {
+        "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
+        "grafana_folder_uid": "document-ia",
+        "dashboard_uids": ["docia-cockpit-logs-overview"],
+        "alert_manager_enabled": True,
+        "alert_manager_webhook_configured": False,
+    }
+    mocks = DocumentIAMocks(stack_outputs={"organization/observability/shared": expected})
+
+    async def _scenario() -> None:
+        resolved = await resolve_output(get_observability_stack_output())
+        assert resolved == expected
+
+    run_with_pulumi_mocks(mocks, _scenario, project="apps", stack="staging")
+
+
+# ---------------------------------------------------------------------------
+# 5. Tests unitaires directs des providers dynamiques (`cockpit_api.py`)
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_providers_serialize_and_deserialize_cleanly_with_dill() -> None:
+    """Les `ResourceProvider` dynamiques se sérialisent/désérialisent via `dill` (Py 3.14)."""
+    for provider in (
+        CockpitAlertmanagerConfigProvider(retry_base_delay=0.0),
+        CockpitRuleGroupProvider(retry_base_delay=0.0),
+    ):
+        encoded = pulumi_dynamic_internal.serialize_provider(provider)
+        restored = dill.loads(base64.b64decode(encoded))
+        assert type(restored).__name__ == type(provider).__name__
+
+
+@pytest.mark.parametrize("webhook_type", ["slack", "generic"])
+def test_render_alertmanager_webhook_yaml_produces_valid_zero_email_yaml(webhook_type: str) -> None:
+    """Le YAML Mimir Alertmanager généré est valide, 100 % webhook et sans `email_configs`."""
+    raw = render_alertmanager_webhook_yaml(
+        webhook_url=_MOCK_WEBHOOK_URL,
+        webhook_type=webhook_type,
+        send_resolved=True,
+    )
+    outer = yaml.safe_load(raw)
+    assert isinstance(outer, dict)
+    assert "alertmanager_config" in outer
+
+    inner = yaml.safe_load(outer["alertmanager_config"])
+    assert inner["route"]["receiver"] == "document-ia-webhook"
+    receivers = inner["receivers"]
+    assert len(receivers) == 1
+    assert "email_configs" not in receivers[0]
+    if webhook_type == "slack":
+        assert receivers[0]["slack_configs"][0]["api_url"] == _MOCK_WEBHOOK_URL
+        assert receivers[0]["slack_configs"][0]["send_resolved"] is True
+    else:
+        assert receivers[0]["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
+        assert receivers[0]["webhook_configs"][0]["send_resolved"] is True
+
+
+def test_alertmanager_provider_full_crud_diff_and_404_delete() -> None:
+    """Teste create/diff/update/read/delete (404 inclus) de `CockpitAlertmanagerConfigProvider`."""
+    provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    calls: list[tuple[str, str, dict[str, str], str]] = []
+    stored_body = {"yaml": ""}
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            method = req.get_method()
+            body = req.data.decode("utf-8") if isinstance(req.data, bytes) else ""
+            headers = {k.lower(): v for k, v in req.header_items()}
+            calls.append((method, req.full_url, headers, body))
+            if method == "POST":
+                stored_body["yaml"] = body
+                return _FakeHTTPResponse(status=202, body="")
+            if method == "GET":
+                if not stored_body["yaml"]:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                return _FakeHTTPResponse(status=200, body=stored_body["yaml"])
+            if method == "DELETE":
+                if not stored_body["yaml"]:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                stored_body["yaml"] = ""
+                return _FakeHTTPResponse(status=200, body="")
+            raise AssertionError(f"Méthode inattendue : {method}")
+
+    base_props = {
+        "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+        "region": "fr-par",
+        "token": "tok-secret-123",
+        "webhook_url": _MOCK_WEBHOOK_URL,
+        "webhook_type": "slack",
+        "send_resolved": True,
+    }
+
+    with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+        # Create
+        created = provider.create(base_props)
+        assert created.outs is not None
+        assert created.id.startswith("alertmanager-config:fr-par:")
+        assert "webhook_url" not in created.outs
+        assert created.outs["webhook_type"] == "slack"
+        assert calls[-1][0] == "POST"
+        assert calls[-1][1] == f"{_MOCK_ALERTMANAGER_URL}/api/v1/alerts"
+        assert calls[-1][2]["x-token"] == "tok-secret-123"
+        assert calls[-1][2]["content-type"] == "application/yaml"
+
+        # Diff sans changement -> 0 diff
+        no_diff = provider.diff(created.id, created.outs, base_props)
+        assert no_diff.changes is False
+        assert no_diff.replaces == []
+
+        # Diff avec changement de webhook_url -> changes=True sans fuite
+        changed_url_props = {**base_props, "webhook_url": "https://chat.example.org/hooks/new"}
+        url_diff = provider.diff(created.id, created.outs, changed_url_props)
+        assert url_diff.changes is True
+        assert url_diff.replaces == []
+
+        # Diff avec changement d'endpoint -> replace
+        changed_endpoint = {
+            **base_props,
+            "alert_manager_url": "https://other.alertmanager.cockpit.fr-par.scw.cloud",
+        }
+        ep_diff = provider.diff(created.id, created.outs, changed_endpoint)
+        assert ep_diff.changes is True
+        assert ep_diff.replaces == ["alert_manager_url"]
+
+        # Update vers generic
+        updated_props = {**base_props, "webhook_type": "generic", "send_resolved": False}
+        updated = provider.update(created.id, created.outs, updated_props)
+        assert updated.outs is not None
+        assert updated.outs["webhook_type"] == "generic"
+        assert updated.outs["config_sha256"] != created.outs["config_sha256"]
+        assert "webhook_url" not in updated.outs
+
+        # Read 200 -> SHA-256 identique
+        read_res = provider.read(created.id, updated.outs)
+        assert read_res.outs is not None
+        assert read_res.id == created.id
+        assert read_res.outs["config_sha256"] == updated.outs["config_sha256"]
+
+        # Delete 200 + second Delete tolère 404 + Read 404 -> id=""
+        provider.delete(created.id, updated.outs)
+        provider.delete(created.id, updated.outs)
+        read_deleted = provider.read(created.id, updated.outs)
+        assert read_deleted.id == ""
+        assert read_deleted.outs == {}
+
+
+def test_alertmanager_provider_masks_secrets_and_retries_on_5xx() -> None:
+    """Masque `token` et `webhook_url` en cas d'erreur HTTP et réessaie sur 503."""
+    provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    secret_token = "tok-ultra-secret-value"
+    secret_webhook = "https://chat.example.org/hooks/super-secret-path"
+    attempts = {"count": 0}
+
+    class _FlakyThenFailOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            attempts["count"] += 1
+            leaked_body = f"upstream rejected {secret_token} for {secret_webhook}".encode()
+            raise urllib.error.HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                cast(Any, {}),
+                io.BytesIO(leaked_body),
+            )
+
+    props = {
+        "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+        "region": "fr-par",
+        "token": secret_token,
+        "webhook_url": secret_webhook,
+        "webhook_type": "slack",
+        "send_resolved": True,
+    }
+
+    with (
+        patch("urllib.request.build_opener", return_value=_FlakyThenFailOpener()),
+        pytest.raises(RuntimeError, match="HTTP 503") as exc_info,
+    ):
+        provider.create(props)
+
+    assert attempts["count"] == 3
+    err_msg = str(exc_info.value)
+    assert secret_token not in err_msg
+    assert secret_webhook not in err_msg
+    assert "[REDACTED]" in err_msg
+
+
+def test_alertmanager_provider_rejects_ssrf_urls() -> None:
+    """`CockpitAlertmanagerConfigProvider` bloque SSRF sur `alert_manager_url` et `webhook_url`."""
+    provider = CockpitAlertmanagerConfigProvider(retry_base_delay=0.0)
+    with pytest.raises(ValueError, match="anti-SSRF"):
+        provider.create(
+            {
+                "alert_manager_url": "https://attacker.example.com",
+                "region": "fr-par",
+                "token": "tok",
+                "webhook_url": _MOCK_WEBHOOK_URL,
+                "webhook_type": "slack",
+                "send_resolved": True,
+            }
+        )
+    with pytest.raises(ValueError, match="anti-SSRF"):
+        provider.create(
+            {
+                "alert_manager_url": _MOCK_ALERTMANAGER_URL,
+                "region": "fr-par",
+                "token": "tok",
+                "webhook_url": "https://169.254.169.254/latest/meta-data",
+                "webhook_type": "slack",
+                "send_resolved": True,
+            }
+        )
+
+
+def test_rule_group_provider_full_crud_diff_ssrf_and_secret_masking() -> None:
+    """Teste CRUD/diff (404 inclus), SSRF et masquage de `CockpitRuleGroupProvider`."""
+    provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    calls: list[tuple[str, str, dict[str, str], str]] = []
+    stored_rules: dict[str, str] = {}
+
+    class _FakeRulerOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            method = req.get_method()
+            body = req.data.decode("utf-8") if isinstance(req.data, bytes) else ""
+            headers = {k.lower(): v for k, v in req.header_items()}
+            calls.append((method, req.full_url, headers, body))
+            if method == "POST":
+                stored_rules["docia-api"] = body
+                return _FakeHTTPResponse(status=202, body="")
+            if method == "GET":
+                if "docia-api" not in stored_rules:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                return _FakeHTTPResponse(status=200, body=stored_rules["docia-api"])
+            if method == "DELETE":
+                if "docia-api" not in stored_rules:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                stored_rules.pop("docia-api")
+                return _FakeHTTPResponse(status=202, body="")
+            raise AssertionError(f"Méthode inattendue : {method}")
+
+    yaml_v1 = _valid_rule_group_yaml(name="docia-api", summary="V1")
+    yaml_v2 = _valid_rule_group_yaml(name="docia-api", summary="V2")
+    base_props = {
+        "ruler_base_url": _MOCK_LOKI_RULER_URL,
+        "region": "fr-par",
+        "namespace": "document-ia",
+        "group_name": "docia-api",
+        "canonical_yaml": yaml_v1,
+        "token": "tok-ruler-secret",
+    }
+
+    with patch("urllib.request.build_opener", return_value=_FakeRulerOpener()):
+        created = provider.create(base_props)
+        assert created.outs is not None
+        assert created.id == "loki-rule-group:fr-par:document-ia/docia-api"
+        assert calls[-1][0] == "POST"
+        assert calls[-1][1] == f"{_MOCK_LOKI_RULER_URL}/loki/api/v1/rules/document-ia"
+        assert calls[-1][2]["x-token"] == "tok-ruler-secret"
+
+        # 0 diff
+        assert provider.diff(created.id, created.outs, base_props).changes is False
+
+        # Contenu YAML modifié -> update sans replace
+        content_diff = provider.diff(
+            created.id, created.outs, {**base_props, "canonical_yaml": yaml_v2}
+        )
+        assert content_diff.changes is True
+        assert content_diff.replaces == []
+
+        # Changement de namespace ou group_name -> replace
+        ns_diff = provider.diff(created.id, created.outs, {**base_props, "namespace": "other-ns"})
+        assert ns_diff.changes is True
+        assert ns_diff.replaces == ["namespace"]
+
+        # Update
+        updated = provider.update(
+            created.id, created.outs, {**base_props, "canonical_yaml": yaml_v2}
+        )
+        assert updated.outs is not None
+        assert updated.outs["content_sha256"] != created.outs["content_sha256"]
+
+        # Read 200
+        read_res = provider.read(created.id, updated.outs)
+        assert read_res.outs is not None
+        assert read_res.id == created.id
+        assert read_res.outs["content_sha256"] == updated.outs["content_sha256"]
+        assert calls[-1][1] == f"{_MOCK_LOKI_RULER_URL}/loki/api/v1/rules/document-ia/docia-api"
+
+        # Delete 202 + second Delete tolère 404 + Read 404
+        provider.delete(created.id, updated.outs)
+        provider.delete(created.id, updated.outs)
+        read_deleted = provider.read(created.id, updated.outs)
+        assert read_deleted.id == ""
+        assert read_deleted.outs == {}
+
+    # Anti-SSRF
+    with pytest.raises(ValueError, match="anti-SSRF"):
+        provider.create({**base_props, "ruler_base_url": "https://evil.example.com"})
+
+    # Masquage du token sur erreur HTTP
+    class _FailOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeHTTPResponse:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                403,
+                "Forbidden",
+                cast(Any, {}),
+                io.BytesIO(b"invalid token tok-ruler-secret"),
+            )
+
+    with (
+        patch("urllib.request.build_opener", return_value=_FailOpener()),
+        pytest.raises(RuntimeError, match="HTTP 403") as exc_info,
+    ):
+        provider.create(base_props)
+    assert "tok-ruler-secret" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_build_observability_stack_rejects_invalid_webhook_url_fail_fast() -> None:
+    """Rejette une URL webhook HTTP ou privée dès l'exécution de `build_observability_stack`."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+
+    def _scenario() -> None:
+        cfg = ObservabilityStackConfig(
+            webhook_url=pulumi.Output.secret("http://127.0.0.1/hook"),
+        )
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")

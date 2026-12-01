@@ -1,0 +1,581 @@
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict
+from urllib.parse import urlsplit
+
+import pulumi
+import pulumiverse_grafana as grafana
+import pulumiverse_scaleway as scaleway
+
+from infra_lib import InfraContext, export_stack_data
+
+_STACKS_DIR = str(Path(__file__).resolve().parent.parent)
+if _STACKS_DIR not in sys.path:
+    sys.path.append(_STACKS_DIR)
+
+from base import BaseStackOutput, get_base_stack_output  # noqa: E402
+from observability.cockpit_api import (  # noqa: E402
+    CockpitAlertmanagerConfig,
+    CockpitRuleGroup,
+    validate_cockpit_endpoint_url,
+    validate_webhook_url,
+)
+from observability.loaders import (  # noqa: E402
+    load_alert_rule_groups,
+    load_dashboards,
+    render_dashboard_json,
+)
+from observability.outputs import ObservabilityStackOutput  # noqa: E402
+
+_DEFAULT_BASE_ENV = "shared"
+_DEFAULT_GRAFANA_FOLDER_TITLE = "Document IA"
+_DEFAULT_GRAFANA_FOLDER_UID = "document-ia"
+_DEFAULT_LOKI_SOURCE_NAME = "logs-documentia-shared"
+_DEFAULT_RULE_NAMESPACE = "document-ia"
+_DEFAULT_PRECONFIGURED_ALERT_PRODUCTS: tuple[str, ...] = (
+    "Kubernetes",
+    "PostgreSQL",
+    "Redis",
+    "Load Balancer",
+)
+_DEFAULT_WEBHOOK_TYPE = "slack"
+_ALLOWED_WEBHOOK_TYPES: frozenset[str] = frozenset({"slack", "generic"})
+
+_ENV_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+_FOLDER_UID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+_RULE_NAMESPACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(ObservabilityStackOutput.__annotations__)
+
+_STACK_DIR = Path(__file__).resolve().parent
+_DEFAULT_DASHBOARDS_DIR = _STACK_DIR / "dashboards"
+_DEFAULT_ALERTS_DIR = _STACK_DIR / "alerts"
+
+
+@dataclass(frozen=True, slots=True)
+class ObservabilityStackConfig:
+    """Configuration typée de la stack Layer 1C `observability` (`env=shared`)."""
+
+    base_env: str = _DEFAULT_BASE_ENV
+    grafana_folder_title: str = _DEFAULT_GRAFANA_FOLDER_TITLE
+    grafana_folder_uid: str = _DEFAULT_GRAFANA_FOLDER_UID
+    loki_source_name: str = _DEFAULT_LOKI_SOURCE_NAME
+    rule_namespace: str = _DEFAULT_RULE_NAMESPACE
+    preconfigured_alert_products: Sequence[str] = _DEFAULT_PRECONFIGURED_ALERT_PRODUCTS
+    preconfigured_alert_ids: Sequence[str] = ()
+    preconfigured_alert_exclude_names: Sequence[str] = ()
+    webhook_type: str = _DEFAULT_WEBHOOK_TYPE
+    webhook_url: pulumi.Output[str] | None = None
+    webhook_send_resolved: bool = True
+
+
+class ObservabilityStackResources(TypedDict):
+    """Ressources Pulumi et contrat exporté retournés par `build_observability_stack`."""
+
+    grafana_provider: grafana.Provider
+    grafana_folder: grafana.oss.Folder
+    dashboards: list[grafana.oss.Dashboard]
+    alert_manager: scaleway.observability.AlertManager
+    cockpit_rules_token: scaleway.observability.Token
+    alertmanager_webhook: CockpitAlertmanagerConfig | None
+    rule_groups: list[CockpitRuleGroup]
+    stack_data: dict[str, Any]
+
+
+def _parse_str_list_config(
+    config: pulumi.Config,
+    key: str,
+    *,
+    default: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Lit une liste de chaînes depuis `pulumi.Config` avec validation de type stricte."""
+    raw = config.get_object(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, list):
+        raise ValueError(f"observability:{key} doit être une liste de chaînes (list[str]).")
+    items: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"observability:{key} doit contenir uniquement des éléments de type str."
+            )
+        items.append(entry)
+    return tuple(items)
+
+
+def load_observability_config(config: pulumi.Config) -> ObservabilityStackConfig:
+    """Charge la configuration typée de `stacks/observability` depuis `pulumi.Config`."""
+    raw_base_env = config.get("base_env")
+    base_env = _DEFAULT_BASE_ENV if raw_base_env is None else raw_base_env.strip()
+
+    raw_folder_title = config.get("grafana_folder_title")
+    grafana_folder_title = (
+        _DEFAULT_GRAFANA_FOLDER_TITLE if raw_folder_title is None else raw_folder_title.strip()
+    )
+
+    raw_folder_uid = config.get("grafana_folder_uid")
+    grafana_folder_uid = (
+        _DEFAULT_GRAFANA_FOLDER_UID if raw_folder_uid is None else raw_folder_uid.strip()
+    )
+
+    raw_loki_source_name = config.get("loki_source_name")
+    loki_source_name = (
+        _DEFAULT_LOKI_SOURCE_NAME if raw_loki_source_name is None else raw_loki_source_name.strip()
+    )
+
+    raw_rule_namespace = config.get("rule_namespace")
+    rule_namespace = (
+        _DEFAULT_RULE_NAMESPACE if raw_rule_namespace is None else raw_rule_namespace.strip()
+    )
+
+    preconfigured_alert_products = _parse_str_list_config(
+        config,
+        "preconfigured_alert_products",
+        default=_DEFAULT_PRECONFIGURED_ALERT_PRODUCTS,
+    )
+    preconfigured_alert_ids = _parse_str_list_config(
+        config,
+        "preconfigured_alert_ids",
+        default=(),
+    )
+    preconfigured_alert_exclude_names = _parse_str_list_config(
+        config,
+        "preconfigured_alert_exclude_names",
+        default=(),
+    )
+
+    raw_webhook_type = config.get("webhook_type")
+    webhook_type = _DEFAULT_WEBHOOK_TYPE if raw_webhook_type is None else raw_webhook_type.strip()
+
+    webhook_url = config.get_secret("webhook_url")
+
+    raw_send_resolved = config.get_bool("webhook_send_resolved")
+    webhook_send_resolved = True if raw_send_resolved is None else raw_send_resolved
+
+    return ObservabilityStackConfig(
+        base_env=base_env,
+        grafana_folder_title=grafana_folder_title,
+        grafana_folder_uid=grafana_folder_uid,
+        loki_source_name=loki_source_name,
+        rule_namespace=rule_namespace,
+        preconfigured_alert_products=preconfigured_alert_products,
+        preconfigured_alert_ids=preconfigured_alert_ids,
+        preconfigured_alert_exclude_names=preconfigured_alert_exclude_names,
+        webhook_type=webhook_type,
+        webhook_url=webhook_url,
+        webhook_send_resolved=webhook_send_resolved,
+    )
+
+
+def _validate_non_empty_str_sequence(values: Sequence[str], field_name: str) -> None:
+    if isinstance(values, str):
+        raise ValueError(f"{field_name} doit être une séquence de chaînes, pas une chaîne brute.")
+    for entry in values:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(
+                f"{field_name} doit contenir uniquement des chaînes non vides (reçu : {entry!r})."
+            )
+
+
+def validate_observability_config(ctx: InfraContext, cfg: ObservabilityStackConfig) -> None:
+    """Valide les garde-fous plan-time de la stack singleton `stacks/observability`."""
+    if ctx.env != "shared":
+        raise ValueError(
+            "La stack Layer 1C `observability` est un singleton devant être déployé avec "
+            f"env='shared' (reçu : {ctx.env!r})."
+        )
+
+    if not _ENV_SLUG_RE.fullmatch(cfg.base_env):
+        raise ValueError(
+            f"Nom d'environnement base_env invalide : {cfg.base_env!r} "
+            "(attendu : slug minuscule [a-z0-9-], 1 à 32 caractères)."
+        )
+
+    if not isinstance(cfg.grafana_folder_title, str) or not cfg.grafana_folder_title.strip():
+        raise ValueError("grafana_folder_title ne peut pas être vide.")
+
+    if not isinstance(cfg.grafana_folder_uid, str) or not _FOLDER_UID_RE.fullmatch(
+        cfg.grafana_folder_uid
+    ):
+        raise ValueError(
+            f"grafana_folder_uid invalide : {cfg.grafana_folder_uid!r} "
+            "(attendu : slug [a-z0-9_-] de 1 à 40 caractères)."
+        )
+
+    if not isinstance(cfg.loki_source_name, str) or not cfg.loki_source_name.strip():
+        raise ValueError("loki_source_name ne peut pas être vide.")
+
+    if not isinstance(cfg.rule_namespace, str) or not _RULE_NAMESPACE_RE.fullmatch(
+        cfg.rule_namespace
+    ):
+        raise ValueError(
+            f"rule_namespace invalide : {cfg.rule_namespace!r} "
+            "(attendu : identifiant [a-zA-Z0-9._-] de 1 à 64 caractères)."
+        )
+
+    _validate_non_empty_str_sequence(
+        cfg.preconfigured_alert_products,
+        "preconfigured_alert_products",
+    )
+    _validate_non_empty_str_sequence(
+        cfg.preconfigured_alert_ids,
+        "preconfigured_alert_ids",
+    )
+    _validate_non_empty_str_sequence(
+        cfg.preconfigured_alert_exclude_names,
+        "preconfigured_alert_exclude_names",
+    )
+
+    if cfg.webhook_type not in _ALLOWED_WEBHOOK_TYPES:
+        raise ValueError(
+            f"webhook_type invalide : {cfg.webhook_type!r} "
+            f"(attendu parmi {sorted(_ALLOWED_WEBHOOK_TYPES)})."
+        )
+
+    if not isinstance(cfg.webhook_send_resolved, bool):
+        raise ValueError(
+            f"webhook_send_resolved doit être un booléen (reçu : {cfg.webhook_send_resolved!r})."
+        )
+
+
+def resolve_scw_secret_key(secret_key: str | None = None) -> str:
+    """Résout la clé secrète IAM Scaleway (`SCW_SECRET_KEY`) requise pour Grafana IAM SSO."""
+    resolved = (os.environ.get("SCW_SECRET_KEY", "") if secret_key is None else secret_key).strip()
+    if not resolved:
+        raise ValueError(
+            "SCW_SECRET_KEY est requis pour authentifier le provider Grafana Cockpit "
+            "(Scaleway IAM SSO via X-Auth-Token). Renseignez-le dans .env.local puis exécutez "
+            "'infra-reload'."
+        )
+    return resolved
+
+
+def _resolve_base_https_url(base_output: Mapping[str, object], key: str) -> str:
+    """Extrait une URL HTTPS non vide depuis `BaseStackOutput` avec erreur explicite."""
+    value = base_output.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Champ {key!r} absent ou vide dans BaseStackOutput (reçu : {value!r}).")
+    clean = value.strip()
+    parsed = urlsplit(clean)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(
+            f"Champ {key!r} dans BaseStackOutput doit être une URL HTTPS valide (reçu : {clean!r})."
+        )
+    return clean
+
+
+def _resolve_grafana_datasource_uid(uid: str, *, source_name: str) -> str:
+    """Valide que l'UID Grafana de la datasource Loki a bien été résolu."""
+    clean = uid.strip() if isinstance(uid, str) else ""
+    if not clean:
+        raise ValueError(
+            f"Impossible de résoudre l'UID Grafana de la datasource Loki {source_name!r}."
+        )
+    return clean
+
+
+def select_preconfigured_alert_ids(
+    alerts: Sequence[scaleway.observability.outputs.GetPreconfiguredAlertAlertResult],
+    *,
+    products: Sequence[str],
+    explicit_ids: Sequence[str] = (),
+    exclude_names: Sequence[str] = (),
+) -> list[str]:
+    """Sélectionne dynamiquement les `preconfigured_rule_id` par produits Scaleway (fail-fast)."""
+    excluded = {name.strip().casefold() for name in exclude_names if name.strip()}
+    available_product_names = sorted(
+        {alert.product_name.strip() for alert in alerts if alert.product_name.strip()}
+    )
+    available_product_families = sorted(
+        {alert.product_family.strip() for alert in alerts if alert.product_family.strip()}
+    )
+
+    selected_ids: set[str] = set()
+    for requested_product in products:
+        target = requested_product.strip().casefold()
+        matches = [
+            alert
+            for alert in alerts
+            if alert.product_name.strip().casefold() == target
+            or alert.product_family.strip().casefold() == target
+        ]
+        if not matches:
+            raise ValueError(
+                f"Aucune alerte préconfigurée Scaleway Cockpit trouvée pour le produit "
+                f"{requested_product!r}. Produits disponibles (product_name) : "
+                f"{available_product_names} ; familles disponibles (product_family) : "
+                f"{available_product_families}."
+            )
+        for alert in matches:
+            rule_name_key = alert.name.strip().casefold()
+            display_name_key = alert.display_name.strip().casefold()
+            if rule_name_key in excluded or display_name_key in excluded:
+                continue
+            rule_id = alert.preconfigured_rule_id.strip()
+            if rule_id:
+                selected_ids.add(rule_id)
+
+    for explicit_id in explicit_ids:
+        clean_id = explicit_id.strip()
+        if clean_id:
+            selected_ids.add(clean_id)
+
+    return sorted(selected_ids)
+
+
+def _resolve_loki_source_url(
+    sources_result: scaleway.observability.GetSourcesResult,
+    *,
+    expected_name: str,
+    region: str,
+) -> str:
+    """Résout et valide (anti-SSRF) l'URL de base de la source Loki Cockpit."""
+    matches = [
+        source
+        for source in (sources_result.sources or [])
+        if source.name == expected_name and source.type == "logs"
+    ]
+    if not matches:
+        available = sorted(
+            f"{source.name} ({source.type})" for source in (sources_result.sources or [])
+        )
+        raise ValueError(
+            f"Source Cockpit Loki {expected_name!r} introuvable dans la région {region!r} "
+            f"(sources disponibles : {available})."
+        )
+
+    raw_url = matches[0].url
+    return validate_cockpit_endpoint_url(raw_url, region, field_name="loki_source_url")
+
+
+def build_observability_stack(
+    ctx: InfraContext,
+    cfg: ObservabilityStackConfig,
+    base_output: pulumi.Output[BaseStackOutput],
+    *,
+    scw_secret_key: str | None = None,
+    dashboards_dir: Path | None = None,
+    alerts_dir: Path | None = None,
+) -> ObservabilityStackResources:
+    """Construit la stack Layer 1C `observability` (`env=shared`) et exporte `stack_data`."""
+    validate_observability_config(ctx, cfg)
+    project_id = ctx.require_project_id()
+    resolved_scw_secret_key = resolve_scw_secret_key(scw_secret_key)
+
+    effective_dashboards_dir = _DEFAULT_DASHBOARDS_DIR if dashboards_dir is None else dashboards_dir
+    effective_alerts_dir = _DEFAULT_ALERTS_DIR if alerts_dir is None else alerts_dir
+
+    loaded_dashboards = load_dashboards(effective_dashboards_dir)
+    loaded_rule_groups = load_alert_rule_groups(effective_alerts_dir)
+
+    cockpit_grafana_url = base_output.apply(
+        lambda out: _resolve_base_https_url(out, "cockpit_grafana_url")
+    )
+    cockpit_loki_push_url = base_output.apply(
+        lambda out: _resolve_base_https_url(out, "cockpit_loki_url")
+    )
+
+    # 1. Provider Grafana (Scaleway IAM SSO — zéro user/password, en-tête X-Auth-Token secret)
+    grafana_provider = grafana.Provider(
+        ctx.resource_name("grafana-provider"),
+        url=cockpit_grafana_url,
+        auth="anonymous",
+        http_headers=pulumi.Output.secret({"X-Auth-Token": resolved_scw_secret_key}),
+        store_dashboard_sha256=True,
+        retries=3,
+        retry_wait=2,
+    )
+
+    # 2. Résolution dynamique de l'UID Grafana de la datasource Loki (zéro UUID hardcodé dans Git)
+    loki_datasource = grafana.oss.get_data_source_output(
+        name=cfg.loki_source_name,
+        opts=pulumi.InvokeOutputOptions(provider=grafana_provider),
+    )
+    loki_datasource_uid = loki_datasource.uid.apply(
+        lambda uid: _resolve_grafana_datasource_uid(uid, source_name=cfg.loki_source_name)
+    )
+
+    # 3. Dossier Grafana & Dashboards JSON versionnés (triés alphabétiquement, protect=False)
+    grafana_folder = grafana.oss.Folder(
+        ctx.resource_name("grafana-folder"),
+        title=cfg.grafana_folder_title,
+        uid=cfg.grafana_folder_uid,
+        opts=ctx.protect_options(
+            protect=False,
+            opts=pulumi.ResourceOptions(provider=grafana_provider),
+        ),
+    )
+
+    dashboards: list[grafana.oss.Dashboard] = []
+    for loaded_dashboard in loaded_dashboards:
+        rendered_json = loki_datasource_uid.apply(
+            lambda ds_uid, d=loaded_dashboard: render_dashboard_json(d, ds_uid)
+        )
+        dashboard_resource = grafana.oss.Dashboard(
+            f"dashboard-{loaded_dashboard.uid}",
+            config_json=rendered_json,
+            folder=grafana_folder.uid,
+            overwrite=True,
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(
+                    provider=grafana_provider,
+                    depends_on=[grafana_folder],
+                ),
+            ),
+        )
+        dashboards.append(dashboard_resource)
+
+    # 4. AlertManager Scaleway Cockpit (100 % Webhook, zéro email) + alertes préconfigurées
+    preconfigured_alerts = scaleway.observability.get_preconfigured_alert_output(
+        project_id=project_id,
+        region=ctx.region,
+    )
+    selected_alert_ids = preconfigured_alerts.alerts.apply(
+        lambda alerts: select_preconfigured_alert_ids(
+            alerts,
+            products=cfg.preconfigured_alert_products,
+            explicit_ids=cfg.preconfigured_alert_ids,
+            exclude_names=cfg.preconfigured_alert_exclude_names,
+        )
+    )
+
+    alert_manager = scaleway.observability.AlertManager(
+        ctx.resource_name("alert-manager"),
+        project_id=project_id,
+        region=ctx.region,
+        preconfigured_alert_ids=selected_alert_ids,
+        contact_points=[],
+        opts=ctx.protect_options(protect=False),
+    )
+
+    # 5. Token Cockpit dédié (moindre privilège : setup_logs_rules + setup_alerts uniquement)
+    cockpit_rules_token = scaleway.observability.Token(
+        ctx.resource_name("cockpit-rules"),
+        name=ctx.resource_name("cockpit-rules"),
+        project_id=project_id,
+        region=ctx.region,
+        scopes=scaleway.observability.TokenScopesArgs(
+            write_logs=False,
+            query_logs=False,
+            write_metrics=False,
+            query_metrics=False,
+            write_traces=False,
+            query_traces=False,
+            setup_logs_rules=True,
+            setup_metrics_rules=False,
+            setup_alerts=True,
+        ),
+        opts=ctx.protect_options(protect=False),
+    )
+
+    # 6. Configuration Webhook déclarative Alertmanager (conditionnelle au secret webhook_url)
+    alertmanager_webhook: CockpitAlertmanagerConfig | None = None
+    if cfg.webhook_url is not None:
+        validated_webhook_url = pulumi.Output.secret(cfg.webhook_url.apply(validate_webhook_url))
+        alertmanager_webhook = CockpitAlertmanagerConfig(
+            ctx.resource_name("alertmanager-webhook"),
+            alert_manager_url=alert_manager.alert_manager_url,
+            region=ctx.region,
+            token=cockpit_rules_token.secret_key,
+            webhook_url=validated_webhook_url,
+            webhook_type=cfg.webhook_type,
+            send_resolved=cfg.webhook_send_resolved,
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(depends_on=[alert_manager, cockpit_rules_token]),
+            ),
+        )
+    else:
+        pulumi.log.info(
+            "observability:webhook_url non configuré — AlertManager est activé sans receiver "
+            "webhook (0 email). Pour activer les notifications webhook, exécutez : "
+            "pulumi -C stacks/observability config set --stack shared --secret "
+            'observability:webhook_url "https://..."'
+        )
+
+    # 7. Résolution de la source Loki Cockpit + déploiement des groupes de règles Loki Ruler
+    loki_sources = scaleway.observability.get_sources_output(
+        project_id=project_id,
+        region=ctx.region,
+        name=cfg.loki_source_name,
+        type="logs",
+    )
+    loki_ruler_url = loki_sources.apply(
+        lambda result: _resolve_loki_source_url(
+            result,
+            expected_name=cfg.loki_source_name,
+            region=ctx.region,
+        )
+    )
+
+    rule_groups: list[CockpitRuleGroup] = []
+    for loaded_group in loaded_rule_groups:
+        rule_group_resource = CockpitRuleGroup(
+            f"loki-rule-group-{loaded_group.name}",
+            ruler_base_url=loki_ruler_url,
+            region=ctx.region,
+            namespace=cfg.rule_namespace,
+            group_name=loaded_group.name,
+            canonical_yaml=loaded_group.canonical_yaml,
+            token=cockpit_rules_token.secret_key,
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(depends_on=[alert_manager, cockpit_rules_token]),
+            ),
+        )
+        rule_groups.append(rule_group_resource)
+
+    # 8. Export du contrat strictement non sensible `ObservabilityStackOutput`
+    dashboard_uids_output: pulumi.Input[list[str]] = (
+        pulumi.Output.all(*[dash.uid for dash in dashboards]).apply(lambda uids: list(uids))
+        if dashboards
+        else []
+    )
+    alert_manager_enabled_output = pulumi.Output.all(
+        alert_manager.id,
+        cockpit_loki_push_url,
+        loki_ruler_url,
+    ).apply(lambda _: True)
+
+    stack_data: dict[str, Any] = {
+        "grafana_url": cockpit_grafana_url,
+        "grafana_folder_uid": grafana_folder.uid,
+        "dashboard_uids": dashboard_uids_output,
+        "alert_manager_enabled": alert_manager_enabled_output,
+        "alert_manager_webhook_configured": alertmanager_webhook is not None,
+    }
+    if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
+        raise RuntimeError(
+            "Contrat ObservabilityStackOutput rompu : "
+            f"attendu={sorted(_EXPECTED_OUTPUT_KEYS)}, obtenu={sorted(stack_data)}"
+        )
+
+    export_stack_data(stack_data)
+
+    return {
+        "grafana_provider": grafana_provider,
+        "grafana_folder": grafana_folder,
+        "dashboards": dashboards,
+        "alert_manager": alert_manager,
+        "cockpit_rules_token": cockpit_rules_token,
+        "alertmanager_webhook": alertmanager_webhook,
+        "rule_groups": rule_groups,
+        "stack_data": stack_data,
+    }
+
+
+if __name__ == "__main__":
+    _ctx = InfraContext.from_pulumi()
+    _cfg = load_observability_config(pulumi.Config())
+    build_observability_stack(
+        _ctx,
+        _cfg,
+        get_base_stack_output(_cfg.base_env),
+    )

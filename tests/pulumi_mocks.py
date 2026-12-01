@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
@@ -43,7 +45,8 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
 
     Supporte nativement :
     - `pulumi:pulumi:StackReference` (`stack_data` et `stack_secrets` avec `secretOutputNames`)
-    - Synthèse d'attributs réalistes pour Scaleway, Kubernetes, PostgreSQL, Grafana et Random
+    - Synthèse d'attributs réalistes pour Scaleway, Kubernetes, PostgreSQL, Grafana, Random
+      et ressources dynamiques `pulumi-python:dynamic:Resource`
     - Surcharges ciblées via `resource_handlers` et `call_handlers`
     """
 
@@ -120,6 +123,134 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 "customTracesRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
                 "productLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
                 "productMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
+            }, []
+        if args.token == "scaleway:observability/getSources:getSources":
+            region = str(args.args.get("region") or "fr-par")
+            project_id = str(args.args.get("projectId") or "mock-project-id")
+            name = str(args.args.get("name") or "logs-documentia-shared")
+            source_type = str(args.args.get("type") or "logs")
+            source_url = f"https://{project_id}.{source_type}.cockpit.{region}.scw.cloud"
+            return {
+                "id": f"{region}/sources",
+                "region": region,
+                "projectId": project_id,
+                "name": name,
+                "type": source_type,
+                "sources": [
+                    {
+                        "id": f"{region}/src-{name}-id",
+                        "name": name,
+                        "type": source_type,
+                        "origin": "custom",
+                        "projectId": project_id,
+                        "region": region,
+                        "retentionDays": 30,
+                        "synchronizedWithGrafana": True,
+                        "url": source_url,
+                        "pushUrl": f"{source_url}/loki/api/v1/push",
+                        "srn": f"scw:cockpit:{region}:project:{project_id}:source:{name}",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "updatedAt": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            }, []
+        if args.token == "scaleway:observability/getPreconfiguredAlert:getPreconfiguredAlert":
+            region = str(args.args.get("region") or "fr-par")
+            project_id = str(args.args.get("projectId") or "mock-project-id")
+            return {
+                "id": f"{region}/preconfigured-alerts",
+                "region": region,
+                "projectId": project_id,
+                "alerts": [
+                    {
+                        "preconfiguredRuleId": "rule-k8s-node-cpu",
+                        "name": "K8sNodeHighCPU",
+                        "displayName": "Kubernetes Node High CPU",
+                        "displayDescription": "Kubernetes node CPU above 90%",
+                        "productName": "Kubernetes",
+                        "productFamily": "Containers",
+                        "rule": "avg(node_cpu) > 0.9",
+                        "duration": "5m",
+                        "ruleStatus": "disabled",
+                        "state": "inactive",
+                        "dataSourceId": f"{region}/metrics-scw",
+                        "annotations": {"severity": "warning"},
+                    },
+                    {
+                        "preconfiguredRuleId": "rule-pg-disk-full",
+                        "name": "PostgreSQLDiskUsageHigh",
+                        "displayName": "PostgreSQL Disk Usage High",
+                        "displayDescription": "PostgreSQL disk usage above 85%",
+                        "productName": "PostgreSQL",
+                        "productFamily": "Managed Databases",
+                        "rule": "rdb_disk_usage > 0.85",
+                        "duration": "5m",
+                        "ruleStatus": "disabled",
+                        "state": "inactive",
+                        "dataSourceId": f"{region}/metrics-scw",
+                        "annotations": {"severity": "critical"},
+                    },
+                    {
+                        "preconfiguredRuleId": "rule-redis-mem-high",
+                        "name": "RedisMemoryUsageHigh",
+                        "displayName": "Redis Memory Usage High",
+                        "displayDescription": "Redis memory usage above 85%",
+                        "productName": "Redis",
+                        "productFamily": "Managed Databases",
+                        "rule": "redis_memory_usage > 0.85",
+                        "duration": "5m",
+                        "ruleStatus": "disabled",
+                        "state": "inactive",
+                        "dataSourceId": f"{region}/metrics-scw",
+                        "annotations": {"severity": "warning"},
+                    },
+                    {
+                        "preconfiguredRuleId": "rule-lb-5xx",
+                        "name": "LoadBalancerHigh5xx",
+                        "displayName": "Load Balancer High 5xx",
+                        "displayDescription": "Load Balancer 5xx rate elevated",
+                        "productName": "Load Balancer",
+                        "productFamily": "Network",
+                        "rule": "lb_http_5xx_rate > 0.05",
+                        "duration": "5m",
+                        "ruleStatus": "disabled",
+                        "state": "inactive",
+                        "dataSourceId": f"{region}/metrics-scw",
+                        "annotations": {"severity": "critical"},
+                    },
+                    {
+                        "preconfiguredRuleId": "rule-instance-cpu",
+                        "name": "InstanceHighCPU",
+                        "displayName": "Instance High CPU",
+                        "displayDescription": "Instance CPU usage above 95%",
+                        "productName": "Instance",
+                        "productFamily": "Compute",
+                        "rule": "instance_cpu > 0.95",
+                        "duration": "10m",
+                        "ruleStatus": "disabled",
+                        "state": "inactive",
+                        "dataSourceId": f"{region}/metrics-scw",
+                        "annotations": {"severity": "warning"},
+                    },
+                ],
+            }, []
+        if args.token == "grafana:oss/getDataSource:getDataSource":
+            name = str(args.args.get("name") or "logs-documentia-shared")
+            uid = str(args.args.get("uid") or f"mock-ds-uid-{name}")
+            return {
+                "id": f"1:{uid}",
+                "name": name,
+                "uid": uid,
+                "type": "loki",
+                "url": "https://logs.cockpit.fr-par.scw.cloud",
+                "accessMode": "proxy",
+                "basicAuthEnabled": False,
+                "basicAuthUsername": "",
+                "databaseName": "",
+                "isDefault": False,
+                "jsonDataEncoded": "{}",
+                "orgId": "1",
+                "username": "",
             }, []
         if args.token == "scaleway:registry/getImage:getImage":
             region = str(args.args.get("region") or "fr-par")
@@ -232,6 +363,18 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             region = str(state.get("region", "fr-par"))
             resource_id = f"{region}/{args.name}-id"
             state.setdefault("secretKey", f"mock-cockpit-token-{args.name}")
+        elif args.typ == "scaleway:observability/alertManager:AlertManager":
+            region = str(state.get("region", "fr-par"))
+            project_id = str(state.get("projectId") or "mock-project-id")
+            resource_id = f"{region}/{project_id}"
+            state.setdefault(
+                "alertManagerUrl",
+                f"https://{project_id}.alertmanager.cockpit.{region}.scw.cloud",
+            )
+            state.setdefault(
+                "srn",
+                f"scw:cockpit:{region}:project:{project_id}:alert-manager",
+            )
         elif args.typ == "scaleway:network/publicGatewayIp:PublicGatewayIp":
             zone = str(state.get("zone", "fr-par-1"))
             resource_id = f"{zone}/{args.name}-id"
@@ -292,9 +435,45 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             state.setdefault("status", {})
         elif args.typ.startswith("postgresql:"):
             state.setdefault("name", args.name)
+        elif args.typ == "grafana:oss/folder:Folder":
+            uid = str(state.get("uid") or f"uid-{args.name}")
+            state["uid"] = uid
+            state.setdefault("url", f"https://grafana.mock.local/dashboards/f/{uid}")
+            resource_id = f"1:{uid}"
+        elif args.typ == "grafana:oss/dashboard:Dashboard":
+            uid = f"uid-{args.name}"
+            raw_json = state.get("configJson")
+            if isinstance(raw_json, str):
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("uid"), str):
+                        uid = parsed["uid"]
+                except json.JSONDecodeError:
+                    pass
+            state["uid"] = uid
+            state.setdefault("dashboardId", 1)
+            state.setdefault("version", 1)
+            state.setdefault("url", f"https://grafana.mock.local/d/{uid}")
+            resource_id = f"1:{uid}"
         elif args.typ.startswith("grafana:"):
             state.setdefault("uid", f"uid-{args.name}")
             state.setdefault("url", f"https://grafana.mock.local/d/uid-{args.name}")
+        elif args.typ == "pulumi-python:dynamic:Resource":
+            state.pop("__provider", None)
+            state.pop("webhook_url", None)
+            region = str(state.get("region") or "fr-par")
+            if "alert_manager_url" in state:
+                payload = f"{state.get('webhook_type', 'slack')}:{state.get('send_resolved', True)}"
+                digest = hashlib.sha256(payload.encode()).hexdigest()
+                state["config_sha256"] = digest
+                resource_id = f"alertmanager-config:{region}:{digest[:12]}"
+            elif "canonical_yaml" in state:
+                canonical = str(state.get("canonical_yaml") or "")
+                digest = hashlib.sha256(canonical.strip().encode("utf-8")).hexdigest()
+                state["content_sha256"] = digest
+                namespace = str(state.get("namespace") or "document-ia")
+                group_name = str(state.get("group_name") or args.name)
+                resource_id = f"loki-rule-group:{region}:{namespace}/{group_name}"
 
         return resource_id, state
 

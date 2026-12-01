@@ -1,0 +1,13 @@
+config:
+  observability:base_env: "shared"
+  observability:grafana_folder_title: "Document IA"
+  observability:grafana_folder_uid: "document-ia"
+  observability:loki_source_name: "logs-documentia-shared"
+  observability:rule_namespace: "document-ia"
+  observability:preconfigured_alert_products:
+    - "Kubernetes"
+    - "PostgreSQL"
+    - "Redis"
+    - "Load Balancer"
+  observability:webhook_type: "slack"
+  observability:webhook_send_resolved: "true"
