@@ -12,6 +12,10 @@ from infra_lib.stack_output import STACK_DATA_KEY, STACK_SECRETS_KEY
 ResourceHandler = Callable[[pulumi.runtime.MockResourceArgs], tuple[str, dict[str, Any]]]
 CallHandler = Callable[[pulumi.runtime.MockCallArgs], dict[str, Any]]
 
+DEFAULT_MOCK_REGISTRY_DIGEST = (
+    "sha256:a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class RecordedResource:
@@ -117,6 +121,44 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 "productLogsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
                 "productMetricsRetentions": [{"minDays": 1, "maxDays": 365, "defaultDays": 30}],
             }, []
+        if args.token == "scaleway:registry/getImage:getImage":
+            region = str(args.args.get("region") or "fr-par")
+            name = str(args.args.get("name") or "metabase")
+            namespace_id = str(args.args.get("namespaceId") or f"{region}/mock-ns-id")
+            project_id = str(args.args.get("projectId") or "mock-project-id")
+            image_id = f"{region}/img-{name}-id"
+            return {
+                "id": image_id,
+                "imageId": image_id,
+                "name": name,
+                "namespaceId": namespace_id,
+                "organizationId": "mock-org-id",
+                "projectId": project_id,
+                "region": region,
+                "size": 104857600,
+                "tags": ["v0.54.5"],
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "visibility": "private",
+            }, []
+        if args.token == "scaleway:registry/getImageTag:getImageTag":
+            region = str(args.args.get("region") or "fr-par")
+            image_id = str(args.args.get("imageId") or f"{region}/img-metabase-id")
+            tag_name = str(args.args.get("name") or "v0.54.5")
+            project_id = str(args.args.get("projectId") or "mock-project-id")
+            tag_id = f"{region}/tag-{tag_name}-id"
+            return {
+                "id": tag_id,
+                "tagId": tag_id,
+                "imageId": image_id,
+                "name": tag_name,
+                "digest": DEFAULT_MOCK_REGISTRY_DIGEST,
+                "status": "ready",
+                "organizationId": "mock-org-id",
+                "projectId": project_id,
+                "region": region,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+            }, []
         return dict(args.args), []
 
     def resources_by_type(self, type_token: str) -> list[RecordedResource]:
@@ -203,6 +245,37 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             namespace_name = str(state.get("name", args.name))
             resource_id = f"{region}/{args.name}-id"
             state.setdefault("endpoint", f"rg.{region}.scw.cloud/{namespace_name}")
+        elif args.typ == "scaleway:databases/instance:Instance":
+            region = str(state.get("region", "fr-par"))
+            resource_id = f"{region}/{args.name}-id"
+            raw_pn = state.get("privateNetwork")
+            private_net: dict[str, Any] = dict(raw_pn) if isinstance(raw_pn, dict) else {}
+            private_net.setdefault("pnId", f"{region}/pn-analytics-id")
+            private_net.setdefault("enableIpam", True)
+            private_net.setdefault("ip", "172.16.0.10")
+            private_net.setdefault("port", 5432)
+            private_net.setdefault("hostname", "pg-analytics.internal")
+            private_net.setdefault("endpointId", f"{region}/ep-{args.name}")
+            private_net.setdefault("name", f"pn-{args.name}")
+            private_net.setdefault("zone", f"{region}-1")
+            state["privateNetwork"] = private_net
+        elif args.typ == "scaleway:containers/namespace:Namespace":
+            region = str(state.get("region", "fr-par"))
+            namespace_name = str(state.get("name", args.name))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("registryEndpoint", f"rg.{region}.scw.cloud/{namespace_name}")
+        elif args.typ == "scaleway:containers/container:Container":
+            region = str(state.get("region", "fr-par"))
+            container_name = str(state.get("name", args.name))
+            resource_id = f"{region}/{args.name}-id"
+            domain_name = f"{container_name}.functions.fnc.{region}.scw.cloud"
+            state.setdefault("domainName", domain_name)
+            state.setdefault("publicEndpoint", f"https://{domain_name}")
+        elif args.typ == "scaleway:containers/domain:Domain":
+            region = str(state.get("region", "fr-par"))
+            hostname = str(state.get("hostname", f"{args.name}.example.local"))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("url", f"https://{hostname}")
         elif args.typ == "scaleway:iam/apiKey:ApiKey":
             resource_id = f"mock-access-key-{args.name}"
             state.setdefault("accessKey", resource_id)

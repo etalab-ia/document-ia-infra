@@ -19,6 +19,7 @@ secrets.json
 .pulumi/
 .scw/
 .aws/
+.ssh/
 
 # =============================================================================
 # Python / uv / tooling caches

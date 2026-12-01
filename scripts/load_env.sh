@@ -4,11 +4,12 @@
 # =============================================================================
 # Objectifs :
 #   1. Ne jamais lire ni modifier ~/.pulumi, ~/.config/scw, ~/.aws, ~/.kube,
-#      ~/.config/helm, ~/.pgpass, ~/.psql_history ou ~/.rediscli_history
+#      ~/.config/helm, ~/.pgpass, ~/.psql_history, ~/.rediscli_history ou ~/.ssh
 #   2. Ne stocker aucun secret ni identifiant interne (Project ID, nom de bucket) dans Git
 #   3. Utiliser la clé API IAM personnelle du développeur (traçabilité Grafana/Audit Trail)
 #   4. Charger PULUMI_STATE_BUCKET & PULUMI_CONFIG_PASSPHRASE depuis Scaleway Secret Manager
 #   5. Configurer le backend Pulumi S3 sur Scaleway Object Storage avec profil éphémère
+#   6. Gérer une clé SSH Ed25519 dédiée au projet (.ssh/id_ed25519_docia_bastion) pour le Bastion
 #
 # NOTE : ce fichier est SOURCÉ dans un shell interactif -> ne jamais appeler `exit` ni `set -e`.
 
@@ -184,6 +185,111 @@ _docia_load_env() {
   fi
 
   # ---------------------------------------------------------------------------
+  # 4. Gestion dédiée et isolée de la clé SSH Bastion (hors ~/.ssh)
+  # ---------------------------------------------------------------------------
+  local ssh_dir="$project_root/.ssh"
+  local ssh_key_file="$ssh_dir/id_ed25519_docia_bastion"
+  unset DOCIA_BASTION_SSH_KEY
+
+  if [ -L "$ssh_dir" ] || [ -L "$ssh_key_file" ]; then
+    echo "⚠️  Lien symbolique refusé pour la clé SSH projet (.ssh/id_ed25519_docia_bastion)." >&2
+  elif [ -f "$ssh_key_file" ]; then
+    local ssh_dir_perms=""
+    if stat -f "%Lp" "$ssh_dir" >/dev/null 2>&1; then
+      ssh_dir_perms="$(stat -f "%Lp" "$ssh_dir")"
+    elif stat -c "%a" "$ssh_dir" >/dev/null 2>&1; then
+      ssh_dir_perms="$(stat -c "%a" "$ssh_dir")"
+    fi
+    if [ -n "$ssh_dir_perms" ] && [ "$ssh_dir_perms" != "700" ]; then
+      echo "⚠️  Permissions trop larges sur .ssh ($ssh_dir_perms) -> application de chmod 700."
+      chmod 700 "$ssh_dir"
+    fi
+
+    local ssh_key_perms=""
+    if stat -f "%Lp" "$ssh_key_file" >/dev/null 2>&1; then
+      ssh_key_perms="$(stat -f "%Lp" "$ssh_key_file")"
+    elif stat -c "%a" "$ssh_key_file" >/dev/null 2>&1; then
+      ssh_key_perms="$(stat -c "%a" "$ssh_key_file")"
+    fi
+    if [ -n "$ssh_key_perms" ] && [ "$ssh_key_perms" != "600" ]; then
+      echo "⚠️  Permissions trop larges sur .ssh/id_ed25519_docia_bastion ($ssh_key_perms) -> application de chmod 600."
+      chmod 600 "$ssh_key_file"
+    fi
+
+    export DOCIA_BASTION_SSH_KEY="$ssh_key_file"
+  elif [ "${INFRA_SKIP_VAULT:-0}" != "1" ] && [ -t 0 ] && command -v ssh-keygen >/dev/null 2>&1; then
+    local create_ssh_choice=""
+    echo ""
+    read -r -p "🔐 Créer une clé SSH dédiée Document IA (.ssh/id_ed25519_docia_bastion) pour le Bastion Scaleway ? [O/n] : " create_ssh_choice
+    if [ -z "$create_ssh_choice" ] || [[ "$create_ssh_choice" =~ ^[OoYy]$ ]]; then
+      (
+        umask 077
+        mkdir -p "$ssh_dir"
+        chmod 700 "$ssh_dir"
+      )
+      if ssh-keygen -t ed25519 -f "$ssh_key_file" -C "document-ia-infra-${USER:-dev}"; then
+        chmod 600 "$ssh_key_file"
+        if [ -f "${ssh_key_file}.pub" ]; then
+          chmod 644 "${ssh_key_file}.pub"
+        fi
+        export DOCIA_BASTION_SSH_KEY="$ssh_key_file"
+        echo ""
+        echo "✅ Clé SSH dédiée créée : .ssh/id_ed25519_docia_bastion (isolée de ~/.ssh, ignorée par Git)."
+        echo ""
+        echo "📋 Clé publique à ajouter dans le projet Scaleway DocumentIA :"
+        echo "--------------------------------------------------------------------------------"
+        cat "${ssh_key_file}.pub"
+        echo "--------------------------------------------------------------------------------"
+        echo ""
+        echo "📖 Étapes pour autoriser cette clé sur le Bastion Scaleway :"
+        echo "   Option 1 — Console Scaleway (recommandé) :"
+        echo "     1. Ouvrir la Console Scaleway et sélectionner le projet 'DocumentIA'"
+        echo "     2. Aller dans : IAM & API Keys → SSH Keys → Add SSH Key"
+        echo "     3. Nommer la clé (ex: docia-bastion-${USER:-dev}) et coller la clé publique ci-dessus"
+        echo "     4. Cliquer sur 'Add SSH key' (la synchronisation vers le Bastion est automatique)"
+        echo ""
+        echo "   Option 2 — CLI Scaleway (si vos droits IAM le permettent) :"
+        echo "     scw iam ssh-key create name=\"docia-bastion-${USER:-dev}\" public-key=\"\$(cat .ssh/id_ed25519_docia_bastion.pub)\" project-id=\"\$SCW_DEFAULT_PROJECT_ID\""
+        echo ""
+      else
+        echo "⚠️  Création de la clé SSH annulée ou en échec." >&2
+      fi
+    fi
+  fi
+
+  # Chargement automatique dans ssh-agent si la clé est protégée par passphrase
+  if [ -n "${DOCIA_BASTION_SSH_KEY:-}" ] && [ -f "$DOCIA_BASTION_SSH_KEY" ] && [ -t 0 ] && command -v ssh-add >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
+    if ! ssh-keygen -y -P "" -f "$DOCIA_BASTION_SSH_KEY" >/dev/null 2>&1; then
+      local agent_keys=""
+      local agent_rc=0
+      if [ -z "${SSH_AUTH_SOCK:-}" ]; then
+        agent_rc=2
+      else
+        agent_keys="$(ssh-add -l 2>/dev/null)" || agent_rc=$?
+      fi
+      if [ "$agent_rc" -eq 2 ]; then
+        echo "⚠️  Clé SSH protégée par passphrase mais aucun ssh-agent actif (SSH_AUTH_SOCK indisponible)." >&2
+        echo "   → Démarrez un agent puis chargez la clé : ssh-add .ssh/id_ed25519_docia_bastion" >&2
+      else
+        local key_fp=""
+        local fp_target="$DOCIA_BASTION_SSH_KEY"
+        if [ -f "${DOCIA_BASTION_SSH_KEY}.pub" ]; then
+          fp_target="${DOCIA_BASTION_SSH_KEY}.pub"
+        fi
+        key_fp="$(ssh-keygen -lf "$fp_target" 2>/dev/null | awk '{print $2}')"
+        if [ -n "$key_fp" ] && ! printf '%s\n' "$agent_keys" | grep -Fq "$key_fp"; then
+          echo "🔓 Chargement de la clé SSH projet dans ssh-agent..."
+          if [ "$(uname -s)" = "Darwin" ]; then
+            ssh-add --apple-use-keychain "$DOCIA_BASTION_SSH_KEY" 2>/dev/null || ssh-add "$DOCIA_BASTION_SSH_KEY" || true
+          else
+            ssh-add "$DOCIA_BASTION_SSH_KEY" || true
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  # ---------------------------------------------------------------------------
   # 5. Profil S3 éphémère pour Object Storage Scaleway (hors ~/.aws)
   # ---------------------------------------------------------------------------
   if [ -n "${SCW_ACCESS_KEY:-}" ] && [ -n "${SCW_SECRET_KEY:-}" ]; then
@@ -291,6 +397,9 @@ for k, v in kv.items():
   echo "✅ Environnement Document IA Infra prêt :"
   echo "   • Python  : $(python3 --version 2>&1) (venv: .venv)"
   echo "   • Pulumi  : $(pulumi version 2>&1) (PULUMI_HOME=.pulumi)"
+  if [ -n "${DOCIA_BASTION_SSH_KEY:-}" ]; then
+    echo "   • SSH     : .ssh/id_ed25519_docia_bastion (Bastion Scaleway)"
+  fi
   if [ -n "${PULUMI_STATE_BUCKET:-}" ]; then
     echo "   • Backend : Scaleway Object Storage (${SCW_DEFAULT_REGION}, profil éphémère)"
   fi

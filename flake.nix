@@ -41,6 +41,7 @@
               direnv
               gitleaks
               pre-commit
+              skopeo
             ];
 
             shellHook = ''

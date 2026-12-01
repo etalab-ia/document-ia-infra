@@ -118,17 +118,18 @@ sequenceDiagram
 
 ### ADR-006: Multi-Stack Layout & Shared Typed Library (`lib/infra_lib`)
 
-* **Decision**: Organize infrastructure into **7 layered, independent Pulumi projects** under `stacks/<name>/` sharing a common editable Python package `lib/infra_lib/`:
+* **Decision**: Organize infrastructure into **8 layered, independent Pulumi projects** under `stacks/<name>/` sharing a common editable Python package `lib/infra_lib/`:
   * **Layer 0 — `stacks/base` (`env=shared`)**: Project-wide shared foundation unique to Scaleway project `DocumentIA`: **Shared Regional VPC** (Scaleway VPC v2 native routing enabled by default, `enable_transitivity=False`, `protect=True`), Scaleway Cockpit log datasource (`scaleway.observability.get_grafana_output` + `scaleway.observability.get_config_output` + `scaleway.observability.Source(type="logs")`, `protect=True`), and shared private Container Registry (`is_public=False`, `protect=True`). Zero `scaleway.iam.*` / `scaleway.secrets.*` resources are provisioned in `stacks/base` (under DINUM organization governance, the CI push IAM Application `ci-registry-documentia-shared` is pre-created out-of-band by the DINUM organization administrator).
   * **Layer 1A — `stacks/network` (per network boundary)**: Isolated `PrivateNetwork` (dedicated non-overlapping CIDR inside the shared VPC), Public Gateway (NAT + static egress IP + SSH Bastion), Reserved Ingress Load Balancer IP, and scoped Cockpit logging token.
-  * **Layer 1B — `stacks/analytics` (`env=shared`)**: Dedicated `pn-analytics` Private Network (`analytics-pn-documentia-shared`, `172.16.0.0/24`) inside the shared VPC, **100 % private** Shared Analytics PostgreSQL RDB (`enable_ipam=True`, zero public IP), **IPv4 + IPv6 VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, dynamically pinned to `<analytics_db_ip>/32:5432` with return ports `32768-65535`), schema-scoped roles/grants via `pulumi-postgresql`, and **Metabase** hosted as a **Scaleway Serverless Container** (`min_scale=1`, attached to `pn-analytics`) with managed TLS custom domain.
+  * **Layer 1B-1 — `stacks/analytics` (`env=shared`, 100 % Scaleway, zero SSH)**: Dedicated `pn-analytics` Private Network (`pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")`, `172.16.0.0/24`) inside the shared VPC, **100 % private** Shared Analytics PostgreSQL 16 RDB (`pg-analytics-documentia-shared`, `enable_ipam=True`, `sbs_5k`, zero public IP, database `docia_analytics`), and **IPv4 + IPv6 VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, dynamically pinned to `<analytics_db_ip>/32:5432` with return ports `32768-65535`).
+  * **Layer 1B-2 — `stacks/postgres_analytics` (`env=shared`, via `scripts/with_analytics_tunnel.sh`)**: SQL schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, plus `public`) and least-privilege RBAC (`docia_<env>_analytics`, `dbt`, `metabase` with `postgresql.GrantRole` for PG 16) via `pulumi-postgresql`, and **Metabase** hosted as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `https_connections_only=True`, attached to `pn-analytics`) with optional managed TLS custom domain (falling back to the native Scaleway HTTPS `public_endpoint`).
   * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`), `scaleway.observability.AlertManager` (preconfigured infra alerts + contact points), and versioned custom Loki/Mimir alerting rules.
   * **Layer 2 — `stacks/data` (always per environment: `staging`, `sandbox`, `prod`)**: Dedicated S3 Documents bucket (7-day lifecycle + policy-less IAM App + S3 Bucket Policy), Main PostgreSQL RDB (private only), and Managed Redis 7+ (`noeviction`, private only), exporting non-sensitive coordinates in `stack_data` and generated credentials in encrypted `stack_secrets`.
   * **Layer 3 — `stacks/cluster` (per Kubernetes cluster)**: Scaleway Kapsule cluster (`cni="cilium"`), private Node Pools (`api-system`, `workers`), **Traefik** bound to the reserved LB IP via Scaleway CCM (TCP L4 + Proxy Protocol v2), **`cert-manager`** (Let's Encrypt HTTP-01), KEDA Operator, and Kubernetes Namespaces.
   * **Layer 4 — `stacks/apps` (always per environment: `staging`, `sandbox`, `prod`)**: Application Kubernetes workloads (`document-ia-api`, `document-ia-worker`, `document-ia-evals` exposed on `console.*`, 3 `CronJob`s including `dbt-transform`, KEDA `ScaledObject`, Cilium `NetworkPolicy`, `Ingress` with automated TLS, and **least-privilege role-scoped `core.v1.Secret`s per workload** built from upstream encrypted `stack_secrets` + external secrets stored via `pulumi config set --secret` in `stacks/apps/Pulumi.<env>.yaml`).
 * **Rationale**:
   * **Strict lifecycle separation**: Decoupling slow-changing cluster infrastructure (`stacks/cluster`) from fast-moving application releases (`stacks/apps`) and separating dashboards/alerts (`stacks/observability`) from critical networking (`stacks/base`) keeps blast radius minimal—tweaking a Grafana panel or alert threshold never touches the shared VPC or ACLs.
-  * **Zero public IP on any database & clean DAG**: Putting the shared VPC in `stacks/base` and the `/32`-pinned IPv4/IPv6 default-deny VPC Network ACLs in `stacks/analytics` (dynamically bound to the IPAM-assigned IP of `pg-analytics-documentia-shared`) preserves a cycle-free DAG, ensures the VPC ACLs are enforced before any `stacks/data`, `stacks/cluster`, or `stacks/apps` stack is deployed, keeps 100 % of analytics replication traffic inside private RFC 1918 networks, and decouples Metabase completely from Kubernetes clusters.
+  * **Zero public IP on any database, zero `--target` bootstrap & clean DAG**: Putting the shared VPC in `stacks/base`, the Scaleway-only Private Network / RDB / `/32`-pinned IPv4+IPv6 default-deny VPC Network ACLs in `stacks/analytics`, and the SQL RBAC + Metabase Serverless Container in `stacks/postgres_analytics` preserves a cycle-free DAG, eliminates two-phase `--target` bootstrap hacks, ensures the VPC ACLs are enforced before any `stacks/data`, `stacks/cluster`, or `stacks/apps` stack is deployed, keeps 100 % of analytics replication traffic inside private RFC 1918 networks, and decouples Metabase completely from Kubernetes clusters.
   * **No Scaleway project-level resource conflicts**: Scaleway Cockpit is unique per Scaleway project and OCI images (~1.5 GiB worker images) should be built once and promoted by immutable digest across environments; placing them in `stacks/base` (`env=shared`) prevents state collisions and image duplication.
   * **Topology flexibility without code duplication**: Separating `network` and `cluster` from `data` and `apps` enables both a **fully symmetric topology** (1 cluster per environment) and a **2-cluster topology** (`non-prod` shared by `staging` + `sandbox`, `prod` dedicated) using the exact same `stacks/data` and `stacks/apps` code (see [ADR-012](#adr-012-environment-isolation-topologies-symmetric-vs-2-cluster-non-prod--prod)).
   * **Consistent naming & tagging in a single Scaleway project**: `InfraContext.resource_name(component, suffix=None)` (`<component>-documentia-<env>` / `<component>-<suffix>-documentia-<env>`) and `InfraContext.default_tags()` prevent resource name collisions across environments inside the shared `DocumentIA` project.
@@ -140,22 +141,25 @@ flowchart TD
     TEST["stacks/test/<br/>(Validation stack)"]
     BASE["Layer 0: stacks/base (env=shared)<br/>Shared VPC (enable_transitivity=False),<br/>Cockpit Log Source, Shared Container Registry"]
     NET["Layer 1A: stacks/network (per topology)<br/>Private Network (isolated CIDR), Public Gateway (NAT/Bastion),<br/>Reserved LB IP, Scoped Cockpit Token"]
-    ANALYTICS["Layer 1B: stacks/analytics (env=shared)<br/>pn-analytics (analytics-pn-documentia-shared), Private PG 16 (enable_ipam=True),<br/>VPC ACL IPv4+IPv6 (DROP, /32), Schemas & Roles (pulumi-postgresql),<br/>Metabase Serverless Container (TLS Custom Domain)"]
+    ANALYTICS["Layer 1B-1: stacks/analytics (env=shared, 0 SSH)<br/>pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k),<br/>docia_analytics DB, VPC ACL IPv4+IPv6 (DROP, /32)"]
+    PG_ANALYTICS["Layer 1B-2: stacks/postgres_analytics (env=shared, SSH tunnel)<br/>Schemas (data_*, dbt_dev, dbt_prod) & RBAC (pulumi-postgresql),<br/>Metabase Serverless Container (https_connections_only=True)"]
     OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager & Custom Loki/Mimir Rules"]
     DATA["Layer 2: stacks/data (per env)<br/>S3 Bucket (7d Lifecycle + IAM App + Bucket Policy),<br/>Main PostgreSQL RDB, Managed Redis 7+ (noeviction)"]
     CLUSTER["Layer 3: stacks/cluster (per topology)<br/>Kapsule Private Cluster (Cilium), Node Pools,<br/>Traefik (LB via CCM) + cert-manager, KEDA, Namespaces"]
     APPS["Layer 4: stacks/apps (per env)<br/>7 Role-Scoped v1.Secrets (Pulumi), NetworkPolicies, API, Worker,<br/>KEDA ScaledObject, Console/Evals (ProConnect), 3 CronJobs,<br/>Ingress (Automated TLS)"]
 
-    LIB --> TEST & BASE & NET & ANALYTICS & OBS & DATA & CLUSTER & APPS
+    LIB --> TEST & BASE & NET & ANALYTICS & PG_ANALYTICS & OBS & DATA & CLUSTER & APPS
     BASE -->|"vpc_id, boundary_subnet_cidrs, cockpit_loki_url"| NET
     BASE -->|"vpc_id, analytics_subnet_cidr, boundary_subnet_cidrs"| ANALYTICS
+    BASE -->|"registry_endpoint"| PG_ANALYTICS
     BASE -->|"cockpit_grafana_url, cockpit_loki_url"| OBS
     BASE -->|"registry_endpoint"| APPS
+    ANALYTICS -->|"analytics_private_network_id, analytics_db_private_host + admin secret"| PG_ANALYTICS
     NET -->|"private_network_id"| DATA
     NET -->|"private_network_id, lb_reserved_ip_id, lb_public_ip"| CLUSTER
     NET -->|"stack_secrets (cockpit_loki_token)"| APPS
-    ANALYTICS -->|"analytics_db_private_host, env_schemas[env]"| DATA
-    ANALYTICS -->|"stack_secrets (env_db_passwords[env])"| APPS
+    PG_ANALYTICS -->|"analytics_db_private_host, env_schemas[env], dbt_schemas"| DATA
+    PG_ANALYTICS -->|"stack_secrets (env_db_passwords[env], dbt_db_password)"| APPS
     DATA -->|"main_db, redis, s3 + stack_secrets (creds)"| APPS
     CLUSTER -->|"namespace, ingress_class, cert_issuer + stack_secrets (kubeconfig)"| APPS
 ```
@@ -169,9 +173,9 @@ flowchart TD
     * `api.<env>.*` (prod: `api.*`) $\rightarrow$ `document-ia-api` (FastAPI REST API).
     * `console.<env>.*` (prod: `console.*`) $\rightarrow$ `document-ia-evals` (Streamlit evaluation console, authenticated via **ProConnect** OIDC).
   * **Native Kubernetes CronJobs & NetworkPolicies**: Replaces custom PaaS schedulers with native Kubernetes `CronJob` resources (`remove-ppi`, `replicate-analytics`, `dbt-transform`) and **Cilium `NetworkPolicy`** rules providing defense-in-depth against SSRF lateral movement and cross-environment isolation.
-  * **Least-Privilege Role-Scoped Kubernetes Secrets in `stacks/apps`**: Rather than mounting a monolithic secret across every pod (or placing plaintext credentials in `Deployment` `env:` specs), `stacks/apps` reads infra-generated credentials from upstream encrypted Pulumi `stack_secrets` outputs (`stacks/data`, `stacks/analytics`, `stacks/network`) and external application secrets from `pulumi config set --secret` (`stacks/apps/Pulumi.<env>.yaml`), then materializes **7 dedicated `core.v1.Secret` objects per workload role** (`docia-api-secret`, `docia-worker-secret`, `docia-evals-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-cron-dbt-secret`, `docia-keda-redis-secret`). Each pod only mounts the exact credentials it requires via `envFrom: secretRef`. *(Migrating to External Secrets Operator remains a non-breaking future evolution if automated secret rotation without `pulumi up` is needed later).*
+  * **Least-Privilege Role-Scoped Kubernetes Secrets in `stacks/apps`**: Rather than mounting a monolithic secret across every pod (or placing plaintext credentials in `Deployment` `env:` specs), `stacks/apps` reads infra-generated credentials from upstream encrypted Pulumi `stack_secrets` outputs (`stacks/data`, `stacks/postgres_analytics`, `stacks/network`) and external application secrets from `pulumi config set --secret` (`stacks/apps/Pulumi.<env>.yaml`), then materializes **7 dedicated `core.v1.Secret` objects per workload role** (`docia-api-secret`, `docia-worker-secret`, `docia-evals-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-cron-dbt-secret`, `docia-keda-redis-secret`). Each pod only mounts the exact credentials it requires via `envFrom: secretRef`. *(Migrating to External Secrets Operator remains a non-breaking future evolution if automated secret rotation without `pulumi up` is needed later).*
 * **Alternatives rejected**:
-  * *Scaleway Serverless Containers for API/Worker*: Cold-start and RAM/disk constraints with the ~418 MiB pre-bundled AI/OCR models (`yolov8m-world.pt`, `ViT-B-32.pt`, `qrdet-s.pt`, `fra.traineddata`) and Redis Streams KEDA worker pooling. *(Note: Serverless Containers ARE an ideal fit for the stateless Metabase BI container—see [ADR-009](#adr-009-shared-private-analytics-postgresql--metabase-serverless-container-stacksanalytics)).*
+  * *Scaleway Serverless Containers for API/Worker*: Cold-start and RAM/disk constraints with the ~418 MiB pre-bundled AI/OCR models (`yolov8m-world.pt`, `ViT-B-32.pt`, `qrdet-s.pt`, `fra.traineddata`) and Redis Streams KEDA worker pooling. *(Note: Serverless Containers ARE an ideal fit for the stateless Metabase BI container—see [ADR-009](#adr-009-shared-private-analytics-postgresql--metabase-serverless-container-stacksanalytics--stackspostgres_analytics)).*
   * *Raw Scaleway Instances (VMs)*: Requires custom tooling for rolling deployments, health probing, cron orchestration, and node auto-scaling.
 
 ### ADR-008: Scaleway Public Gateway (NAT Egress & SSH Bastion) for Private Compute Nodes
@@ -184,21 +188,26 @@ flowchart TD
     1. **Intra-Scaleway regional traffic** (S3 document uploads/downloads, container image pulls, Loki log pushes) is NATed by the Public Gateway while remaining physically on the internal Scaleway `fr-par` backbone.
     2. **External Internet egress** is routed through the static Public Gateway IP to reach **Albert API** (`https://albert.api.etalab.gouv.fr/v1`) for OCR/LLM calls, external document download URLs (`file_url` protected by `SafeAsyncHTTPTransport` anti-SSRF socket pinning), customer **Webhook** endpoints, and **ProConnect** OIDC endpoints.
     3. Having a **static egress IP** allows partner webhook receivers and Albert API to whitelist Document IA's outbound traffic deterministically, while the built-in **managed SSH Bastion** (TCP port-forwarding relay on port `61000`, no shell) enables authenticated operator/CI tunneling (`ssh -N -L ...`) to private VPC databases without exposing public DB endpoints.
-  * **Break-glass security in `prod`**: Because Scaleway's Public Gateway Bastion accepts all SSH keys registered in the shared `DocumentIA` project and defaults to `0.0.0.0/0` if `bastion_allowed_ips` is omitted, **`prod` keeps `bastion_enabled=False` by default** (zero SSH attack surface 99.9% of the time). For emergency production DB debugging, an operator temporarily enables it via Pulumi config (`bastion_enabled=true` + operator/VPN CIDR in `bastion_allowed_ips`), runs `make up stack=network env=prod`, completes the intervention, and disables it immediately afterward. Routine `stacks/analytics` (`pulumi-postgresql`) tunneling uses the non-prod/staging Bastion.
+  * **Break-glass security in `prod`**: Because Scaleway's Public Gateway Bastion accepts all SSH keys registered in the shared `DocumentIA` project and defaults to `0.0.0.0/0` if `bastion_allowed_ips` is omitted, **`prod` keeps `bastion_enabled=False` by default** (zero SSH attack surface 99.9% of the time). For emergency production DB debugging, an operator temporarily enables it via Pulumi config (`bastion_enabled=true` + operator/VPN CIDR in `bastion_allowed_ips`), runs `make up stack=network env=prod`, completes the intervention, and disables it immediately afterward. Routine `stacks/postgres_analytics` (`pulumi-postgresql`) tunneling uses the non-prod/staging Bastion.
 
-### ADR-009: Shared Private Analytics PostgreSQL & Metabase Serverless Container (`stacks/analytics`)
+### ADR-009: Shared Private Analytics PostgreSQL & Metabase Serverless Container (`stacks/analytics` + `stacks/postgres_analytics`)
 
 * **Decision**:
-  1. **100 % Private Multi-Environment Connectivity with IPAM & `/32`-Pinned VPC ACLs (Option R1)**: Place all `PrivateNetwork`s inside a **single shared Regional VPC** (`vpc-documentia-shared`, declared in `stacks/base` with Scaleway **VPC Routing** enabled). In `stacks/analytics`, provision the dedicated `pn-analytics` Private Network (Scaleway resource name `analytics-pn-documentia-shared` via `InfraContext.resource_name("analytics-pn")`, CIDR `172.16.0.0/24`), attach the shared PostgreSQL Analytics RDB (`pg-analytics-documentia-shared`) **exclusively to `pn-analytics`** (zero public IP / empty public ACL) with **`enable_ipam=True`** (mandatory on Scaleway to guarantee cross-PN VPC routing and IPAM/DNS `.internal` registration), read its IPAM-assigned private IP dynamically (`pg_analytics.private_network.ip`, denoted `<analytics_db_ip>` e.g. `172.16.0.x`), and apply both **default-deny VPC Network ACLs** (`scaleway.network.Acl` IPv4 + IPv6, `default_policy="drop"`) on `vpc_id`.
-  2. **Schema-Level RBAC via `pulumi-postgresql`**: Use the **`pulumi-postgresql`** provider to declaratively manage per-environment schemas (`staging`, `sandbox`, `prod`) and least-privilege schema grants (`metabase` RW `public` + RO env schemas; `docia_<env>_analytics` RW strictly on its own `<env>` schema).
-  3. **Decoupled Metabase Hosting on Scaleway Serverless Containers (Option M1)**: Deploy **Metabase** directly inside `stacks/analytics` as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, 2–4 GiB RAM) attached to `pn-analytics`, with a managed TLS Let's Encrypt custom domain (`metabase.document-ia.beta.gouv.fr`).
-  4. **In-VPC `dbt-core` Transformations (Replacing dbt Cloud)**: Run analytics SQL transformations via **`dbt-core` + `dbt-postgres`** as a per-environment Kubernetes `CronJob` (`dbt-transform`, `05:30 UTC` right after `replicate-analytics`, with `concurrencyPolicy: Forbid` and `activeDeadlineSeconds`) in `stacks/apps` rather than external dbt Cloud SaaS. To prevent running against an incomplete replication if `replicate-analytics` overruns 30 minutes, `dbt-transform` executes a startup completion/freshness guard (checking a replication completion watermark/metadata table updated at the end of `replicate-analytics` or running `dbt source freshness`); if freshness fails or is not yet met, the run aborts cleanly and catches up automatically on the next daily run (J+1), with optional future evolution to a single chained sequential Job. *(Note: Kubernetes `CronJob` is chosen over Scaleway Serverless Jobs because Scaleway Serverless Jobs do not yet support Private Network attachments in `pulumiverse-scaleway`, whereas Kapsule pods already have VPC-routed private access to `<analytics_db_ip>/32:5432`.)*
+  1. **Two-Stack Layer 1B Split (Zero `--target` Bootstrap)**: Split Layer 1B into two singleton stacks (`env="shared"` strictly enforced on both):
+     * **Layer 1B-1 — `stacks/analytics` (100 % Scaleway API, zero SSH)**: Provisions the dedicated `pn-analytics` Private Network (`pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")`, CIDR `172.16.0.0/24`) inside `vpc-documentia-shared`, the **100 % private** PostgreSQL 16 RDB (`pg-analytics-documentia-shared`, `enable_ipam=True`, `sbs_5k` 20 GB, `encryption_at_rest=True`, empty public ACL, database `docia_analytics`), and both **default-deny VPC Network ACLs** (`scaleway.network.Acl` IPv4 `/32`-pinned + IPv6 DROP) on `vpc_id`.
+     * **Layer 1B-2 — `stacks/postgres_analytics` (SQL RBAC + Metabase, via `scripts/with_analytics_tunnel.sh`)**: Consumes `stacks/analytics` and `stacks/base` outputs to provision PostgreSQL schemas/roles/grants via `pulumi-postgresql` and the **Metabase Serverless Container**.
+  2. **Schema-Level RBAC via `pulumi-postgresql` (`stacks/postgres_analytics`)**: Declaratively manage 5 protected schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`) plus `public`, and enforce strict least-privilege RBAC (using `postgresql.GrantRole` for PostgreSQL 16 `DefaultPrivileges` idempotency):
+     * `docia_<env>_analytics` (`staging`, `sandbox`, `prod`): RW strictly on `data_<env>` (`search_path=data_<env>`), zero access to `public`, `dbt_*`, or other `data_*` schemas.
+     * `dbt`: RW on `dbt_dev` & `dbt_prod` + RO (`SELECT` + `DefaultPrivileges`) on `data_*`, zero access to `public`.
+     * `metabase`: RW on `public` + RO (`SELECT` + `DefaultPrivileges` for owner `dbt`) **exclusively on `dbt_prod`** (zero access to `dbt_dev` or `data_*`).
+  3. **Decoupled Metabase Hosting on Scaleway Serverless Containers (Option M1)**: Deploy **Metabase** inside `stacks/postgres_analytics` as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `port=3000`, `https_connections_only=True`, 2–8 GiB RAM) attached to `pn-analytics`, pinned by immutable `@sha256:` digest in `registry-documentia-shared`, with an optional managed TLS Let's Encrypt custom domain (`metabase_custom_domain`, falling back to Scaleway's native managed HTTPS `public_endpoint`).
+  4. **In-VPC `dbt-core` Transformations (Replacing dbt Cloud)**: Run analytics SQL transformations via **`dbt-core` + `dbt-postgres`** (using the `dbt` role reading `data_*` and materializing models in `dbt_prod`) as a Kubernetes `CronJob` (`dbt-transform`, `05:30 UTC` right after `replicate-analytics`, with `concurrencyPolicy: Forbid` and `activeDeadlineSeconds`) in `stacks/apps` rather than external dbt Cloud SaaS. To prevent running against an incomplete replication if `replicate-analytics` overruns 30 minutes, `dbt-transform` executes a startup completion/freshness guard (checking a replication completion watermark/metadata table updated at the end of `replicate-analytics` or running `dbt source freshness`); if freshness fails or is not yet met, the run aborts cleanly and catches up automatically on the next daily run (J+1), with optional future evolution to a single chained sequential Job. *(Note: Kubernetes `CronJob` is chosen over Scaleway Serverless Jobs because Scaleway Serverless Jobs do not yet support Private Network attachments in `pulumiverse-scaleway`, whereas Kapsule pods already have VPC-routed private access to `<analytics_db_ip>/32:5432`.)*
 * **Rationale**:
   * **Zero public database exposure**: Every database in Document IA (all per-env Main RDBs AND the Shared Analytics RDB) is 100 % private on RFC 1918 IPs. Using `enable_ipam=True` on `pg-analytics-documentia-shared` guarantees Scaleway VPC vRouter cross-PN routing (`pn-<env>` $\rightarrow$ `<analytics_db_ip>/32:5432`) and `.internal` DNS registration, while the stateless IPv4 and IPv6 VPC Network ACLs (`default_policy="drop"`) guarantee that **zero cross-environment traffic** is ever allowed between `pn-staging`, `pn-sandbox`, and `pn-prod`.
-  * **Stateless VPC Network ACLs hardened to `/32`, ephemeral return ports `32768-65535` & IPv6 DROP (anti-source-port-5432 bypass)**: Because Scaleway VPC ACLs are stateless, `stacks/analytics` instantiates two `scaleway.network.Acl` resources on `vpc_id`: (1) an **IPv4 ACL** (`is_ipv6=False`, `default_policy="drop"`) pairing each inbound rule (`pn-<boundary> -> <analytics_db_ip>/32:5432`) with a restricted return rule (`<analytics_db_ip>/32:5432 -> pn-<boundary>:32768-65535`, matching Linux's ephemeral port range `net.ipv4.ip_local_port_range` and excluding PG `5432`, Redis `6379`, Kubelet `10250`, and Kubernetes NodePorts `30000-32767`), and (2) an **IPv6 ACL** (`is_ipv6=True`, `default_policy="drop"`) blocking all inter-PN IPv6 traffic. **Pinning the IPv4 rules dynamically to `<analytics_db_ip>/32` (rather than the entire `172.16.0.0/24` subnet) is mandatory**: a subnet-wide `/24` return rule would allow a compromised Metabase container sharing `pn-analytics` to bind local source port `5432` and initiate outbound TCP connections to compute PNs. With `/32` pinning, Metabase communicates locally over L2 with `<analytics_db_ip>:5432` inside `pn-analytics`, while any packet from Metabase's own IP toward compute PNs is unconditionally dropped by the VPC vRouter. *Threat model note*: Because Scaleway VPC ACLs are stateless, a residual attack surface remains on destination ports `32768-65535` in compute PNs if the managed Analytics RDB host itself were compromised; this risk is mitigated by Scaleway's managed RDB OS/hypervisor hardening and pod-side Cilium `NetworkPolicy` ingress rules.
-  * **Complete decoupling of Metabase from Kapsule**: Metabase is 100 % stateless (all dashboards, users, and metadata live in PostgreSQL schema `public`). Running it as an always-on Serverless Container (`min_scale=1` to eliminate JVM cold starts) avoids coupling internal BI availability or attack surface to the `prod` (or `non-prod`) Kubernetes cluster, avoids any extra Load Balancer or cluster cost, and keeps the entire Analytics + BI stack self-contained in `stacks/analytics` with zero circular dependencies.
-  * **Schema-level RBAC via `pulumi-postgresql`**: Scaleway's native `scaleway.databases.Privilege` only grants database-level rights. Using `pulumi-postgresql` (`postgresql.Schema`, `postgresql.Role`, `postgresql.Grant`, `postgresql.DefaultPrivileges`) enforces strict per-schema isolation.
-  * *Operational note (`pulumi-postgresql` on a 100 % private DB via `Makefile` SSH tunnel)*: Because `pg-analytics-documentia-shared` has no public endpoint and receives its private IP dynamically from IPAM (`enable_ipam=True`), `make preview`/`make up` on `stacks/analytics` wraps Pulumi in a thin `Makefile` helper (`scripts/with_analytics_tunnel.sh`) that dynamically reads `analytics_db_private_host` from the `stacks/analytics` output and opens an SSH ControlSocket (`ssh -M -S <sock> -f -N -o ExitOnForwardFailure=yes -L 15432:<analytics_db_ip>:5432 bastion@<nonprod_pgw_ip> -p 61000`) with a `trap 'ssh -S <sock> -O exit ...' EXIT` cleanup (provided at least one non-prod/staging `stacks/network` Bastion is deployed first). On the **very first bootstrap** of `stacks/analytics` (before `analytics_db_private_host` exists in state), run a two-step bootstrap: (1) a targeted pass (`--target` on `pn-analytics`, `pg-analytics`, and the VPC ACLs) to provision the RDB and export its IPAM IP, followed by (2) a standard `make up stack=analytics env=shared` where `scripts/with_analytics_tunnel.sh` reads the exported IP and configures schemas/roles via `pulumi-postgresql` and Metabase. Inside a private VPC CI runner, `pulumi-postgresql` connects directly to `<analytics_db_ip>:5432` in a single pass without a tunnel.
+  * **Stateless VPC Network ACLs hardened to `/32`, ephemeral return ports `32768-65535` & IPv6 DROP (anti-source-port-5432 bypass)**: Because Scaleway VPC ACLs are stateless, `stacks/analytics` instantiates two `scaleway.network.Acl` resources on `vpc_id`: (1) an **IPv4 ACL** (`is_ipv6=False`, `default_policy="drop"`) pairing each inbound rule (`pn-<boundary> -> <analytics_db_ip>/32:5432`, `src_port_high=65535`) with a restricted return rule (`<analytics_db_ip>/32:5432 -> pn-<boundary>:32768-65535`, matching Linux's ephemeral port range `net.ipv4.ip_local_port_range` and excluding PG `5432`, Redis `6379`, Kubelet `10250`, and Kubernetes NodePorts `30000-32767`), and (2) an **IPv6 ACL** (`is_ipv6=True`, `default_policy="drop"`) blocking all inter-PN IPv6 traffic. **Pinning the IPv4 rules dynamically to `<analytics_db_ip>/32` (rather than the entire `172.16.0.0/24` subnet) is mandatory**: a subnet-wide `/24` return rule would allow a compromised Metabase container sharing `pn-analytics` to bind local source port `5432` and initiate outbound TCP connections to compute PNs. With `/32` pinning, Metabase communicates locally over L2 with `<analytics_db_ip>:5432` inside `pn-analytics`, while any packet from Metabase's own IP toward compute PNs is unconditionally dropped by the VPC vRouter. *Threat model note*: Because Scaleway VPC ACLs are stateless, a residual attack surface remains on destination ports `32768-65535` in compute PNs if the managed Analytics RDB host itself were compromised; this risk is mitigated by Scaleway's managed RDB OS/hypervisor hardening and pod-side Cilium `NetworkPolicy` ingress rules.
+  * **Complete decoupling of Metabase from Kapsule**: Metabase is 100 % stateless (all dashboards, users, and metadata live in PostgreSQL schema `public`). Running it as an always-on Serverless Container (`min_scale=1` to eliminate JVM cold starts, `https_connections_only=True`) avoids coupling internal BI availability or attack surface to the `prod` (or `non-prod`) Kubernetes cluster, avoids any extra Load Balancer or cluster cost, and keeps the entire Analytics + BI layer self-contained in Layer 1B with zero circular dependencies.
+  * **Schema-level RBAC via `pulumi-postgresql`**: Scaleway's native `scaleway.databases.Privilege` only grants database-level rights. Using `pulumi-postgresql` (`postgresql.Schema`, `postgresql.Role`, `postgresql.GrantRole`, `postgresql.Grant`, `postgresql.DefaultPrivileges`) enforces strict per-schema isolation between raw replication (`data_*`), dbt development (`dbt_dev`), dbt production (`dbt_prod`), and Metabase internal state (`public`).
+  * *Operational note (Zero `--target` bootstrap & SSH tunneling)*: Splitting Layer 1B into `stacks/analytics` (100 % Scaleway API) and `stacks/postgres_analytics` (SQL + Metabase) **completely eliminates two-phase `--target` bootstrap**: `make up stack=analytics env=shared` runs directly against Scaleway without SSH, provisions `pg-analytics-documentia-shared` and the VPC ACLs, and exports `analytics_db_private_host`. Subsequently, `make preview`/`make up`/`make refresh`/`make destroy` on `stacks/postgres_analytics` automatically invokes `scripts/with_analytics_tunnel.sh`, which reads `analytics_db_private_host` from `stacks/analytics`, opens an SSH ControlSocket (`chmod 700` dir `/tmp/docia-tun.XXXXXX/s`, `trap EXIT INT TERM`) through the staging Public Gateway Bastion (or `ANALYTICS_BASTION_ENV=sandbox`), and forwards `127.0.0.1:15432 -> <analytics_db_ip>:5432`. Inside a private VPC CI runner, setting `ANALYTICS_DIRECT_CONNECT=1` bypasses the SSH tunnel and connects directly to `<analytics_db_ip>:5432`. For interactive developer/IDE SQL connections (`psql`, DataGrip, DBeaver), `scripts/dbAnalyticsConnection.sh` opens a dedicated local SSH tunnel using the same Bastion routing.
 
 ### ADR-010: Event-Driven Worker Auto-Scaling with KEDA on Redis Streams (`lagCount` + HPA Cooldowns)
 
@@ -231,13 +240,13 @@ flowchart TD
   * **Topology A — Fully Symmetric (3 Clusters: `staging`, `sandbox`, `prod`)**: Every environment owns its dedicated Private Network (non-overlapping CIDR in the shared VPC), Public Gateway, Load Balancer, and Kapsule cluster (`stacks/network` and `stacks/cluster` instantiated 3 times).
   * **Topology B — Shared Non-Prod + Dedicated Prod (2 Clusters: `non-prod`, `prod`)**: `staging` and `sandbox` share a single `non-prod` Private Network, Public Gateway, Load Balancer, and Kapsule cluster, isolated by dedicated **Kubernetes Namespaces** (`docia-staging`, `docia-sandbox`) and strict **Cilium `NetworkPolicy`** rules; `prod` remains 100% physically isolated in its own `prod` Private Network and cluster.
 * **Key Invariant Across Both Topologies**:
-  * **100 % Private Analytics & Metabase**: Both topologies share the exact same `stacks/base` (Shared VPC) and `stacks/analytics` (`pn-analytics` + private Analytics RDB + default-deny IPv4/IPv6 VPC ACLs + Metabase Serverless Container).
+  * **100 % Private Analytics & Metabase**: Both topologies share the exact same `stacks/base` (Shared VPC), `stacks/analytics` (`pn-analytics-documentia-shared` + private Analytics RDB + default-deny IPv4/IPv6 VPC ACLs), and `stacks/postgres_analytics` (SQL schemas/RBAC + Metabase Serverless Container).
   * **`stacks/data` is ALWAYS 100% isolated per environment** (`staging`, `sandbox`, `prod` each have their own dedicated Main PostgreSQL RDB, Managed Redis 7+, S3 Bucket with 7-day lifecycle, S3 Bucket Policy, and Secret Manager bundle).
   * **`stacks/apps` is ALWAYS deployed per environment** (`staging`, `sandbox`, `prod`), consuming `network_env` and `cluster_env` from Pulumi stack config (`network_env == env` in Topology A; `network_env == "non-prod"` for `staging`/`sandbox` in Topology B).
 
 | Dimension | Topology A — Fully Symmetric (`staging` / `sandbox` / `prod`) | Topology B — 2 Clusters (`non-prod` + `prod`) |
 |---|---|---|
-| **Shared VPC & Analytics** | 1 VPC (`stacks/base`) + `pn-analytics` (`172.16.0.0/24`) + Default-Deny IPv4/IPv6 VPC ACLs + Metabase Serverless Container (`stacks/analytics`) | *Identical* |
+| **Shared VPC & Analytics** | 1 VPC (`stacks/base`) + `pn-analytics` (`172.16.0.0/24`) + Private PG 16 + Default-Deny IPv4/IPv6 VPC ACLs (`stacks/analytics`) + SQL RBAC & Metabase Serverless Container (`stacks/postgres_analytics`) | *Identical* |
 | **Private Networks (CIDRs)** | `pn-staging` (`172.16.4.0/22`), `pn-sandbox` (`172.16.8.0/22`), `pn-prod` (`172.16.12.0/22`) | `pn-non-prod` (`172.16.4.0/22`), `pn-prod` (`172.16.12.0/22`) |
 | **Network & Compute Stacks** | 3x `stacks/network` + 3x `stacks/cluster` | 2x `stacks/network` (`non-prod`, `prod`) + 2x `stacks/cluster` (`non-prod`, `prod`) |
 | **Data & App Stacks** | 3x `stacks/data` + 3x `stacks/apps` | 3x `stacks/data` + 3x `stacks/apps` *(identical)* |
@@ -273,7 +282,7 @@ flowchart TD
 | `console.sandbox.<domain>` | `A` | `lb_public_ip` (`network/sandbox`) | `lb_public_ip` (`network/non-prod`) | `cert-manager` (HTTP-01) + Traefik |
 | `api.<domain>` | `A` | `lb_public_ip` (`network/prod`) | `lb_public_ip` (`network/prod`) | `cert-manager` (HTTP-01) + Traefik |
 | `console.<domain>` | `A` | `lb_public_ip` (`network/prod`) | `lb_public_ip` (`network/prod`) | `cert-manager` (HTTP-01) + Traefik |
-| `metabase.<domain>` | `CNAME` | `metabase_cname_target` (`analytics/shared`) | `metabase_cname_target` (`analytics/shared`) | Scaleway Serverless Containers (native Let's Encrypt) |
+| `metabase.<domain>` | `CNAME` | `metabase_cname_target` (`postgres_analytics/shared`) | `metabase_cname_target` (`postgres_analytics/shared`) | Scaleway Serverless Containers (native Let's Encrypt) |
 
 ### ADR-014: Native Scaleway Backup, GDPR-Aligned Retention & Disaster Recovery Policy
 
@@ -281,7 +290,7 @@ flowchart TD
 * **Rationale**:
   * **GDPR / PPI consistency**: Because `remove-ppi` anonymizes Main DB `event_store` payloads after 7 days (`EVENT_STORE_PPI_RETENTION_DAYS=7`) and S3 expires uploaded documents after 7 days, keeping `pg-main` backups for 30+ days would retain un-anonymized PPI well past its retention horizon. Capping `pg-main` at **`backup_schedule_retention=7`** keeps backup retention aligned with GDPR minimization.
   * **Compensating for no native WAL PITR on Scaleway RDB**: On production `DB-PRO2` (Block Storage) instances, Scaleway automated backups are fast **Block Storage snapshots** rather than continuous WAL Point-in-Time Recovery (PITR). Scheduling **`backup_schedule_frequency=6` or `12` hours** on `prod` `pg-main` bounds the logical RPO (accidental drop / bad migration) without adding custom WAL-archiving infrastructure, while **`is_ha_cluster=True`** provides zero-data-loss failover against hardware failures.
-  * **Longer retention for anonymized Analytics & Metabase**: `pg-analytics-documentia-shared` stores only anonymized events (`staging`/`sandbox`/`prod` schemas) plus Metabase dashboards/metadata (`public` schema), allowing a safe **30-day retention** to protect BI work.
+  * **Longer retention for anonymized Analytics & Metabase**: `pg-analytics-documentia-shared` stores only anonymized events (`data_staging`/`data_sandbox`/`data_prod` and `dbt_dev`/`dbt_prod` schemas) plus Metabase dashboards/metadata (`public` schema), allowing a safe **30-day retention** to protect BI work.
   * **Accidental deletion guard**: Enabling Pulumi `protect=True` on production `pg-main`, `pg-analytics`, and critical secrets prevents accidental destruction or destructive replacement via `make destroy` / `make up`. See [Section 4.7](#47-backup-retention--disaster-recovery-policy) for the full policy matrix and recovery procedure.
 
 ---
@@ -392,27 +401,27 @@ classDiagram
         +Image: document-ia-worker (--target replicate_analytics)
         +Schedule: 0 5 * * * (Daily 05:00 UTC, concurrencyPolicy=Forbid)
         +Sizing: Large (Scalingo L equivalent)
-        +Startup: Alembic auto_migrate_analytics() on schema=<env>
+        +Startup: Alembic auto_migrate_analytics() on schema=data_<env>
         +Action: Incremental anonymized upsert + updates completion watermark
     }
     class Cron_DbtTransform {
         +Image: docia-dbt (dbt-core + dbt-postgres, Shared Registry)
         +Schedule: 30 5 * * * (Daily 05:30 UTC, concurrencyPolicy=Forbid)
         +Guard: Watermark / dbt source freshness check (J+1 catch-up if overrun)
-        +Action: Runs dbt models on Analytics DB (schema=<env>, 100% private)
+        +Action: Runs dbt models on Analytics DB (reads data_*, writes dbt_prod, 100% private)
     }
     class Metabase_BI {
-        +Runtime: Scaleway Serverless Container (min_scale=1, :3000)
+        +Runtime: Scaleway Serverless Container (min_scale=1, :3000, https_connections_only=True)
         +Network: Attached to pn-analytics (100% private DB link)
-        +Exposure: Managed TLS Custom Domain (metabase.*)
+        +Exposure: Native HTTPS endpoint or Managed TLS Custom Domain (metabase.*)
     }
 
     DocumentIA_API --> DocumentIA_Worker : "Publishes via Redis event_stream"
     DocumentIA_Worker --> DocumentIA_API : "Publishes webhooks via webhook_stream"
     Cron_RemovePPI ..> DocumentIA_API : "Sanitizes Main DB event_store"
-    Cron_ReplicateAnalytics ..> Cron_RemovePPI : "Replicates to Analytics DB schema=<env>"
-    Cron_DbtTransform ..> Cron_ReplicateAnalytics : "Transforms anonymized models in schema=<env>"
-    Metabase_BI ..> Cron_DbtTransform : "Queries transformed env schemas (RO)"
+    Cron_ReplicateAnalytics ..> Cron_RemovePPI : "Replicates to Analytics DB schema=data_<env>"
+    Cron_DbtTransform ..> Cron_ReplicateAnalytics : "Transforms data_* -> dbt_prod (role: dbt)"
+    Metabase_BI ..> Cron_DbtTransform : "Queries dbt_prod (RO) & public (RW)"
 ```
 
 ---
@@ -454,8 +463,8 @@ flowchart TB
                 WORKER["Deployment: document-ia-worker<br/>(ThreadConsumer + OCR/YOLO/CLIP/QRDet)"]
                 KEDA["KEDA Operator<br/>(Redis Streams Lag Trigger)"]
                 CRON_PPI["CronJob: remove-ppi<br/>(03:00 UTC - J+7 Anonymization)"]
-                CRON_REPL["CronJob: replicate-analytics<br/>(05:00 UTC -> schema=&lt;env&gt;)"]
-                CRON_DBT["CronJob: dbt-transform<br/>(05:30 UTC -> schema=&lt;env&gt;)"]
+                CRON_REPL["CronJob: replicate-analytics<br/>(05:00 UTC -> schema=data_&lt;env&gt;)"]
+                CRON_DBT["CronJob: dbt-transform<br/>(05:30 UTC -> data_* to dbt_prod)"]
             end
 
             subgraph ENV_DATA["stacks/data (per env) — Managed Data Stores (Private Network Endpoints Only)"]
@@ -464,9 +473,9 @@ flowchart TB
             end
         end
 
-        subgraph PN_ANALYTICS["stacks/analytics (env=shared) — Private Network pn-analytics (172.16.0.0/24)"]
-            METABASE["Metabase Serverless Container<br/>(min_scale=1, Managed TLS Custom Domain)"]
-            PG_ANALYTICS[("Shared RDB PostgreSQL Analytics (100% PRIVATE — ZERO PUBLIC IP)<br/>(Schemas & Grants via pulumi-postgresql)<br/>• schema 'public' : Metabase internal<br/>• schema 'staging' | 'sandbox' | 'prod' : anonymized events")]
+        subgraph PN_ANALYTICS["Layer 1B (stacks/analytics + stacks/postgres_analytics) — pn-analytics-documentia-shared (172.16.0.0/24)"]
+            METABASE["Metabase Serverless Container (stacks/postgres_analytics)<br/>(min_scale=1, https_connections_only=True, Optional Custom Domain)"]
+            PG_ANALYTICS[("Shared RDB PostgreSQL 16 Analytics (stacks/analytics — 100% PRIVATE, sbs_5k)<br/>(Schemas & RBAC via stacks/postgres_analytics / pulumi-postgresql)<br/>• schema 'public' : Metabase internal (RW metabase)<br/>• schemas 'data_staging' | 'data_sandbox' | 'data_prod' : anonymized events<br/>• schemas 'dbt_dev' | 'dbt_prod' : dbt models (RO metabase on dbt_prod only)")]
         end
     end
 
@@ -515,7 +524,7 @@ flowchart TB
     BASE["stacks/base (env=shared)<br/>Shared VPC + Cockpit Log Source + Shared Registry"]
 
     subgraph SHARED_VPC_A["Shared Regional VPC (vpc-documentia-shared — VPC ACL IPv4+IPv6: default_policy=DROP)"]
-        ANA["stacks/analytics (env=shared)<br/>pn-analytics (172.16.0.0/24) + VPC ACL (/32)<br/>Private Analytics PG 16 (enable_ipam=True) + pulumi-postgresql<br/>+ Metabase Serverless Container"]
+        ANA["Layer 1B: stacks/analytics + stacks/postgres_analytics (shared)<br/>pn-analytics-documentia-shared (172.16.0.0/24) + VPC ACL (/32)<br/>Private PG 16 (enable_ipam=True, sbs_5k) + RBAC (data_*, dbt_dev/prod)<br/>+ Metabase Serverless Container (https_connections_only=True)"]
 
         subgraph STG["Environment: staging (100% Dedicated Cluster & PN)"]
             N_STG["stacks/network (staging)<br/>pn-staging (172.16.4.0/22) + PGW + LB IP"]
@@ -546,9 +555,9 @@ flowchart TB
     end
 
     BASE --> ANA & N_STG & N_SBX & N_PRD
-    A_STG -.->|"Private VPC Route :5432 (schema=staging)"| ANA
-    A_SBX -.->|"Private VPC Route :5432 (schema=sandbox)"| ANA
-    A_PRD -.->|"Private VPC Route :5432 (schema=prod)"| ANA
+    A_STG -.->|"Private VPC Route :5432 (schema=data_staging)"| ANA
+    A_SBX -.->|"Private VPC Route :5432 (schema=data_sandbox)"| ANA
+    A_PRD -.->|"Private VPC Route :5432 (schema=data_prod)"| ANA
 ```
 
 #### Topology B — 2 Clusters (`non-prod` Hosting `staging` + `sandbox`, Dedicated `prod` Inside the Shared VPC)
@@ -558,7 +567,7 @@ flowchart TB
     BASE["stacks/base (env=shared)<br/>Shared VPC + Cockpit Log Source + Shared Registry"]
 
     subgraph SHARED_VPC_B["Shared Regional VPC (vpc-documentia-shared — VPC ACL IPv4+IPv6: default_policy=DROP)"]
-        ANA["stacks/analytics (env=shared)<br/>pn-analytics (172.16.0.0/24) + VPC ACL (/32)<br/>Private Analytics PG 16 (enable_ipam=True) + pulumi-postgresql<br/>+ Metabase Serverless Container"]
+        ANA["Layer 1B: stacks/analytics + stacks/postgres_analytics (shared)<br/>pn-analytics-documentia-shared (172.16.0.0/24) + VPC ACL (/32)<br/>Private PG 16 (enable_ipam=True, sbs_5k) + RBAC (data_*, dbt_dev/prod)<br/>+ Metabase Serverless Container (https_connections_only=True)"]
 
         subgraph NONPROD["Shared Non-Prod Boundary (1 PN, 1 PGW, 1 LB, 1 Kapsule Cluster)"]
             N_NP["stacks/network (non-prod)<br/>pn-non-prod (172.16.4.0/22) + PGW + LB IP"]
@@ -590,9 +599,9 @@ flowchart TB
     end
 
     BASE --> ANA & N_NP & N_PRD_B
-    A_STG_B -.->|"Private VPC Route :5432 (schema=staging)"| ANA
-    A_SBX_B -.->|"Private VPC Route :5432 (schema=sandbox)"| ANA
-    A_PRD_B -.->|"Private VPC Route :5432 (schema=prod)"| ANA
+    A_STG_B -.->|"Private VPC Route :5432 (schema=data_staging)"| ANA
+    A_SBX_B -.->|"Private VPC Route :5432 (schema=data_sandbox)"| ANA
+    A_PRD_B -.->|"Private VPC Route :5432 (schema=data_prod)"| ANA
 ```
 
 > [!NOTE]
@@ -824,34 +833,37 @@ flowchart LR
 
 ---
 
-### 4.5. Shared Analytics & Metabase Architecture (`stacks/analytics`)
+### 4.5. Shared Analytics & Metabase Architecture (`stacks/analytics` + `stacks/postgres_analytics`)
 
-To preserve the multi-environment analytics design with **zero public IP on the database** and **zero coupling to Kubernetes clusters**, `stacks/analytics` (`env=shared`) provisions `pn-analytics` (`analytics-pn-documentia-shared`), the private PostgreSQL 16 instance (`enable_ipam=True`), the `/32`-pinned IPv4 + IPv6 VPC Network ACLs (`default_policy="drop"`), schema-level RBAC via `pulumi-postgresql`, and the Metabase Serverless Container:
+To preserve the multi-environment analytics design with **zero public IP on the database**, **zero `--target` bootstrap**, and **zero coupling to Kubernetes clusters**, Layer 1B is split into two singleton stacks (`env=shared`):
+* **`stacks/analytics` (Layer 1B-1 — 100 % Scaleway, zero SSH)**: provisions `pn-analytics-documentia-shared` (`InfraContext.resource_name("pn", "analytics")`, `172.16.0.0/24`), the 100 % private PostgreSQL 16 instance (`pg-analytics-documentia-shared`, `enable_ipam=True`, `sbs_5k`, database `docia_analytics`), and the `/32`-pinned IPv4 + IPv6 VPC Network ACLs (`default_policy="drop"`).
+* **`stacks/postgres_analytics` (Layer 1B-2 — via `scripts/with_analytics_tunnel.sh`)**: provisions the 5 protected SQL schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`) plus `public`, the least-privilege RBAC matrix (`docia_<env>_analytics`, `dbt`, `metabase` with `postgresql.GrantRole` for PG 16), and the Metabase Serverless Container (`https_connections_only=True`, optional custom domain).
 
 ```mermaid
 flowchart LR
     subgraph ENVS["Document IA Environments (Inside Shared VPC — Private RFC 1918 Traffic)"]
-        STG_WR["pn-staging (172.16.4.0/22)<br/>replicate-analytics + dbt-transform CronJobs<br/>(role: docia_staging_analytics)"]
-        SBX_WR["pn-sandbox (172.16.8.0/22)<br/>replicate-analytics + dbt-transform CronJobs<br/>(role: docia_sandbox_analytics)"]
-        PRD_WR["pn-prod (172.16.12.0/22)<br/>replicate-analytics + dbt-transform CronJobs<br/>(role: docia_prod_analytics)"]
+        STG_WR["pn-staging (172.16.4.0/22)<br/>replicate-analytics (role: docia_staging_analytics)"]
+        SBX_WR["pn-sandbox (172.16.8.0/22)<br/>replicate-analytics (role: docia_sandbox_analytics)"]
+        PRD_WR["pn-prod (172.16.12.0/22)<br/>replicate-analytics (role: docia_prod_analytics)<br/>dbt-transform (role: dbt)"]
     end
 
     VPC_ACL["VPC Network ACL (stacks/analytics · IPv4+IPv6)<br/>default_policy=DROP<br/>Allow ONLY pn-* -> &lt;analytics_db_ip&gt;/32:5432 (+ return 32768-65535)"]
 
-    subgraph ANALYTICS_STACK["stacks/analytics (env=shared) — pn-analytics (172.16.0.0/24)"]
-        subgraph RDB_ANALYTICS["Scaleway RDB PostgreSQL 16 (pg-analytics-documentia-shared — 100% PRIVATE)<br/>Schemas & Grants managed by pulumi-postgresql"]
-            SCH_PUB["Schema: public<br/>(Metabase metadata, dashboards, users)"]
-            SCH_STG["Schema: staging<br/>(Anonymized organization + event_store)"]
-            SCH_SBX["Schema: sandbox<br/>(Anonymized organization + event_store)"]
-            SCH_PRD["Schema: prod<br/>(Anonymized organization + event_store)"]
+    subgraph ANALYTICS_STACK["Layer 1B (stacks/analytics + stacks/postgres_analytics) — pn-analytics-documentia-shared (172.16.0.0/24)"]
+        subgraph RDB_ANALYTICS["Scaleway RDB PostgreSQL 16 (pg-analytics-documentia-shared — 100% PRIVATE, sbs_5k)<br/>Schemas & RBAC managed by stacks/postgres_analytics (pulumi-postgresql)"]
+            SCH_PUB["Schema: public<br/>(Metabase internal — RW metabase)"]
+            SCH_DATA["Schemas: data_staging | data_sandbox | data_prod<br/>(RW docia_&lt;env&gt;_analytics · RO dbt)"]
+            SCH_DBT_DEV["Schema: dbt_dev<br/>(RW dbt — isolated from Metabase)"]
+            SCH_DBT_PRD["Schema: dbt_prod<br/>(RW dbt · RO metabase)"]
         end
-        MB["Scaleway Serverless Container: Metabase<br/>(min_scale=1, max_scale=1, 2-4 GiB RAM)<br/>Custom Domain TLS: metabase.document-ia.beta.gouv.fr"]
+        MB["Scaleway Serverless Container: Metabase<br/>(min_scale=1, max_scale=1, 2-8 GiB RAM, https_connections_only=True)<br/>Native HTTPS endpoint or optional Custom Domain TLS"]
     end
 
     BI_USERS["Internal BI Users (HTTPS 443)"] -->|"Managed TLS"| MB
     STG_WR & SBX_WR & PRD_WR -->|"Private VPC Route :5432"| VPC_ACL
-    VPC_ACL --> SCH_STG & SCH_SBX & SCH_PRD
-    MB -->|"Private SQL on pn-analytics (5432)<br/>RW public / RO staging, sandbox, prod"| RDB_ANALYTICS
+    VPC_ACL --> SCH_DATA
+    VPC_ACL -->|"role: dbt"| SCH_DBT_DEV & SCH_DBT_PRD
+    MB -->|"Private SQL on pn-analytics (5432)<br/>RW public / RO dbt_prod only"| SCH_PUB & SCH_DBT_PRD
 ```
 
 > [!WARNING]
@@ -1036,16 +1048,23 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 | **Reserved Ingress IP** | `loadbalancers.Ip` | Static public IPv4 reserved early, pointed to by OVH DNS `A` records, and bound to Traefik via Scaleway CCM in `stacks/cluster` | 1 static IPv4 | 1 static IPv4 |
 | **Cockpit Push Token** | `observability.Token` | **Write-only** (`write_logs=True`, `query_logs=False`, `setup_*_rules=False`, HTTPS `X-Token` / `Bearer` — no mTLS needed), exported via encrypted Pulumi `stack_secrets` (`cockpit_loki_token`) | 1 token per boundary | 1 token |
 
-#### Layer 1B — Stack `stacks/analytics` (`env=shared`, Private Analytics RDB, VPC ACLs, Schema RBAC & Metabase Serverless Container)
+#### Layer 1B-1 — Stack `stacks/analytics` (`env=shared`, 100 % Scaleway — Zero SSH)
 
-| Resource | Pulumi Class (`pulumiverse_scaleway` / `pulumi_postgresql`) | Key Configuration | Sizing |
+| Resource | Pulumi Class (`pulumiverse_scaleway`) | Key Configuration | Sizing |
 |---|---|---|---|
-| **Analytics Private Network** | `scaleway.network.PrivateNetwork` | Logical `pn-analytics` (Scaleway resource `analytics-pn-documentia-shared` via `InfraContext.resource_name("analytics-pn")`, `172.16.0.0/24`) attached to shared `vpc_id` from `stacks/base` | `/24` subnet |
-| **Analytics PostgreSQL (100% Private)** | `scaleway.databases.Instance` + `Database` + `Acl` | PostgreSQL 16 (`pg-analytics-documentia-shared`), attached **exclusively to `analytics-pn-documentia-shared`** with **`enable_ipam=True`** (guarantees cross-PN VPC routing & `.internal` DNS; exports dynamic IPAM IP `pg_analytics.private_network.ip`), **empty public ACL (zero public IP)**, `backup_same_region=True`, **24h schedule / 30-day retention**, Pulumi `protect=True` | `DB-DEV-M` or `DB-PRO2-XS` |
-| **VPC Network ACLs (IPv4 & IPv6)** | `scaleway.network.Acl` (2 resources) | Attached to shared `vpc_id`: **IPv4** (`is_ipv6=False`, `default_policy="drop"`) with stateless rules dynamically pinned to `<analytics_db_ip>/32:5432` and matching return `<analytics_db_ip>/32:5432 -> pn-<boundary>:32768-65535` (ephemeral Linux ports only, excluding PG `5432`, Redis `6379`, Kubelet `10250`, NodePorts `30000-32767`); **IPv6** (`is_ipv6=True`, `default_policy="drop"`) blocking all inter-PN IPv6 traffic | Project-wide VPC isolation |
-| **Schemas & Roles** | `postgresql.Schema` + `postgresql.Role` + `postgresql.Grant` + `postgresql.DefaultPrivileges` | Applied over private Bastion SSH tunnel (or directly from VPC CI runner): schemas `staging`, `sandbox`, `prod`; `metabase` role (RW `public`, RO env schemas); `docia_<env>_analytics` roles (RW own `<env>` schema) | Least-privilege schema RBAC |
-| **Analytics Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Encrypted cross-stack export of `metabase` and per-env `docia_<env>_analytics` passwords (consumed directly by `stacks/apps` without Secret Manager round-trips) | Encrypted in Pulumi S3 state |
-| **Metabase Serverless Container** | `scaleway.containers.Namespace` + `Container` + `Domain` | `min_scale=1`, `max_scale=1`, `port=3000`, `private_network_id=pn_analytics.id` (connects directly to Analytics PG IPAM IP), **image mirrored & pinned by SHA-256 digest** in Shared Scaleway Registry (`rg.fr-par.scw.cloud/registry-documentia-shared/metabase@sha256:...` — no mutable Docker Hub tag), hardened env (`MB_ANON_TRACKING_ENABLED=false`, strong password policy), managed Let's Encrypt TLS (`metabase.<domain>`) once OVH `CNAME` points to `metabase_cname_target` | 2–4 GiB RAM, 1–2 vCPU |
+| **Analytics Private Network** | `scaleway.network.PrivateNetwork` | `pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")` (`172.16.0.0/24`) attached to shared `vpc_id` from `stacks/base` | `/24` subnet |
+| **Analytics PostgreSQL (100% Private)** | `scaleway.databases.Instance` + `Database` + `Acl` | PostgreSQL 16 (`pg-analytics-documentia-shared`, database `docia_analytics`, `protect=True`), attached **exclusively to `pn-analytics-documentia-shared`** with **`enable_ipam=True`** (zero `ip_net`, zero `load_balancer`; exports dynamic IPAM IP `analytics_db_private_host`), `volume_type="sbs_5k"` (20 GB), `encryption_at_rest=True`, **empty public ACL (`acl_rules=[]`)**, `backup_same_region=True`, **24h schedule / 30-day retention** | `DB-DEV-M` (`sbs_5k` 20 GB) or `DB-PRO2-XS` |
+| **VPC Network ACLs (IPv4 & IPv6)** | `scaleway.network.Acl` (2 resources, `protect=True`) | Attached to shared `vpc_id`: **IPv4** (`is_ipv6=False`, `default_policy="drop"`) with 6 stateless rules dynamically pinned to `<analytics_db_ip>/32:5432` (`src_port_high=65535`) and matching return `<analytics_db_ip>/32:5432 -> pn-<boundary>:32768-65535` (ephemeral Linux ports only); **IPv6** (`is_ipv6=True`, `default_policy="drop"`, `rules=[]`) blocking all inter-PN IPv6 traffic | Project-wide VPC isolation |
+| **Admin Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Encrypted cross-stack export of `analytics_db_admin_password` consumed exclusively by `stacks/postgres_analytics` | Encrypted in Pulumi S3 state |
+
+#### Layer 1B-2 — Stack `stacks/postgres_analytics` (`env=shared`, Schema RBAC & Metabase Serverless Container via SSH Tunnel)
+
+| Resource | Pulumi Class (`pulumi_postgresql` / `pulumiverse_scaleway`) | Key Configuration | Sizing |
+|---|---|---|---|
+| **PostgreSQL Provider** | `postgresql.Provider` | `sslmode="require"`, `superuser=False`; connects to `127.0.0.1:15432` via `scripts/with_analytics_tunnel.sh` (or directly to `<analytics_db_ip>:5432` when `ANALYTICS_DIRECT_CONNECT=1`) | Private tunnel or VPC CI |
+| **Schemas & Roles** | `postgresql.Schema` + `Role` + `GrantRole` + `Grant` + `DefaultPrivileges` | 5 protected schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`) + `public`; `docia_<env>_analytics` (RW own `data_<env>`, `search_path=data_<env>`); `dbt` (RW `dbt_dev`/`dbt_prod`, RO `data_*`, zero `public`); `metabase` (RW `public`, RO **exclusively `dbt_prod`**); `postgresql.GrantRole` ensures PG 16 `DefaultPrivileges` idempotency | Least-privilege schema RBAC |
+| **Analytics Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Encrypted cross-stack export of `metabase_db_password`, `dbt_db_password`, and per-env `env_db_passwords` (`staging`, `sandbox`, `prod`) consumed by `stacks/apps` | Encrypted in Pulumi S3 state |
+| **Metabase Serverless Container** | `scaleway.containers.Namespace` + `Container` + optional `Domain` | `min_scale=1`, `max_scale=1`, `port=3000`, `https_connections_only=True`, `private_network_id=pn_analytics.id` (local L2 to `<analytics_db_ip>:5432`), **image verified & pinned by `@sha256:` digest** in `registry-documentia-shared` (`make mirror-metabase`), hardened env (`MB_ANON_TRACKING_ENABLED=false`, strong password policy) + `secret_environment_variables`, optional `metabase_custom_domain` (defaults to Scaleway native HTTPS `public_endpoint`) | 2–8 GiB RAM (`metabase_memory_limit`) |
 
 #### Layer 1C — Stack `stacks/observability` (`env=shared`, Grafana Dashboards & Alerting as Code)
 
@@ -1094,7 +1113,7 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 ## 5. Stack-by-Stack Decomposition & Inter-Stack Dependency Contracts
 
-To eliminate circular dependencies, separate cluster lifecycle from application deployments, isolate observability changes from core networking, keep all databases 100 % private, and support both isolation topologies cleanly, the infrastructure is decomposed into **7 layered Pulumi stacks** forming a strict **Directed Acyclic Graph (DAG)**.
+To eliminate circular dependencies, separate cluster lifecycle from application deployments, isolate observability changes from core networking, keep all databases 100 % private, and support both isolation topologies cleanly, the infrastructure is decomposed into **8 layered Pulumi stacks** forming a strict **Directed Acyclic Graph (DAG)**.
 
 > [!NOTE]
 > **Pulumi Provider Dependencies (`pyproject.toml`)**: The repository starts with `pulumiverse-scaleway` in `pyproject.toml`; additional providers (`pulumi-kubernetes`, `pulumi-postgresql`, `pulumiverse-grafana`) are declared in `pyproject.toml` as their corresponding stacks (`stacks/analytics`, `stacks/observability`, `stacks/cluster`, `stacks/apps`) are implemented.
@@ -1111,8 +1130,9 @@ flowchart TB
         S_NET["stacks/network (env=&lt;boundary&gt;)<br/>Isolated PN (in Shared VPC), PGW (NAT/Bastion), Reserved LB IP, Cockpit Token<br/>Exports: NetworkStackOutput"]
     end
 
-    subgraph LAYER_1B["Layer 1B: Private Analytics & Metabase BI (Global: env=shared)"]
-        S_ANALYTICS["stacks/analytics (env=shared)<br/>pn-analytics (analytics-pn-documentia-shared), Private PG 16 (enable_ipam=True),<br/>VPC ACL IPv4+IPv6 (DROP, /32), Schemas/Roles (pulumi-postgresql), Metabase (TLS)<br/>Exports: AnalyticsStackOutput + stack_secrets"]
+    subgraph LAYER_1B["Layer 1B: Private Analytics & Metabase BI (Global: env=shared — 2 Stacks, Zero --target)"]
+        S_ANALYTICS["Layer 1B-1: stacks/analytics (env=shared, 0 SSH)<br/>pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k),<br/>docia_analytics DB, VPC ACL IPv4+IPv6 (DROP, /32)<br/>Exports: AnalyticsStackOutput + AnalyticsStackSecrets"]
+        S_PG_ANALYTICS["Layer 1B-2: stacks/postgres_analytics (env=shared, SSH tunnel)<br/>Schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 (pulumi-postgresql),<br/>Metabase Serverless Container (https_connections_only=True)<br/>Exports: PostgresAnalyticsStackOutput + PostgresAnalyticsStackSecrets"]
     end
 
     subgraph LAYER_1C["Layer 1C: Observability-as-Code (Global: env=shared)"]
@@ -1133,20 +1153,22 @@ flowchart TB
 
     S_BASE -->|"vpc_id, boundary_subnet_cidrs, cockpit_loki_url"| S_NET
     S_BASE -->|"vpc_id, analytics_subnet_cidr, boundary_subnet_cidrs"| S_ANALYTICS
+    S_BASE -->|"registry_endpoint"| S_PG_ANALYTICS
     S_BASE -->|"cockpit_grafana_url, cockpit_loki_url"| S_OBS
     S_BASE -->|"registry_endpoint"| S_APPS
+    S_ANALYTICS -->|"analytics_private_network_id, analytics_db_private_host + admin secret"| S_PG_ANALYTICS
     S_NET -->|"private_network_id"| S_DATA
     S_NET -->|"private_network_id, lb_reserved_ip_id, lb_public_ip"| S_CLUSTER
     S_NET -->|"stack_secrets (cockpit_loki_token)"| S_APPS
-    S_ANALYTICS -->|"analytics_db_private_host, env_schemas[env]"| S_DATA
-    S_ANALYTICS -->|"stack_secrets (env_db_passwords[env])"| S_APPS
+    S_PG_ANALYTICS -->|"analytics_db_private_host, env_schemas[env], dbt_schemas"| S_DATA
+    S_PG_ANALYTICS -->|"stack_secrets (env_db_passwords[env], dbt_db_password)"| S_APPS
     S_DATA -->|"main_db, redis, s3 + stack_secrets (creds)"| S_APPS
     S_CLUSTER -->|"namespace, ingress_class, cert_issuer + stack_secrets (kubeconfig)"| S_APPS
 ```
 
 #### Deterministic Rollout & Teardown Sequence
 
-Because `stacks/analytics` and `stacks/observability` depend only on `stacks/base` in the Pulumi resource graph, **Layer 1A (`stacks/network`), Layer 1B (`stacks/analytics`), and Layer 1C (`stacks/observability`) have no circular dependency**. **Security ordering invariant**: `stacks/analytics` (Layer 1B) applies the `default_policy="drop"` IPv4 + IPv6 VPC Network ACLs on the Shared VPC **before** any `stacks/data`, `stacks/cluster`, or `stacks/apps` stack is deployed, guaranteeing that no compute or data workloads ever run without inter-PN isolation. Operationally, deploy at least one non-prod/staging `stacks/network` before `stacks/analytics` so the `Makefile` SSH ControlSocket tunnel wrapper (`scripts/with_analytics_tunnel.sh`, dynamically reading `analytics_db_private_host` with `trap EXIT` cleanup) has an active Bastion for `pulumi-postgresql` (on initial bootstrap, run a targeted pass to provision `pg-analytics` + VPC ACLs first, or run directly from a VPC CI runner). Once `stacks/network` and `stacks/analytics` are up, configure the static `A` / `CNAME` records in **OVH** using their exported `lb_public_ip` and `metabase_cname_target` outputs so Let's Encrypt validation succeeds automatically.
+Because `stacks/analytics` and `stacks/observability` depend only on `stacks/base` in the Pulumi resource graph, **Layer 1A (`stacks/network`), Layer 1B-1 (`stacks/analytics`), and Layer 1C (`stacks/observability`) have no circular dependency**. **Security ordering invariant**: `stacks/analytics` (Layer 1B-1, 100 % Scaleway, zero SSH) applies the `default_policy="drop"` IPv4 + IPv6 VPC Network ACLs on the Shared VPC **before** any `stacks/data`, `stacks/cluster`, or `stacks/apps` stack is deployed, guaranteeing that no compute or data workloads ever run without inter-PN isolation. Next, mirror the Metabase `linux/amd64` image (`make mirror-metabase version=v0.65.7`) and deploy **Layer 1B-2 (`stacks/postgres_analytics`)**, which depends on `stacks/analytics` + `stacks/base` and automatically opens an SSH ControlSocket tunnel via `scripts/with_analytics_tunnel.sh` through the staging Public Gateway Bastion (or `ANALYTICS_BASTION_ENV=sandbox`, or `ANALYTICS_DIRECT_CONNECT=1` inside a VPC CI runner) — with **zero `--target` bootstrap**. Once `stacks/network` and `stacks/postgres_analytics` are up, configure the static `A` / `CNAME` records in **OVH** using their exported `lb_public_ip` and `metabase_cname_target` outputs so Let's Encrypt validation succeeds automatically.
 
 1. **Provisioning (`make up`) — Topology A (Fully Symmetric: 3 Clusters)**:
    ```bash
@@ -1158,10 +1180,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=network env=sandbox
    make up stack=network env=prod
 
-   # Layer 1B: Private pn-analytics + Analytics PG 16 (enable_ipam=True) + VPC ACLs (IPv4+IPv6 DROP)
-   #           + schemas (via Bastion SSH tunnel) + Metabase Serverless Container
-   #           (MUST complete before Layer 2/3/4 so default-deny VPC ACLs are active)
+   # Layer 1B-1 (0 SSH): pn-analytics-documentia-shared + Private PG 16 (enable_ipam=True, sbs_5k)
+   #                     + VPC ACLs (IPv4 /32 + IPv6 DROP) — MUST complete before Layer 2/3/4
    make up stack=analytics env=shared
+
+   # Mirror Metabase linux/amd64 image & pin @sha256 digest in stacks/postgres_analytics/Pulumi.shared.yaml
+   make mirror-metabase version=v0.65.7
+
+   # Layer 1B-2 (SSH tunnel via staging Bastion): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 & Metabase
+   make up stack=postgres_analytics env=shared
 
    # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager & custom Loki/Mimir alert rules
    make up stack=observability env=shared
@@ -1192,10 +1219,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=network env=non-prod
    make up stack=network env=prod
 
-   # Layer 1B: Private pn-analytics + Analytics PG 16 (enable_ipam=True) + VPC ACLs (IPv4+IPv6 DROP)
-   #           + schemas (via Bastion SSH tunnel) + Metabase Serverless Container
-   #           (MUST complete before Layer 2/3/4 so default-deny VPC ACLs are active)
+   # Layer 1B-1 (0 SSH): pn-analytics-documentia-shared + Private PG 16 (enable_ipam=True, sbs_5k)
+   #                     + VPC ACLs (IPv4 /32 + IPv6 DROP) — MUST complete before Layer 2/3/4
    make up stack=analytics env=shared
+
+   # Mirror Metabase linux/amd64 image & pin @sha256 digest in stacks/postgres_analytics/Pulumi.shared.yaml
+   make mirror-metabase version=v0.65.7
+
+   # Layer 1B-2 (SSH tunnel via non-prod Bastion): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 & Metabase
+   make up stack=postgres_analytics env=shared
 
    # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager & custom Loki/Mimir alert rules
    make up stack=observability env=shared
@@ -1217,7 +1249,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=apps env=sandbox
    make up stack=apps env=prod
    ```
-3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `data` $\rightarrow$ `observability` & `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
+3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `data` $\rightarrow$ `observability` & `postgres_analytics` $\rightarrow$ `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
 
 ### 5.2. Security Rule for Cross-Stack Contracts (`stack_data` vs. `stack_secrets`)
 
@@ -1308,52 +1340,37 @@ class NetworkStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) u
 
 ---
 
-### 5.5. Layer 1B — `stacks/analytics` (Private Analytics PG 16, VPC Network ACLs, Schema RBAC & Metabase Serverless Container)
+### 5.5. Layer 1B — `stacks/analytics` & `stacks/postgres_analytics` (Private Analytics PG 16, VPC ACLs, Schema RBAC & Metabase Serverless Container)
+
+Layer 1B is split into two singleton stacks (`env="shared"` strictly enforced on both) to eliminate two-phase `--target` bootstrap hacks and keep Scaleway network/RDB lifecycle cleanly separated from SQL RBAC and Metabase deployments. See [`docs/STACK_ANALYTICS.md`](./STACK_ANALYTICS.md) for the complete operational runbook.
+
+#### 5.5.1. Layer 1B-1 — `stacks/analytics` (100 % Scaleway, Zero SSH)
 
 * **Scope**: Global shared stack (`env="shared"`).
 * **Upstream Stack Dependencies**:
   * `stacks/base` (`env="shared"`) $\rightarrow$ `vpc_id`, `analytics_subnet_cidr` (`172.16.0.0/24`), and `boundary_subnet_cidrs`.
-* **100 % Private DB, Dynamic `/32` VPC ACLs & Decoupled Metabase**:
-  * Creates the `pn-analytics` Private Network (Scaleway resource name `analytics-pn-documentia-shared` via `InfraContext.resource_name("analytics-pn")`, CIDR `172.16.0.0/24`) inside `vpc_id`.
-  * `pg-analytics-documentia-shared` attaches exclusively to `analytics-pn-documentia-shared` with **`enable_ipam=True`** (guaranteeing cross-PN VPC routing & `.internal` DNS registration) and an empty public ACL (zero public IP).
-  * Reads the dynamically assigned IPAM IP (`pg_analytics.private_network.ip`, `<analytics_db_ip>`) and instantiates both **`scaleway.network.Acl`** resources on `vpc_id`: **IPv4** (`is_ipv6=False`, `default_policy="drop"`, allowing `pn-<boundary> -> <analytics_db_ip>/32:5432` + return `<analytics_db_ip>/32:5432 -> pn-<boundary>:32768-65535`) and **IPv6** (`is_ipv6=True`, `default_policy="drop"`).
-  * Uses `pulumi-postgresql` (connecting to `127.0.0.1:15432` over `scripts/with_analytics_tunnel.sh` — which reads `analytics_db_private_host` dynamically and opens an SSH ControlSocket tunnel with `trap EXIT` via the non-prod/staging Public Gateway Bastion — or directly to `<analytics_db_ip>:5432` from a VPC CI runner; initial bootstrap uses a targeted pass to provision the RDB and export its IPAM IP first) to create schemas (`staging`, `sandbox`, `prod`) and least-privilege schema grants.
-  * Deploys **Metabase** as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `private_network_id=pn_analytics.id`) with a managed TLS custom domain (`metabase.document-ia.beta.gouv.fr`).
-
-#### Intra-Stack Resource Dependency Graph (`stacks/analytics`)
+* **Resources**:
+  * Creates `pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")` (`172.16.0.0/24`) inside `vpc_id`.
+  * Provisions `pg-analytics-documentia-shared` (PostgreSQL 16, `enable_ipam=True`, `volume_type="sbs_5k"` 20 GB, `encryption_at_rest=True`, `protect=True`, zero `ip_net`, zero `load_balancer`), empty public ACL (`acl_rules=[]`), and database `docia_analytics` (`protect=True`).
+  * Reads the dynamically assigned IPAM IP (`analytics_db_private_host`, `<analytics_db_ip>`) and instantiates both **`scaleway.network.Acl`** resources on `vpc_id` (`protect=True`): **IPv4** (`is_ipv6=False`, `default_policy="drop"`, 6 rules pinned to `<analytics_db_ip>/32:5432` with `src_port_high=65535` + return `32768-65535`) and **IPv6** (`is_ipv6=True`, `default_policy="drop"`, `rules=[]`).
 
 ```mermaid
 flowchart LR
-    REF_BASE[["StackReference: stacks/base (shared)<br/>-> vpc_id, analytics_subnet_cidr, boundary_subnet_cidrs"]] --> PN_ANA["scaleway.network.PrivateNetwork<br/>(analytics-pn-documentia-shared, 172.16.0.0/24)"]
+    REF_BASE[["StackReference: stacks/base (shared)<br/>-> vpc_id, analytics_subnet_cidr, boundary_subnet_cidrs"]] --> PN_ANA["scaleway.network.PrivateNetwork<br/>(pn-analytics-documentia-shared, 172.16.0.0/24)"]
 
-    PN_ANA --> RDB["scaleway.databases.Instance<br/>(pg-analytics-documentia-shared, PG 16, enable_ipam=True, Private Only)"]
+    PN_ANA --> RDB["scaleway.databases.Instance<br/>(pg-analytics-documentia-shared, PG 16, enable_ipam=True, sbs_5k, Private Only)"]
     RDB --> ACL["scaleway.databases.Acl<br/>(Empty public ACL — Zero public IP)"]
-    RDB --> DB["scaleway.databases.Database<br/>(docia_analytics)"]
-    RDB & REF_BASE --> VPC_ACL_V4["scaleway.network.Acl (IPv4)<br/>(default_policy='drop', pn-* -> &lt;analytics_db_ip&gt;/32:5432 + return 32768-65535)"]
-    REF_BASE --> VPC_ACL_V6["scaleway.network.Acl (IPv6)<br/>(is_ipv6=True, default_policy='drop')"]
+    RDB --> DB["scaleway.databases.Database<br/>(docia_analytics, protect=True)"]
+    RDB & REF_BASE --> VPC_ACL_V4["scaleway.network.Acl (IPv4, protect=True)<br/>(default_policy='drop', pn-* -> &lt;analytics_db_ip&gt;/32:5432 + return 32768-65535)"]
+    REF_BASE --> VPC_ACL_V6["scaleway.network.Acl (IPv6, protect=True)<br/>(is_ipv6=True, default_policy='drop', rules=[])"]
 
-    DB --> PG_PROV["pulumi_postgresql.Provider<br/>(Private connection via PGW SSH Bastion or VPC CI runner)"]
-    PG_PROV --> SCH["postgresql.Schema<br/>(staging, sandbox, prod)"]
-    PG_PROV --> R_MB["postgresql.Role + Grant<br/>(metabase: RW public, RO env schemas)"]
-    PG_PROV --> R_ENV["postgresql.Role + Grant (per env)<br/>(docia_&lt;env&gt;_analytics: RW own schema)"]
-    SCH --> R_MB & R_ENV
-
-    PN_ANA & R_MB --> MB_NS["scaleway.containers.Namespace<br/>(metabase-ns-documentia-shared)"]
-    MB_NS --> MB_CTR["scaleway.containers.Container<br/>(metabase@sha256 from Shared Registry, min_scale=1, pn-analytics)"]
-    MB_CTR --> MB_DOM["scaleway.containers.Domain<br/>(metabase.&lt;domain&gt;, Managed Let's Encrypt TLS via OVH CNAME)"]
-
-    ACL & VPC_ACL_V4 & VPC_ACL_V6 & MB_DOM --> OUT[["Export: AnalyticsStackOutput<br/>(stack_data)"]]
-    R_MB & R_ENV --> OUT_SEC[["Export: AnalyticsStackSecrets<br/>(stack_secrets — encrypted)"]]
+    ACL & DB & VPC_ACL_V4 & VPC_ACL_V6 --> OUT[["Export: AnalyticsStackOutput<br/>(stack_data)"]]
+    RDB --> OUT_SEC[["Export: AnalyticsStackSecrets<br/>(stack_secrets — encrypted admin password)"]]
 ```
 
-#### Typed Output Contracts (`stacks/analytics/outputs.py`)
+##### Typed Output Contracts (`stacks/analytics/outputs.py`)
 
 ```python
-class AnalyticsEnvSchemaContract(TypedDict):
-    schema_name: str                  # e.g. "staging", "sandbox", "prod"
-    db_user: str                      # e.g. "docia_staging_analytics"
-
-
 class AnalyticsStackOutput(TypedDict):
     analytics_private_network_id: str
     analytics_subnet_cidr: str        # "172.16.0.0/24"
@@ -1361,14 +1378,68 @@ class AnalyticsStackOutput(TypedDict):
     analytics_db_private_host: str    # IPAM-assigned Private Network IP (e.g. "172.16.0.x" — dynamically pinned /32 in VPC ACL, zero public IP)
     analytics_db_port: int            # 5432
     analytics_db_name: str            # "docia_analytics"
-    metabase_cname_target: str        # Scaleway Serverless Container default domain (target for OVH CNAME)
-    metabase_url: str                 # https://metabase.<domain>
-    metabase_db_user: str             # "metabase"
-    env_schemas: dict[str, AnalyticsEnvSchemaContract]
+    analytics_db_admin_user: str      # Admin role consumed by stacks/postgres_analytics
 
 
 class AnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) under stack_secrets
+    analytics_db_admin_password: str
+```
+
+#### 5.5.2. Layer 1B-2 — `stacks/postgres_analytics` (SQL Schemas/RBAC & Metabase Serverless Container)
+
+* **Scope**: Global shared stack (`env="shared"`).
+* **Upstream Stack Dependencies**:
+  * `stacks/base` (`env="shared"`) $\rightarrow$ `registry_namespace_id`, `registry_endpoint`.
+  * `stacks/analytics` (`env="shared"`) $\rightarrow$ `analytics_private_network_id`, `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `analytics_db_admin_user`, plus `stack_secrets.analytics_db_admin_password`.
+* **Connectivity & Resources**:
+  * `make preview`/`up`/`refresh`/`destroy` automatically runs through `scripts/with_analytics_tunnel.sh` (SSH ControlSocket `/tmp/docia-tun.XXXXXX/s` `chmod 700` via staging Public Gateway Bastion, or `ANALYTICS_BASTION_ENV=sandbox`; `ANALYTICS_DIRECT_CONNECT=1` for private VPC CI runners). Interactive developer SQL access uses `scripts/dbAnalyticsConnection.sh`.
+  * Configures `postgresql.Provider` (`sslmode="require"`, `superuser=False`) to manage 5 protected schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`) + `public`, roles (`docia_<env>_analytics`, `dbt`, `metabase`), `postgresql.GrantRole` (PG 16 `DefaultPrivileges` idempotency), and least-privilege grants.
+  * Verifies the mirrored Metabase image (`metabase_version` + `@sha256:` `metabase_image_digest`) in `registry-documentia-shared` (`scaleway.registry.get_image_output` / `get_image_tag_output`) and deploys the **Metabase Serverless Container** (`min_scale=1`, `max_scale=1`, `port=3000`, `https_connections_only=True`, `private_network_id=pn_analytics.id`, optional `metabase_custom_domain`).
+
+```mermaid
+flowchart LR
+    REF_BASE[["StackReference: stacks/base (shared)<br/>-> registry_namespace_id, registry_endpoint"]]
+    REF_ANA[["StackReference: stacks/analytics (shared)<br/>-> analytics_private_network_id, analytics_db_* + admin secret"]]
+
+    REF_ANA --> PG_PROV["pulumi_postgresql.Provider<br/>(sslmode='require', via scripts/with_analytics_tunnel.sh or VPC CI)"]
+    PG_PROV --> SCH["postgresql.Schema (protect=True)<br/>(data_staging, data_sandbox, data_prod, dbt_dev, dbt_prod)"]
+    PG_PROV --> R_ENV["postgresql.Role + Grant (x3)<br/>(docia_&lt;env&gt;_analytics: RW own data_&lt;env&gt;)"]
+    PG_PROV --> R_DBT["postgresql.Role + GrantRole + Grant + DefaultPrivileges<br/>(dbt: RW dbt_dev/dbt_prod, RO data_*, zero public)"]
+    PG_PROV --> R_MB["postgresql.Role + GrantRole + Grant + DefaultPrivileges<br/>(metabase: RW public, RO dbt_prod only)"]
+    SCH --> R_ENV & R_DBT & R_MB
+
+    REF_BASE --> IMG_CHK["Registry Image & Tag Digest Check<br/>(metabase@sha256 in registry-documentia-shared)"]
+    REF_ANA & R_MB & IMG_CHK --> MB_NS["scaleway.containers.Namespace<br/>(metabase-ns-documentia-shared)"]
+    MB_NS --> MB_CTR["scaleway.containers.Container<br/>(min_scale=1, max_scale=1, https_connections_only=True, pn-analytics)"]
+    MB_CTR --> MB_DOM["scaleway.containers.Domain (optional)<br/>(metabase_custom_domain or native HTTPS public_endpoint)"]
+
+    R_ENV & R_DBT & MB_DOM --> OUT[["Export: PostgresAnalyticsStackOutput<br/>(stack_data)"]]
+    R_ENV & R_DBT & R_MB --> OUT_SEC[["Export: PostgresAnalyticsStackSecrets<br/>(stack_secrets — encrypted)"]]
+```
+
+##### Typed Output Contracts (`stacks/postgres_analytics/outputs.py`)
+
+```python
+class AnalyticsEnvSchemaContract(TypedDict):
+    schema_name: str                  # e.g. "data_staging", "data_sandbox", "data_prod"
+    db_user: str                      # e.g. "docia_staging_analytics"
+
+
+class PostgresAnalyticsStackOutput(TypedDict):
+    analytics_db_private_host: str    # Forwarded IPAM-assigned Private Network IP (e.g. "172.16.0.x")
+    analytics_db_port: int            # 5432
+    analytics_db_name: str            # "docia_analytics"
+    metabase_cname_target: str        # Scaleway Serverless Container default domain (target for OVH CNAME)
+    metabase_url: str                 # https://<metabase_custom_domain or metabase_cname_target>
+    metabase_db_user: str             # "metabase"
+    dbt_db_user: str                  # "dbt"
+    dbt_schemas: dict[str, str]       # {"dev": "dbt_dev", "prod": "dbt_prod"}
+    env_schemas: dict[str, AnalyticsEnvSchemaContract]
+
+
+class PostgresAnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) under stack_secrets
     metabase_db_password: str
+    dbt_db_password: str
     env_db_passwords: dict[str, str]    # {"staging": "...", "sandbox": "...", "prod": "..."}
 ```
 
@@ -1414,7 +1485,7 @@ class ObservabilityStackOutput(TypedDict):
 * **Scope**: **Always** instantiated per environment (`staging`, `sandbox`, `prod`) in both Topology A and Topology B.
 * **Upstream Stack Dependencies**:
   1. `stacks/network` (`get_network_stack_output(network_env)`) $\rightarrow$ `private_network_id` (where `network_env` defaults to `ctx.env` in Topology A, or `"non-prod"` for `staging`/`sandbox` in Topology B).
-  2. `stacks/analytics` (`get_analytics_stack_output("shared")`) $\rightarrow$ `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, and `env_schemas[ctx.env]`.
+  2. `stacks/postgres_analytics` (`get_postgres_analytics_stack_output("shared")`) $\rightarrow$ `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `dbt_schemas`, and `env_schemas[ctx.env]`.
 
 > [!IMPORTANT]
 > **Mandatory Scaleway S3 Per-Bucket Isolation Pattern (Single Project `DocumentIA`)**:
@@ -1429,7 +1500,7 @@ class ObservabilityStackOutput(TypedDict):
 ```mermaid
 flowchart LR
     REF_NET[["StackReference: stacks/network (network_env)<br/>-> private_network_id"]]
-    REF_ANA[["StackReference: stacks/analytics (shared)<br/>-> analytics_db_private_host, env_schemas[env]"]]
+    REF_ANA[["StackReference: stacks/postgres_analytics (shared)<br/>-> analytics_db_private_host, env_schemas[env], dbt_schemas"]]
 
     subgraph S3_BLOCK["1. Private S3, Policy-Less IAM App & Bucket Policy"]
         BKT["scaleway.object.Bucket<br/>(documents-documentia-env, Lifecycle 7d)"]
@@ -1473,10 +1544,10 @@ class DataStackOutput(TypedDict):
     redis_private_host: str           # Private Network IP (172.16.x.x)
     redis_port: int                   # 6379
     redis_tls_enabled: bool           # True
-    analytics_db_private_host: str    # Forwarded IPAM-assigned private IP (e.g. "172.16.0.x") from stacks/analytics
+    analytics_db_private_host: str    # Forwarded IPAM-assigned private IP (e.g. "172.16.0.x") from stacks/postgres_analytics
     analytics_db_port: int
     analytics_db_name: str
-    analytics_db_schema: str          # ANALYTICS_POSTGRES_SCHEMA=<env>
+    analytics_db_schema: str          # ANALYTICS_POSTGRES_SCHEMA=data_<env>
     analytics_db_user: str            # docia_<env>_analytics
 
 
@@ -1553,7 +1624,7 @@ class ClusterStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) u
 * **Upstream Stack Dependencies**:
   1. `stacks/base` (`env="shared"`) $\rightarrow$ `registry_endpoint`, `cockpit_loki_url`.
   2. `stacks/network` (`network_env`) $\rightarrow$ `stack_secrets.cockpit_loki_token`.
-  3. `stacks/analytics` (`env="shared"`) $\rightarrow$ `stack_secrets.env_db_passwords[ctx.env]`.
+  3. `stacks/postgres_analytics` (`env="shared"`) $\rightarrow$ `stack_secrets.env_db_passwords[ctx.env]` and `stack_secrets.dbt_db_password`.
   4. `stacks/data` (`ctx.env`) $\rightarrow$ `s3_bucket_name`, `pg_main_private_host`, `redis_private_host`, `analytics_db_*`, plus `stack_secrets` (`s3_access_key`, `s3_secret_key`, `pg_main_password`, `redis_username`, `redis_password`, `redis_ca_cert`).
   5. `stacks/cluster` (`cluster_env`) $\rightarrow$ `namespaces[ctx.env]`, `ingress_class_name`, `cert_manager_issuer_name`, plus `stack_secrets.kubeconfig`.
   6. **External App Secrets (`pulumi config set --secret`)**: Stored encrypted in `stacks/apps/Pulumi.<env>.yaml` (`OPENAI_API_KEY`, `PROCONNECT_CLIENT_SECRET`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`).
@@ -1567,7 +1638,7 @@ class ClusterStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) u
 | `docia-evals-secret` | `document-ia-evals` | `PROCONNECT_CLIENT_SECRET`, `DOCUMENT_IA_API_KEY` (internal API auth), `LOKI_BEARER_TOKEN` | `PG_MAIN`, `PG_ANALYTICS`, `REDIS`, `S3`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY` |
 | `docia-cron-ppi-secret` | `remove-ppi` CronJob | `PG_MAIN`, `LOKI_BEARER_TOKEN` | `REDIS`, `S3`, `PG_ANALYTICS`, `OPENAI_API_KEY`, `PROCONNECT_*`, `PEPPERS` |
 | `docia-cron-analytics-secret` | `replicate-analytics` CronJob | `PG_MAIN`, `PG_ANALYTICS` (`docia_<env>_analytics`), `LOKI_BEARER_TOKEN` | `REDIS`, `S3`, `OPENAI_API_KEY`, `PROCONNECT_*`, `PEPPERS` |
-| `docia-cron-dbt-secret` | `dbt-transform` CronJob | `PG_ANALYTICS` (`docia_<env>_analytics`), `LOKI_BEARER_TOKEN` | `PG_MAIN`, `REDIS`, `S3`, `OPENAI_API_KEY`, `PROCONNECT_*`, `PEPPERS` |
+| `docia-cron-dbt-secret` | `dbt-transform` CronJob | `PG_ANALYTICS` (`dbt`), `LOKI_BEARER_TOKEN` | `PG_MAIN`, `REDIS`, `S3`, `OPENAI_API_KEY`, `PROCONNECT_*`, `PEPPERS` |
 | `docia-keda-redis-secret` | KEDA `TriggerAuthentication` (`docia-keda-redis-auth`) | `username`, `password`, `ca` (`DataStackSecrets.redis_ca_cert`) | All DBs, S3, Albert, ProConnect, Peppers, Loki |
 
 #### Intra-Stack Resource Dependency Graph (`stacks/apps`)
@@ -1617,13 +1688,13 @@ class AppsStackOutput(TypedDict):
 |---|---|---|---|
 | `vpc_id` / `boundary_subnet_cidrs` / `analytics_subnet_cidr` | `stacks/base (shared)` | `stacks/network (<boundary>)`<br/>`stacks/analytics (shared)` | Attach every isolated `PrivateNetwork` (and `pn-analytics`) to the shared VPC; `stacks/analytics` applies the `/32`-pinned IPv4/IPv6 default-deny VPC Network ACLs using `boundary_subnet_cidrs` |
 | `cockpit_grafana_url` / `cockpit_loki_url` | `stacks/base (shared)` | `stacks/observability (shared)`<br/>`stacks/network (<boundary>)`<br/>`stacks/apps (<env>)` | Provision Grafana dashboards & Cockpit alerts in `stacks/observability`, create scoped push tokens, and supply `LOKI_URL` |
-| `registry_endpoint` | `stacks/base (shared)` | `stacks/apps (<env>)` | Immutable container image references (`rg.fr-par.scw.cloud/registry-documentia-shared/...`) for API, Worker, Console/Evals, and CronJobs |
+| `registry_endpoint` | `stacks/base (shared)` | `stacks/postgres_analytics (shared)`<br/>`stacks/apps (<env>)` | Immutable container image references (`rg.fr-par.scw.cloud/registry-documentia-shared/...`) for Metabase, API, Worker, Console/Evals, and CronJobs |
 | `private_network_id` | `stacks/network (<boundary>)` | `stacks/data (<env>)`<br/>`stacks/cluster (<boundary>)` | Attach Main PostgreSQL RDB, Managed Redis 7+, Kapsule Cluster, and Load Balancer backend to the boundary's private network |
 | `lb_reserved_ip_id` / `lb_public_ip` | `stacks/network (<boundary>)` | `stacks/cluster (<boundary>)`<br/>*(OVH DNS `A` records)* | Bind the single Scaleway Load Balancer via Traefik CCM and expose the fixed IPv4 to point OVH DNS `A` records (`api.*`, `console.*`) |
 | `stack_secrets.cockpit_loki_token` | `stacks/network (<boundary>)` | `stacks/apps (<env>)` | Materialize `LOKI_BEARER_TOKEN` in each workload's role-scoped Kubernetes `v1.Secret` |
-| `analytics_db_private_host` / `port` / `name` | `stacks/analytics (shared)` | `stacks/data (<env>)`<br/>`stacks/apps (<env>)` | Configure private VPC-routed `ANALYTICS_POSTGRES_*` (`<analytics_db_ip>/32:5432`) and Cilium `NetworkPolicy` |
-| `env_schemas[<env>]` + `stack_secrets.env_db_passwords[<env>]` | `stacks/analytics (shared)` | `stacks/data (<env>)`<br/>`stacks/apps (<env>)` | Provide `ANALYTICS_POSTGRES_SCHEMA=<env>` and schema-scoped `pulumi-postgresql` writer credentials |
-| `metabase_cname_target` | `stacks/analytics (shared)` | *(OVH DNS `CNAME` record)* | Target hostname for `metabase.<domain>` in OVH enabling native Let's Encrypt TLS on the Metabase Serverless Container |
+| `analytics_private_network_id` / `analytics_db_private_host` / `port` / `name` + `stack_secrets.analytics_db_admin_password` | `stacks/analytics (shared)` | `stacks/postgres_analytics (shared)` | Attach Metabase Serverless Container to `pn-analytics-documentia-shared` and authenticate `pulumi-postgresql` over SSH tunnel / VPC CI |
+| `analytics_db_private_host` / `env_schemas[<env>]` / `dbt_schemas` + `stack_secrets` (`env_db_passwords[<env>]`, `dbt_db_password`) | `stacks/postgres_analytics (shared)` | `stacks/data (<env>)`<br/>`stacks/apps (<env>)` | Provide private VPC-routed `ANALYTICS_POSTGRES_*` (`<analytics_db_ip>/32:5432`), `ANALYTICS_POSTGRES_SCHEMA=data_<env>`, `dbt` credentials, and Cilium `NetworkPolicy` |
+| `metabase_cname_target` | `stacks/postgres_analytics (shared)` | *(OVH DNS `CNAME` record)* | Target hostname for optional `metabase.<domain>` custom domain in OVH enabling native Let's Encrypt TLS on the Metabase Serverless Container |
 | `pg_main_private_host` / `redis_private_host` | `stacks/data (<env>)` | `stacks/apps (<env>)` | Configure Cilium `NetworkPolicy` allowlists (`:5432`, `:6379`) and KEDA `ScaledObject` Redis Stream address |
 | `s3_bucket_name` / `s3_endpoint_url` | `stacks/data (<env>)` | `stacks/apps (<env>)` | Configure `S3_BUCKET_NAME` and `S3_ENDPOINT_URL` on `document-ia-api` and `document-ia-worker` |
 | `stack_secrets` (DB/Redis/S3 creds + Redis CA) | `stacks/data (<env>)` | `stacks/apps (<env>)` | Materialize role-scoped Kubernetes `core.v1.Secret` objects (`docia-*-secret`) and KEDA `TriggerAuthentication` |
@@ -1635,7 +1706,7 @@ class AppsStackOutput(TypedDict):
 
 ```text
 document-ia-infra/
-├── flake.nix                  # Reproducible Nix DevShell (Python 3.14, uv, Pulumi, scw, awscli2)
+├── flake.nix                  # Reproducible Nix DevShell (Python 3.14, uv, Pulumi, scw, awscli2, skopeo)
 ├── flake.lock                 # Pinned nixpkgs revision
 ├── infra.env                  # Generic non-sensitive config (region, zone, vault path/name)
 ├── .env.local.example         # Template for developer-local Scaleway credentials
@@ -1646,11 +1717,15 @@ document-ia-infra/
 ├── Makefile                   # Standard operational targets (bootstrap, preview, up, destroy, check)
 ├── docs/
 │   ├── ARCHITECTURE.md                  # This document (ADRs, target cloud topology & stack contracts)
+│   ├── STACK_ANALYTICS.md               # Layer 1B runbook (stacks/analytics + stacks/postgres_analytics, RBAC & smoke tests)
 │   ├── SECURITY_AND_SECRETS.md          # Security model, isolation matrix & IAM guidelines
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # CI/CD security policy (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
 │   ├── load_env.sh                      # Sourced by flake.nix: isolation, vault loader, S3 profile setup
 │   ├── bootstrap.sh                     # Idempotent one-time initialization (state bucket + vault secret)
+│   ├── with_analytics_tunnel.sh         # Ephemeral SSH ControlSocket wrapper for stacks/postgres_analytics
+│   ├── dbAnalyticsConnection.sh         # Interactive local SSH tunnel helper (psql / IDE) to pg-analytics
+│   ├── mirror_metabase.sh               # Mirrors Metabase linux/amd64 OCI image via skopeo & pins @sha256 digest
 │   ├── check_vulnerability_policy.py    # Policy D7 validator & OSV Union-Find deduplication
 │   ├── verify_gitleaks_synthetic.sh     # Synthetic Gitleaks probes & .env.local.example check
 │   ├── pre-push                         # Multi-ref Git pre-push hook wrapper
@@ -1662,7 +1737,8 @@ document-ia-infra/
     ├── test/                  # Initial validation stack (zero-cost by default)
     ├── base/                  # Layer 0 (shared): Shared VPC, Cockpit Log Source, Shared Registry
     ├── network/               # Layer 1A (per boundary): Isolated Private Network, Public Gateway (NAT/Bastion), Reserved LB IP, Cockpit Token
-    ├── analytics/             # Layer 1B (shared): pn-analytics, Private Analytics PG 16 (enable_ipam=True), VPC ACLs (IPv4+IPv6 DROP), Schemas/Roles (pulumi-postgresql), Metabase Serverless Container
+    ├── analytics/             # Layer 1B-1 (shared, 0 SSH): pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k), VPC ACLs (IPv4 /32 + IPv6 DROP)
+    ├── postgres_analytics/    # Layer 1B-2 (shared, SSH tunnel): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 (pulumi-postgresql), Metabase Serverless Container
     ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager & custom Loki/Mimir alert rules
     ├── data/                  # Layer 2 (per env): S3 (+ 7d Lifecycle + Bucket Policy), Main PG 16, Redis 7+, Secrets
     ├── cluster/               # Layer 3 (per boundary): Kapsule Private Cluster (Cilium), Node Pools, Traefik + cert-manager, KEDA, Namespaces

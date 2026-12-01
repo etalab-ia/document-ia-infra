@@ -1,0 +1,9 @@
+config:
+  analytics:base_env: "shared"
+  analytics:node_type: "DB-DEV-M"
+  analytics:is_ha_cluster: "false"
+  analytics:volume_type: "sbs_5k"
+  analytics:volume_size_in_gb: "20"
+  analytics:encryption_at_rest: "true"
+  analytics:backup_schedule_retention: "30"
+encryptionsalt: v1:Mpx4ar2FCnE=:v1:UApG3OTYWYb2k+/8:hfGs+asCFsy3wyZ0eNqJrqWnHHTv2A==
