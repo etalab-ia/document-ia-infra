@@ -311,7 +311,12 @@ def build_analytics_stack(
     admin_password = random.RandomPassword(
         ctx.resource_name("pg-analytics-admin-pwd"),
         length=32,
-        special=False,
+        special=True,
+        override_special="-_=+!#^*()",
+        min_lower=1,
+        min_upper=1,
+        min_numeric=1,
+        min_special=1,
         opts=ctx.protect_options(protect=True),
     )
 

@@ -231,7 +231,12 @@ def test_build_analytics_stack_nominal() -> None:
         assert pwd is not None
         assert pwd.type_token == "random:index/randomPassword:RandomPassword"
         assert pwd.inputs["length"] == 32
-        assert pwd.inputs["special"] is False
+        assert pwd.inputs["special"] is True
+        assert pwd.inputs["overrideSpecial"] == "-_=+!#^*()"
+        assert pwd.inputs["minLower"] == 1
+        assert pwd.inputs["minUpper"] == 1
+        assert pwd.inputs["minNumeric"] == 1
+        assert pwd.inputs["minSpecial"] == 1
 
         # 3. PostgreSQL 16 RDB (IPAM, 0 public IP, 0 load_balancer, backup 30j)
         pg = mocks.find_resource("pg-analytics-documentia-shared")
