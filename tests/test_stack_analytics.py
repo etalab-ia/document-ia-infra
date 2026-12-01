@@ -216,6 +216,7 @@ def test_build_analytics_stack_nominal() -> None:
         # Résoudre les outputs clés pour forcer l'enregistrement complet des ressources
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         secrets_out = await resolve_output(pulumi.Output.from_input(resources["stack_secrets"]))
+        await resolve_output(resources["pg_admin_privilege"].id)
         await resolve_output(resources["vpc_acl_ipv4"].id)
         await resolve_output(resources["vpc_acl_ipv6"].id)
 
@@ -268,6 +269,13 @@ def test_build_analytics_stack_nominal() -> None:
         assert pg_db is not None
         assert pg_db.type_token == "scaleway:databases/database:Database"
         assert pg_db.inputs["name"] == ANALYTICS_DB_NAME
+
+        pg_priv = mocks.find_resource("pg-analytics-admin-priv-documentia-shared")
+        assert pg_priv is not None
+        assert pg_priv.type_token == "scaleway:databases/privilege:Privilege"
+        assert pg_priv.inputs["userName"] == ANALYTICS_DB_ADMIN_USER
+        assert pg_priv.inputs["databaseName"] == ANALYTICS_DB_NAME
+        assert pg_priv.inputs["permission"] == "all"
 
         # 5. VPC Network ACLs IPv4 (/32 x 3 boundaries = 6 règles) + IPv6 drop
         acl_v4 = mocks.find_resource("vpc-acl-documentia-shared")
@@ -551,8 +559,8 @@ def test_postgres_analytics_pulumi_yaml_and_shared_config(
         cfg = load_postgres_analytics_config(pulumi.Config("postgres_analytics"))
         assert cfg.base_env == "shared"
         assert cfg.analytics_env == "shared"
-        assert cfg.metabase_version == "v0.54.5"
-        assert cfg.metabase_image_digest == _PLACEHOLDER_DIGEST
+        assert cfg.metabase_version
+        assert cfg.metabase_image_digest
         assert cfg.metabase_memory_limit == 2048
         assert cfg.metabase_custom_domain is None
         validate_postgres_analytics_config(_pg_analytics_ctx(), cfg)

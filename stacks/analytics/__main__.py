@@ -72,6 +72,7 @@ class AnalyticsStackResources(TypedDict):
     pg_instance: scaleway.databases.Instance
     pg_acl: scaleway.databases.Acl
     pg_database: scaleway.databases.Database
+    pg_admin_privilege: scaleway.databases.Privilege
     vpc_acl_ipv4: scaleway.network.Acl
     vpc_acl_ipv6: scaleway.network.Acl
     stack_data: dict[str, Any]
@@ -360,6 +361,16 @@ def build_analytics_stack(
         opts=ctx.protect_options(protect=True),
     )
 
+    pg_admin_privilege = scaleway.databases.Privilege(
+        ctx.resource_name("pg-analytics-admin-priv"),
+        instance_id=pg_instance.id,
+        user_name=ANALYTICS_DB_ADMIN_USER,
+        database_name=pg_database.name,
+        permission="all",
+        region=ctx.region,
+        opts=pulumi.ResourceOptions(depends_on=[pg_database]),
+    )
+
     analytics_db_ip = pg_instance.private_network.apply(_extract_private_network_ip)
     analytics_db_port = pg_instance.private_network.apply(_extract_private_network_port)
 
@@ -420,6 +431,7 @@ def build_analytics_stack(
         "pg_instance": pg_instance,
         "pg_acl": pg_acl,
         "pg_database": pg_database,
+        "pg_admin_privilege": pg_admin_privilege,
         "vpc_acl_ipv4": vpc_acl_ipv4,
         "vpc_acl_ipv6": vpc_acl_ipv6,
         "stack_data": stack_data,
