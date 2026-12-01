@@ -773,7 +773,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert ctr.inputs["minScale"] == 1
         assert ctr.inputs["maxScale"] == 1
         assert ctr.inputs["port"] == 3000
-        assert ctr.inputs["memoryLimitBytes"] == 2048 * 1024 * 1024
+        assert ctr.inputs["memoryLimitBytes"] == 2048 * 1_000_000
         assert "memoryLimit" not in ctr.inputs
         assert ctr.inputs["privateNetworkId"] == "fr-par/pn-analytics-documentia-shared-id"
         assert ctr.inputs["privacy"] == "public"
