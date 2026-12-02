@@ -154,17 +154,26 @@ def test_data_env_yaml_has_no_secrets_and_loads_cleanly(
 ) -> None:
     yaml_path = _REPO_ROOT / "stacks" / "data" / f"Pulumi.{env}.yaml"
     raw_text = yaml_path.read_text(encoding="utf-8")
-    # Zéro UUID ou secret en clair dans les fichiers versionnés
+    # Zéro UUID ou clé d'accès Scaleway en clair dans les fichiers versionnés
     assert _UUID_RE.search(raw_text) is None
-    assert "secure:" not in raw_text
+    assert re.search(r"SCW[A-Z0-9]{17}", raw_text) is None
 
     parsed = yaml.safe_load(raw_text)
     config_map: dict[str, Any] = dict(parsed["config"])
-    assert "data:s3_iam_application_id" not in config_map
-    assert "data:s3_access_key" not in config_map
-    assert "data:s3_secret_key" not in config_map
+    # Toute clé sensible présente doit être chiffrée Pulumi (`secure: v1:...`)
+    for secret_key in (
+        "data:s3_iam_application_id",
+        "data:s3_access_key",
+        "data:s3_secret_key",
+    ):
+        if secret_key in config_map:
+            secret_entry = config_map[secret_key]
+            assert isinstance(secret_entry, dict)
+            assert set(secret_entry.keys()) == {"secure"}
+            assert isinstance(secret_entry["secure"], str)
+            assert secret_entry["secure"].startswith("v1:")
 
-    # Injection en mémoire des 3 secrets requis pour tester `load_data_config`
+    # Remplacement en mémoire par des valeurs synthétiques pour tester `load_data_config` hors-ligne
     config_map["data:s3_iam_application_id"] = _TEST_APP_ID
     config_map["data:s3_access_key"] = _TEST_ACCESS_KEY
     config_map["data:s3_secret_key"] = _TEST_SECRET_KEY
@@ -356,6 +365,7 @@ def test_build_data_stack_staging_topology_a() -> None:
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         secrets_out = await resolve_output(pulumi.Output.from_input(resources["stack_secrets"]))
         await resolve_output(resources["s3_bucket_acl"].id)
+        await resolve_output(resources["s3_bucket_sse"].id)
         await resolve_output(resources["s3_bucket_policy"].id)
         await resolve_output(resources["pg_acl"].id)
         await resolve_output(resources["pg_privilege_api"].id)
@@ -388,6 +398,18 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert bucket_acl.inputs["acl"] == "private"
         assert bucket_acl.inputs["projectId"] == _PROJECT_ID
         assert bucket_acl.inputs["region"] == "fr-par"
+
+        bucket_sse = mocks.find_resource("documents-sse-documentia-staging")
+        assert bucket_sse is not None
+        assert bucket_sse.type_token == (
+            "scaleway:object/bucketServerSideEncryptionConfiguration:"
+            "BucketServerSideEncryptionConfiguration"
+        )
+        assert bucket_sse.inputs["projectId"] == _PROJECT_ID
+        assert bucket_sse.inputs["region"] == "fr-par"
+        sse_rules = bucket_sse.inputs["rules"]
+        assert len(sse_rules) == 1
+        assert sse_rules[0]["applyServerSideEncryptionByDefault"]["sseAlgorithm"] == "AES256"
 
         bucket_policy = mocks.find_resource("documents-policy-documentia-staging")
         assert bucket_policy is not None

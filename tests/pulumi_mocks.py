@@ -359,7 +359,13 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             bucket = str(state.get("bucket", args.name))
             resource_id = f"{region}/{bucket}"
             state.setdefault("acl", "private")
-        elif args.typ == "scaleway:object/bucketPolicy:BucketPolicy":
+        elif args.typ in {
+            "scaleway:object/bucketPolicy:BucketPolicy",
+            (
+                "scaleway:object/bucketServerSideEncryptionConfiguration:"
+                "BucketServerSideEncryptionConfiguration"
+            ),
+        }:
             region = str(state.get("region", "fr-par"))
             bucket = str(state.get("bucket", args.name))
             resource_id = f"{region}/{bucket}"

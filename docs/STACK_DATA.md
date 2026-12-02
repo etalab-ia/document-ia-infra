@@ -10,7 +10,7 @@ This document specifies the architecture, security invariants, GDPR retention co
 
 It provisions **100% isolated data services per environment** inside the single Scaleway Project (`DocumentIA`, region `fr-par`, zone `fr-par-1`):
 
-1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** targeting a DINUM org-managed, policy-less IAM Application (`s3-app-documentia-<env>`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
+1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) + `scaleway.object.BucketServerSideEncryptionConfiguration` (**`SSE-S3` / `AES256`** default server-side encryption at rest) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** targeting a DINUM org-managed, policy-less IAM Application (`s3-app-documentia-<env>`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
 2. **100% Private Main PostgreSQL 16** (`pg-main-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (`enable_ipam=True`), empty public ACL (`acl_rules=[]`), `sbs_5k` storage with `encryption_at_rest=True`, same-region backups (`fr-par`) capped at **7 days** (GDPR-aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7`), HA 2-node cluster + `protect=True` in `prod`, database `document_ia`, and **3 distinct roles** (`docia_<env>_admin` kept internal to encrypted state; `docia_<env>_api` and `docia_<env>_worker` exported in encrypted `stack_secrets` for Kubernetes pods).
 3. **100% Private Managed Redis 8.6.6 (`>= 7.0`)** (`redis-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (zero public endpoint, zero public ACLs), **`tls_enabled=True`** (CA certificate PEM exported in `stack_secrets` for apps and KEDA), **`maxmemory-policy=noeviction`** enforced at plan-time, Standalone (`cluster_size=1`) in `staging`/`sandbox` and **HA Primary+Standby (`cluster_size=2`)** in `prod`.
 
@@ -25,11 +25,12 @@ flowchart LR
     REF_ANA[["StackReference: stacks/postgres_analytics (shared)<br/>-> analytics_db_*, env_schemas[env]"]]
     CFG[["Pulumi.&lt;env&gt;.yaml (Encrypted Secrets)<br/>s3_iam_application_id, s3_access_key, s3_secret_key"]]
 
-    subgraph S3["1. S3 Documents (Zero scaleway.iam.* · RGPD 7d)"]
+    subgraph S3["1. S3 Documents (Zero scaleway.iam.* · SSE-S3 · RGPD 7d)"]
         BKT["scaleway.object.Bucket<br/>documents-documentia-&lt;env&gt;<br/>expiration=7d, multipart=1d, protect=prod"]
         ACL["scaleway.object.BucketAcl<br/>acl='private', project_id=DocumentIA"]
+        SSE["scaleway.object.BucketServerSideEncryptionConfiguration<br/>SSE-S3 (AES256) default encryption at rest"]
         POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · bare resources · 0 Deny"]
-        BKT --> ACL & POL
+        BKT --> ACL & SSE & POL
         CFG --> POL
     end
 
@@ -50,7 +51,7 @@ flowchart LR
         REF_NET & R_PWD --> R_CL
     end
 
-    ACL & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
+    ACL & SSE & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
     CFG & PG_PWD & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 8 encrypted keys)"]]
 ```
 
@@ -71,7 +72,7 @@ Because all environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state 
    - Grants **strictly 5 S3 actions**: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`.
    - **Never adds a blanket `Deny` statement**, preserving access for human developers (`user_id`) and the CI admin key.
    - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
-   - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`.
+   - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `scaleway.object.BucketServerSideEncryptionConfiguration` enforces default server-side encryption at rest (**`SSE-S3` / `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, `BucketServerSideEncryptionConfiguration`, and `BucketPolicy`.
 
 ```mermaid
 sequenceDiagram
@@ -203,8 +204,9 @@ Verify every Stage Gate criterion before proceeding to Layer 4 (`stacks/apps`):
    Using the **exact same credentials** (`s3-app-documentia-staging`):
    - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
    - `aws s3 ls s3://documents-documentia-prod --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
-3. **S3 Lifecycle & ACL**:
+3. **S3 Lifecycle, Encryption (`SSE-S3`) & ACL**:
    - `aws s3api get-bucket-lifecycle-configuration --bucket documents-documentia-staging --endpoint-url https://s3.fr-par.scw.cloud` confirms `Expiration.Days = 7` and `AbortIncompleteMultipartUpload.DaysAfterInitiation = 1`.
+   - `aws s3api get-bucket-encryption --bucket documents-documentia-staging --endpoint-url https://s3.fr-par.scw.cloud` confirms default server-side encryption `ApplyServerSideEncryptionByDefault.SSEAlgorithm = AES256`.
 4. **Main PostgreSQL 16 (100% private + Alembic DDL check via Bastion)**:
    - `scw rdb instance get <pg_main_instance_id> region=fr-par` confirms **zero public endpoint / IP**, `backup_same_region: true`, `backup_schedule_retention: 7`.
    - Through an SSH Bastion tunnel (`stacks/network`), connect with `psql` as `docia_staging_api` to `document_ia`, run `SELECT version();` (PostgreSQL 16) and verify `CREATE TABLE _smoke_test (id int); DROP TABLE _smoke_test;` succeeds, then connect as `docia_staging_worker` and confirm `SELECT 1;`.

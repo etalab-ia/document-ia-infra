@@ -21,3 +21,9 @@ config:
   #   pulumi -C stacks/data config set --stack prod --secret data:s3_iam_application_id "<IAM_APPLICATION_UUID>"
   #   pulumi -C stacks/data config set --stack prod --secret data:s3_access_key "<SCW_ACCESS_KEY>"
   #   pulumi -C stacks/data config set --stack prod --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"
+
+  data:s3_access_key:
+    secure: v1:2W6jQ6c7OerTu4RU:j+hu82PKm5HjeFNhLt8P6hlOKrAmaOlK7vPnb4MmCu1F9nuU
+  data:s3_secret_key:
+    secure: v1:gz1gDZUnDuiMP4wW:/32QBlwOqrTHE503uwq3C1oZSjKvO5azKawywmUYugZ4tCmDqFMp7yXWi1flRILsMDJ4aw==
+encryptionsalt: v1:fOswAGze/zc=:v1:BqQaVnIElQQRHFaU:RC47XaRGltfLBXILMX7k03Q96RwEXA==
