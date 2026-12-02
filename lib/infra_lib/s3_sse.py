@@ -116,7 +116,9 @@ class S3BucketSseProvider(pulumi.dynamic.ResourceProvider):
         ]
         content_md5: str | None = None
         if body:
-            content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+            content_md5 = base64.b64encode(
+                hashlib.md5(body, usedforsecurity=False).digest()
+            ).decode("ascii")
             headers_to_sign.append(("content-md5", content_md5))
 
         headers_to_sign.sort(key=lambda pair: pair[0])
@@ -195,6 +197,24 @@ class S3BucketSseProvider(pulumi.dynamic.ResourceProvider):
         access_key, secret_key = self._read_scw_credentials()
         ssl_context = ssl.create_default_context()
 
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(
+                self,
+                req: Any,
+                fp: Any,
+                code: int,
+                msg: str,
+                headers: Any,
+                newurl: str,
+            ) -> None:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    code,
+                    "Redirects are disabled for Scaleway S3 SSE requests",
+                    headers,
+                    fp,
+                )
+
         def _redact(text: str, auth_header: str, signature: str) -> str:
             sanitized = text
             for secret in (secret_key, access_key, auth_header, signature):
@@ -207,6 +227,11 @@ class S3BucketSseProvider(pulumi.dynamic.ResourceProvider):
             )
             sanitized = re.sub(r"[\x00-\x1f\x7f]+", " ", sanitized)
             return sanitized[:512]
+
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl_context),
+            _NoRedirectHandler(),
+        )
 
         max_attempts = 3
         last_error: Exception | None = None
@@ -223,7 +248,7 @@ class S3BucketSseProvider(pulumi.dynamic.ResourceProvider):
             data: bytes | None = body if body else None
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=15, context=ssl_context) as response:
+                with opener.open(req, timeout=15) as response:
                     return int(response.getcode() or 200)
             except urllib.error.HTTPError as exc:
                 try:
@@ -353,7 +378,7 @@ class S3BucketSseProvider(pulumi.dynamic.ResourceProvider):
             method="DELETE",
             bucket_name=bucket_name,
             region=region,
-            allow_statuses=(403, 404),
+            allow_statuses=(404,),
         )
 
 

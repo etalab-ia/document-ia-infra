@@ -17,7 +17,7 @@ config:
   data:redis_tls_enabled: "true"
   data:redis_maxmemory_policy: "noeviction"
   # Identifiants IAM S3 geres par l'organisation DINUM (zero ressource scaleway.iam.* dans Pulumi).
-  # A renseigner obligatoirement en mode secret avant le premier `make preview stack=data env=sandbox` :
+  # Les 3 identifiants sont deja chiffres ci-dessous ; utiliser ces commandes pour les initialiser ou les renouveler (rotation) :
   #   pulumi -C stacks/data config set --stack sandbox --secret data:s3_iam_application_id "<IAM_APPLICATION_UUID>"
   #   pulumi -C stacks/data config set --stack sandbox --secret data:s3_access_key "<SCW_ACCESS_KEY>"
   #   pulumi -C stacks/data config set --stack sandbox --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"

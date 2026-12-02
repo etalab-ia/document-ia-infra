@@ -10,7 +10,7 @@ This document specifies the architecture, security invariants, GDPR retention co
 
 It provisions **100% isolated data services per environment** inside the single Scaleway Project (`DocumentIA`, region `fr-par`, zone `fr-par-1`):
 
-1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) + `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, SigV4 `PutBucketEncryption` **`SSE-ONE` / `SSE-S3` `AES256`** default server-side encryption at rest, bypassing the `aws-sdk-go-v2` checksum `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** targeting a DINUM org-managed, policy-less IAM Application (`s3-app-documentia-<env>`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
+1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) + `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, SigV4 `PutBucketEncryption` **`SSE-ONE` / `SSE-S3` `AES256`** default server-side encryption at rest, bypassing the `aws-sdk-go-v2` checksum `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** evaluated in intersection (**IAM Policy ∩ BucketPolicy**) with a DINUM org-managed IAM Application (`s3-app-documentia-<env>`) holding a minimal object-level IAM Policy on `DocumentIA` (never `ObjectStorageFullAccess`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
 2. **100% Private Main PostgreSQL 16** (`pg-main-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (`enable_ipam=True`), empty public ACL (`acl_rules=[]`), `sbs_5k` storage with `encryption_at_rest=True`, same-region backups (`fr-par`) capped at **7 days** (GDPR-aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7`), HA 2-node cluster + `protect=True` in `prod`, database `document_ia`, and **3 distinct roles** (`docia_<env>_admin` kept internal to encrypted state; `docia_<env>_api` and `docia_<env>_worker` exported in encrypted `stack_secrets` for Kubernetes pods).
 3. **100% Private Managed Redis 8.6.6 (`>= 7.0`)** (`redis-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (zero public endpoint, zero public ACLs), **`tls_enabled=True`** (CA certificate PEM exported in `stack_secrets` for apps and KEDA), **`maxmemory-policy=noeviction`** enforced at plan-time, Standalone (`cluster_size=1`) in `staging`/`sandbox` and **HA Primary+Standby (`cluster_size=2`)** in `prod`.
 
@@ -30,7 +30,8 @@ flowchart LR
         ACL["scaleway.object.BucketAcl<br/>acl='private', project_id=DocumentIA"]
         SSE["S3BucketServerSideEncryption (lib/infra_lib/s3_sse.py)<br/>SigV4 PutBucketEncryption · SSE-ONE / SSE-S3 (AES256)"]
         POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · bare resources · 0 Deny"]
-        BKT --> ACL & SSE & POL
+        BKT --> ACL & SSE
+        ACL & SSE --> POL
         CFG --> POL
     end
 
@@ -59,43 +60,54 @@ flowchart LR
 
 ## 2. Security Architecture & Plan-Time Guardrails
 
-### 2.1 S3 Per-Bucket Isolation Without Project-Wide IAM Policy (DINUM Governance)
+### 2.1 S3 Per-Bucket Isolation (`IAM Policy ∩ BucketPolicy`, DINUM Governance)
 
-Because all environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket coexist inside the single Scaleway project **`DocumentIA`**, attaching a project-wide `ObjectStorage*` IAM policy to an application identity would grant access to **every bucket in the project**.
+All environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket coexist inside the single Scaleway project **`DocumentIA`**. On Scaleway Object Storage (verified live), access authorization is evaluated as the **intersection of IAM Policy and BucketPolicy (`IAM Policy ∩ BucketPolicy`)**: a request targeting a bucket with an attached `BucketPolicy` succeeds only when **both** the caller's IAM Policy **and** the bucket's `BucketPolicy` authorize the action.
 
-`stacks/data` enforces strict per-bucket isolation through three complementary invariants:
+`stacks/data` enforces per-bucket cross-environment isolation through three complementary invariants:
 
-1. **Zero `scaleway.iam.*` resources in Pulumi**: Under DINUM Organization governance, Pulumi operators do not hold organization-level `IAMManager` rights. The DINUM organization administrator pre-creates one IAM Application per environment (`s3-app-documentia-{staging,sandbox,prod}`) with **zero IAM policies attached** and one API key configured with **Preferred Project for Object Storage = `DocumentIA`**.
-2. **Implicit Deny everywhere else**: With zero project-wide IAM policies attached, Scaleway denies every API call (RDB, Redis, Kapsule, Secret Manager, Registry, and all other S3 buckets — including `documents-documentia-prod` and `$PULUMI_STATE_BUCKET`) by default.
-3. **Explicit per-bucket `scaleway.object.BucketPolicy`** on `documents-documentia-<env>`:
-   - Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, `Principal: {"SCW": ["application_id:<uuid>"]}`, bare bucket resource names `["<bucket>", "<bucket>/*"]` without `arn:`).
+1. **Zero `scaleway.iam.*` resources in Pulumi (Pre-created DINUM IAM Applications + Minimal Object-Level IAM Policy)**: Under DINUM Organization governance, Pulumi operators do not hold organization-level `IAMManager` rights. The DINUM organization administrator pre-creates one IAM Application per environment (`s3-app-documentia-{staging,sandbox,prod}`) with an API key configured with **Preferred Project for Object Storage = `DocumentIA`** and a **minimal object-level IAM Policy** scoped to project `DocumentIA`:
+   - **Granted permission sets**: **`ObjectStorageObjectsRead`**, **`ObjectStorageObjectsWrite`**, **`ObjectStorageObjectsDelete`** (plus **`ObjectStorageBucketsRead`** if required for `ListBucket`).
+   - **Strictly prohibited**: **`ObjectStorageFullAccess`** must **never** be attached (it would grant bucket administration actions such as `PutBucketPolicy`, `DeleteBucketPolicy`, `CreateBucket`, and `DeleteBucket`, allowing a compromised workload to remove or rewrite bucket policies).
+   - All other Scaleway services (RDB, Redis, Kapsule, Secret Manager, Registry) remain denied by default.
+2. **Explicit per-bucket `scaleway.object.BucketPolicy`** on `documents-documentia-<env>` (cross-environment isolation):
+   - Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, `Principal: {"SCW": ["application_id:<uuid>"]}`, bare bucket resource names `["<bucket>", "<bucket>/*"]` without `arn:`, zero `Deny` statements).
    - Grants **strictly 5 S3 actions**: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`.
+   - **Cross-environment isolation (`staging` / `sandbox` / `prod`)**: Because every `documents-documentia-<env>` bucket attaches its own `BucketPolicy` matching exclusively its environment's `application_id:<uuid>`, Scaleway's `IAM Policy ∩ BucketPolicy` evaluation strictly blocks any cross-environment access (`403 AccessDenied`).
    - **Deliberate operator read-lock (PII protection)**: Under Scaleway Object Storage's native policy model (`Version: "2023-04-17"`), attaching a single `Allow` statement targeting `application_id:<uuid>` (with no second human/operator statement) **deliberately locks out bucket content reads even for human operators in the Scaleway Console** — protecting uploaded citizen documents (PII) — while operators retain only break-glass administrative capability to manage the policy itself (`DeleteBucketPolicy` / `PutBucketPolicy`).
    - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
    - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, autonomous Python stdlib dynamic provider using AWS SigV4 `PutBucketEncryption` without CRC32 checksum headers to work around the `aws-sdk-go-v2` `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) enforces default server-side encryption at rest (**`SSE-ONE` / `SSE-S3` `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`.
+3. **Follow-up Hardening Required Before Production Go-Live (`$PULUMI_STATE_BUCKET`)**:
+   - Because each `s3-app-documentia-<env>` identity carries object-level IAM permissions on project `DocumentIA`, any bucket in `DocumentIA` that has **no** `BucketPolicy` (notably `$PULUMI_STATE_BUCKET`) would otherwise remain reachable by those application identities.
+   - **Action tracked before `prod` launch**: attach an explicit **`Effect: "Deny"` `BucketPolicy`** on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s of `s3-app-documentia-{staging,sandbox,prod}`. Using an explicit `Deny` scoped solely to those 3 application principals blocks all runtime workloads from accessing Pulumi state without blocking human operators or CI pipelines.
 
 ```mermaid
 sequenceDiagram
     participant Pod as API / Worker Pod (env=staging)
     participant S3 as Scaleway Object Storage (fr-par)
     participant StgBkt as documents-documentia-staging
-    participant OtherBkt as Pulumi State Bucket / prod Bucket
+    participant ProdBkt as documents-documentia-prod
+    participant StateBkt as $PULUMI_STATE_BUCKET
 
-    Note over Pod: IAM Identity: s3-app-documentia-staging<br/>ZERO project-wide IAM Policy
+    Note over Pod: IAM Identity: s3-app-documentia-staging<br/>Minimal IAM Policy (ObjectsRead/Write/Delete, NO FullAccess)
     Pod->>S3: PutObject / GetObject / DeleteObject -> documents-documentia-staging
-    S3->>StgBkt: Evaluate BucketPolicy (Principal SCW: application_id:<stg_uuid>)
-    StgBkt-->>Pod: 200 OK (Explicit Allow on 5 S3 actions)
+    S3->>StgBkt: IAM Policy ∩ BucketPolicy (Principal SCW: application_id:<stg_uuid>)
+    StgBkt-->>Pod: 200 OK (Allowed by both IAM Policy and BucketPolicy)
 
-    Pod->>S3: ListBucket / GetObject -> $PULUMI_STATE_BUCKET or documents-documentia-prod
-    S3->>OtherBkt: No IAM Policy + No BucketPolicy Allow
-    OtherBkt-->>Pod: 403 AccessDenied (Implicit Deny)
+    Pod->>S3: ListBucket / GetObject -> documents-documentia-prod
+    S3->>ProdBkt: IAM Policy ∩ BucketPolicy (only prod application_id allowed)
+    ProdBkt-->>Pod: 403 AccessDenied (Blocked by BucketPolicy)
+
+    Pod->>S3: ListBucket / GetObject -> $PULUMI_STATE_BUCKET
+    S3->>StateBkt: Pre-prod hardening: explicit Effect=Deny for the 3 s3-app application_ids
+    StateBkt-->>Pod: 403 AccessDenied (Blocked by explicit Deny; operators/CI unaffected)
 ```
 
 #### Why a Custom Dynamic Provider for S3 SSE-ONE (`AES256`) Instead of `scaleway.object.BucketServerSideEncryptionConfiguration`?
 
 1. **Root cause (`pulumiverse-scaleway@1.62.1`)**: The native `scaleway.object.BucketServerSideEncryptionConfiguration` resource systematically fails during `pulumi up` with `403 SignatureDoesNotMatch` on `PutBucketEncryption` because `aws-sdk-go-v2` injects default CRC32 checksum headers that Scaleway Object Storage rejects during signature verification (the exact same SDK incompatibility that requires `request_checksum_calculation="when_required"` in `document-ia` and `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` with AWS CLI v2).
-2. **How `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`) works**: It is a self-contained **100% Python stdlib** Pulumi dynamic provider (zero additional dependencies) that signs `PUT /{bucket}?encryption=` directly with AWS SigV4 using `Content-MD5` and `x-amz-content-sha256` with **zero CRC32 checksum headers**. **Zero credentials are stored in the Pulumi state**: `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` are read exclusively from the runtime environment and redacted from any error message. The provider implements the full Pulumi lifecycle (`create`, `diff`, `update`, `delete`).
-3. **Ordering invariant (`depends_on=[s3_bucket_acl, s3_bucket_sse]`)**: Because Scaleway's `BucketPolicy` immediately restricts operator access to the bucket as soon as it is applied, `s3_bucket_policy` explicitly declares `depends_on=[s3_bucket_acl, s3_bucket_sse]`. This guarantees that both the private ACL (`acl="private"`) and default `AES256` encryption (`PutBucketEncryption`) are always applied **before** the bucket policy locks operator access.
+2. **How `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`) works**: It is a self-contained **100% Python stdlib** Pulumi dynamic provider (zero additional dependencies) that signs `PUT /{bucket}?encryption=` directly with AWS SigV4 using `Content-MD5` and `x-amz-content-sha256` with **zero CRC32 checksum headers** and HTTP redirects disabled (`_NoRedirectHandler`). **Zero credentials are stored in the Pulumi state**: `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` are read exclusively from the runtime environment and redacted from any error message. The provider implements `create`, `diff`, `update`, and `delete` — **`read()` is intentionally not implemented** because Scaleway's `BucketPolicy` locking operator access on `documents-documentia-<env>` also blocks `GetBucketEncryption` (`403 AccessDenied`), which would cause `make refresh` to fail.
+3. **Ordering invariant (`depends_on=[s3_bucket_acl, s3_bucket_sse]`) & break-glass migration**: Because Scaleway's `BucketPolicy` immediately restricts operator access to the bucket as soon as it is applied, `s3_bucket_policy` explicitly declares `depends_on=[s3_bucket_acl, s3_bucket_sse]`. This guarantees that both the private ACL (`acl="private"`) and default `AES256` encryption (`PutBucketEncryption`) are always applied **before** the bucket policy locks operator access. If `s3_bucket_sse` ever needs to be applied or migrated on an existing bucket that already has its `BucketPolicy` attached, execute the break-glass policy removal first — `aws s3api delete-bucket-policy --bucket documents-documentia-<env> --endpoint-url https://s3.fr-par.scw.cloud` — then run `make up stack=data env=<env>` (which re-applies `s3_bucket_sse` and immediately restores `s3_bucket_policy`).
 4. **Criterion for returning to the native resource**: As soon as a future release of `pulumiverse-scaleway` fixes `PutBucketEncryption` request signing against Scaleway Object Storage, `S3BucketServerSideEncryption` can be replaced cleanly by `scaleway.object.BucketServerSideEncryptionConfiguration`.
 
 ### 2.2 Main PostgreSQL 16 (100% Private, GDPR 7-Day Retention & User Separation)
@@ -178,7 +190,9 @@ class DataStackSecrets(TypedDict):
 
 Before deploying `stacks/data` for an environment `<env>` (`staging`, `sandbox`, `prod`), the DINUM organization administrator must provision in the Scaleway Console:
 
-1. **Create IAM Application**: `s3-app-documentia-<env>` with **zero IAM policies attached** (no `ObjectStorage*`, no project/org permissions).
+1. **Create IAM Application**: `s3-app-documentia-<env>` and attach a **minimal object-level IAM Policy** scoped strictly to project `DocumentIA`:
+   - Permission sets: **`ObjectStorageObjectsRead`**, **`ObjectStorageObjectsWrite`**, **`ObjectStorageObjectsDelete`** (plus **`ObjectStorageBucketsRead`** if required for `ListBucket`).
+   - **Never attach `ObjectStorageFullAccess`** (which would grant `PutBucketPolicy` / `DeleteBucketPolicy` / `CreateBucket` / `DeleteBucket`).
 2. **Generate API Key** on `s3-app-documentia-<env>` with **Preferred Project for Object Storage = `DocumentIA`**.
 3. **Store all 3 values encrypted** in Pulumi stack config (never commit plaintext keys or UUIDs):
 
@@ -188,6 +202,8 @@ pulumi -C stacks/data config set --stack <env> --secret data:s3_iam_application_
 pulumi -C stacks/data config set --stack <env> --secret data:s3_access_key "<SCW_ACCESS_KEY>"
 pulumi -C stacks/data config set --stack <env> --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"
 ```
+
+4. **Pre-Production Hardening (`$PULUMI_STATE_BUCKET`)**: Before going live in `prod`, attach an explicit `Effect: "Deny"` `BucketPolicy` on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s of `s3-app-documentia-{staging,sandbox,prod}` so runtime workloads cannot access Pulumi state while operators and CI remain unaffected.
 
 ### 4.2 Deployment & Live Smoke-Test Checklist (`staging`, `sandbox`, `prod`)
 
@@ -229,13 +245,13 @@ Verify every Stage Gate criterion before proceeding to Layer 4 (`stacks/apps`):
 1. **S3 Positive Test (isolated app credentials)**:
    Using the `s3_access_key` / `s3_secret_key` of `s3-app-documentia-staging` against `https://s3.fr-par.scw.cloud`:
    - `PutObject`, `GetObject`, and `DeleteObject` on `documents-documentia-staging` $\rightarrow$ **200 OK**.
-2. **S3 Negative Test (CRITICAL — Implicit Deny proof)**:
+2. **S3 Negative Test (CRITICAL — Cross-Environment & State Bucket Isolation)**:
    Using the **exact same credentials** (`s3-app-documentia-staging`):
-   - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
-   - `aws s3 ls s3://documents-documentia-prod --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
+   - `aws s3 ls s3://documents-documentia-prod --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`** (enforced by `documents-documentia-prod`'s `BucketPolicy`).
+   - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`** (once the pre-production `Effect: "Deny"` `BucketPolicy` targeting the 3 `s3-app-documentia-*` `application_id`s is applied on `$PULUMI_STATE_BUCKET`).
 3. **S3 Lifecycle, Encryption (`SSE-S3`) & ACL**:
    - `aws s3api get-bucket-lifecycle-configuration --bucket documents-documentia-staging --endpoint-url https://s3.fr-par.scw.cloud` confirms `Expiration.Days = 7` and `AbortIncompleteMultipartUpload.DaysAfterInitiation = 1`.
-   - `aws s3api get-bucket-encryption --bucket documents-documentia-staging --endpoint-url https://s3.fr-par.scw.cloud` confirms default server-side encryption `ApplyServerSideEncryptionByDefault.SSEAlgorithm = AES256`.
+   - Confirm **`"ServerSideEncryption": "AES256"`** directly in the response of `PutObject` / `HeadObject` executed with the isolated `s3-app-documentia-staging` credentials from step 1 (`aws s3api get-bucket-encryption` is expected to return `403 AccessDenied` for operator credentials once the per-bucket `BucketPolicy` is applied).
 4. **Main PostgreSQL 16 (100% private + Alembic DDL check via Bastion)**:
    - `scw rdb instance get <pg_main_instance_id> region=fr-par` confirms **zero public endpoint / IP**, `backup_same_region: true`, `backup_schedule_retention: 7`.
    - Open a foreground tunnel with `scripts/dbMainConnection.sh staging api`, run the printed `psql` command to connect as `docia_staging_api` to `document_ia`, run `SELECT version();` (PostgreSQL 16) and verify `CREATE TABLE _smoke_test (id int); DROP TABLE _smoke_test;` succeeds, then switch to `scripts/dbMainConnection.sh staging worker` and confirm `SELECT 1;`.

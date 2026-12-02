@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import email.message
 import hashlib
 import hmac
 import io
 import re
 import urllib.error
 import urllib.request
+import urllib.response
 from typing import Any
 from unittest.mock import patch
 
@@ -66,7 +68,9 @@ def _compute_expected_sigv4(
         ("x-amz-date", amz_date),
     ]
     if body:
-        content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+        content_md5 = base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode(
+            "ascii"
+        )
         headers.append(("content-md5", content_md5))
     headers.sort(key=lambda pair: pair[0])
 
@@ -113,19 +117,17 @@ def test_create_sends_valid_sigv4_put_without_crc32_header(
 
     captured_requests: list[urllib.request.Request] = []
 
-    def _fake_urlopen(
+    def _fake_open(
         req: urllib.request.Request,
         *,
         timeout: float = 0,
-        context: object = None,
     ) -> _FakeHttpResponse:
         assert timeout == 15
-        assert context is not None
         captured_requests.append(req)
         return _FakeHttpResponse(status=200)
 
     provider = S3BucketSseProvider(retry_base_delay=0.0)
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_fake_open):
         result = provider.create(
             {
                 "bucket_name": "documents-documentia-staging",
@@ -152,7 +154,7 @@ def test_create_sends_valid_sigv4_put_without_crc32_header(
     headers = _header_map(req)
     assert headers["host"] == "s3.fr-par.scw.cloud"
     assert headers["content-md5"] == base64.b64encode(
-        hashlib.md5(_EXPECTED_SSE_XML).digest()
+        hashlib.md5(_EXPECTED_SSE_XML, usedforsecurity=False).digest()
     ).decode("ascii")
     assert headers["x-amz-content-sha256"] == hashlib.sha256(_EXPECTED_SSE_XML).hexdigest()
     assert re.fullmatch(r"^\d{8}T\d{6}Z$", headers["x-amz-date"])
@@ -277,7 +279,7 @@ def test_rejects_invalid_sse_algorithm(
 
 
 # ===========================================================================
-# 3. Erreurs, retries & zéro fuite de credentials
+# 3. Erreurs, retries, blocage redirections & zéro fuite de credentials
 # ===========================================================================
 
 
@@ -321,13 +323,12 @@ def test_http_error_redacts_credentials_and_authorization(
 
     captured_auth: list[str] = []
 
-    def _failing_urlopen(
+    def _failing_open(
         req: urllib.request.Request,
         *,
         timeout: float = 0,
-        context: object = None,
     ) -> _FakeHttpResponse:
-        del timeout, context
+        del timeout
         auth = _header_map(req)["authorization"]
         captured_auth.append(auth)
         leaking_body = (
@@ -344,7 +345,7 @@ def test_http_error_redacts_credentials_and_authorization(
 
     provider = S3BucketSseProvider(retry_base_delay=0.0)
     with (
-        patch("urllib.request.urlopen", side_effect=_failing_urlopen),
+        patch.object(urllib.request.OpenerDirector, "open", side_effect=_failing_open),
         pytest.raises(RuntimeError, match=f"HTTP {status_code}") as exc_info,
     ):
         provider.create(
@@ -370,14 +371,13 @@ def test_transient_503_and_urlerror_retry_then_succeed(
 
     attempts = 0
 
-    def _flaky_urlopen(
+    def _flaky_open(
         req: urllib.request.Request,
         *,
         timeout: float = 0,
-        context: object = None,
     ) -> _FakeHttpResponse:
         nonlocal attempts
-        del timeout, context
+        del timeout
         attempts += 1
         if attempts == 1:
             raise urllib.error.HTTPError(
@@ -392,7 +392,7 @@ def test_transient_503_and_urlerror_retry_then_succeed(
         return _FakeHttpResponse(status=200)
 
     provider = S3BucketSseProvider(retry_base_delay=0.0)
-    with patch("urllib.request.urlopen", side_effect=_flaky_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_flaky_open):
         result = provider.create(
             {
                 "bucket_name": "documents-documentia-staging",
@@ -403,6 +403,57 @@ def test_transient_503_and_urlerror_retry_then_succeed(
 
     assert attempts == 3
     assert result.id == "s3-sse:fr-par/documents-documentia-staging"
+
+
+@pytest.mark.parametrize("redirect_code", [301, 307])
+def test_s3_request_rejects_http_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+    redirect_code: int,
+) -> None:
+    """`_NoRedirectHandler` rejette les redirections 301/307 sans les suivre ni fuiter de secret."""
+    monkeypatch.setenv("SCW_ACCESS_KEY", _FAKE_ACCESS_KEY)
+    monkeypatch.setenv("SCW_SECRET_KEY", _FAKE_SECRET_KEY)
+
+    called_urls: list[str] = []
+
+    class _RedirectResponse(urllib.response.addinfourl):
+        msg: str
+
+    def _fake_https_open(
+        _self: urllib.request.HTTPSHandler,
+        req: urllib.request.Request,
+    ) -> _RedirectResponse:
+        called_urls.append(req.full_url)
+        headers = email.message.Message()
+        headers["Location"] = "https://evil.example.com/steal-sigv4"
+        resp = _RedirectResponse(
+            io.BytesIO(b""),
+            headers,
+            req.full_url,
+            code=redirect_code,
+        )
+        resp.msg = "Moved Permanently" if redirect_code == 301 else "Temporary Redirect"
+        return resp
+
+    provider = S3BucketSseProvider(retry_base_delay=0.0)
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open),
+        pytest.raises(RuntimeError, match=f"HTTP {redirect_code}") as exc_info,
+    ):
+        provider.create(
+            {
+                "bucket_name": "documents-documentia-staging",
+                "region": "fr-par",
+                "sse_algorithm": "AES256",
+            }
+        )
+
+    msg = str(exc_info.value)
+    assert len(called_urls) == 1
+    assert "Redirects are disabled" in msg
+    assert "evil.example.com" not in msg
+    assert _FAKE_ACCESS_KEY not in msg
+    assert _FAKE_SECRET_KEY not in msg
 
 
 # ===========================================================================
@@ -453,13 +504,12 @@ def test_update_calls_put_encryption(monkeypatch: pytest.MonkeyPatch) -> None:
 
     methods: list[str] = []
 
-    def _fake_urlopen(
+    def _fake_open(
         req: urllib.request.Request,
         *,
         timeout: float = 0,
-        context: object = None,
     ) -> _FakeHttpResponse:
-        del timeout, context
+        del timeout
         methods.append(req.get_method())
         return _FakeHttpResponse(status=200)
 
@@ -469,15 +519,15 @@ def test_update_calls_put_encryption(monkeypatch: pytest.MonkeyPatch) -> None:
         "region": "fr-par",
         "sse_algorithm": "AES256",
     }
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_fake_open):
         res = provider.update("s3-sse:fr-par/documents-documentia-staging", props, props)
 
     assert methods == ["PUT"]
     assert res.outs == props
 
 
-@pytest.mark.parametrize("response_code", [204, 404, 403])
-def test_delete_sends_signed_delete_and_tolerates_404_and_403(
+@pytest.mark.parametrize("response_code", [204, 404])
+def test_delete_sends_signed_delete_and_tolerates_404(
     monkeypatch: pytest.MonkeyPatch,
     response_code: int,
 ) -> None:
@@ -486,26 +536,25 @@ def test_delete_sends_signed_delete_and_tolerates_404_and_403(
 
     captured_requests: list[urllib.request.Request] = []
 
-    def _fake_urlopen(
+    def _fake_open(
         req: urllib.request.Request,
         *,
         timeout: float = 0,
-        context: object = None,
     ) -> _FakeHttpResponse:
-        del timeout, context
+        del timeout
         captured_requests.append(req)
         if response_code >= 400:
             raise urllib.error.HTTPError(
                 req.full_url,
                 response_code,
-                "Not Found or Forbidden",
+                "Not Found",
                 hdrs=None,  # type: ignore[arg-type]
                 fp=io.BytesIO(b"<Error><Code>NoSuchBucket</Code></Error>"),
             )
         return _FakeHttpResponse(status=response_code)
 
     provider = S3BucketSseProvider(retry_base_delay=0.0)
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_fake_open):
         provider.delete(
             "s3-sse:fr-par/documents-documentia-staging",
             {
@@ -533,6 +582,55 @@ def test_delete_sends_signed_delete_and_tolerates_404_and_403(
     )
     assert headers["authorization"] == expected_auth
     assert "x-amz-checksum-crc32" not in headers
+
+
+def test_delete_raises_on_403_access_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCW_ACCESS_KEY", _FAKE_ACCESS_KEY)
+    monkeypatch.setenv("SCW_SECRET_KEY", _FAKE_SECRET_KEY)
+
+    captured_auth: list[str] = []
+
+    def _forbidden_open(
+        req: urllib.request.Request,
+        *,
+        timeout: float = 0,
+    ) -> _FakeHttpResponse:
+        del timeout
+        auth = _header_map(req)["authorization"]
+        captured_auth.append(auth)
+        leaking_body = (
+            f"<Error><Code>AccessDenied</Code><Message>Denied for {_FAKE_ACCESS_KEY} "
+            f"secret={_FAKE_SECRET_KEY} auth={auth}</Message></Error>"
+        ).encode()
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(leaking_body),
+        )
+
+    provider = S3BucketSseProvider(retry_base_delay=0.0)
+    with (
+        patch.object(urllib.request.OpenerDirector, "open", side_effect=_forbidden_open),
+        pytest.raises(RuntimeError, match="HTTP 403") as exc_info,
+    ):
+        provider.delete(
+            "s3-sse:fr-par/documents-documentia-staging",
+            {
+                "bucket_name": "documents-documentia-staging",
+                "region": "fr-par",
+                "sse_algorithm": "AES256",
+            },
+        )
+
+    msg = str(exc_info.value)
+    assert _FAKE_ACCESS_KEY not in msg
+    assert _FAKE_SECRET_KEY not in msg
+    assert all(auth not in msg for auth in captured_auth)
+    assert "[REDACTED]" in msg
 
 
 # ===========================================================================

@@ -15,6 +15,8 @@ Dépôt d'Infrastructure as Code (**IaC**) pour le projet **Document IA**, dépl
 > * [docs/STACK_BASE.md](docs/STACK_BASE.md) — Layer 0 (`stacks/base`) : VPC partagé, Cockpit logs & Container Registry privé.
 > * [docs/STACK_NETWORK.md](docs/STACK_NETWORK.md) — Layer 1A (`stacks/network`) : Private Networks, Public Gateways NAT/Bastion, LB IPs & tokens Loki.
 > * [docs/STACK_ANALYTICS.md](docs/STACK_ANALYTICS.md) — Layer 1B (`stacks/analytics` & `stacks/postgres_analytics`) : PG 16 privé, VPC ACLs `/32`, RBAC dbt/Metabase, tunnel SSH & mirroring `skopeo`.
+> * [docs/STACK_OBSERVABILITY.md](docs/STACK_OBSERVABILITY.md) — Layer 1C (`stacks/observability`) : Dashboards Grafana (IAM SSO), AlertManager 100 % Webhook & Loki Ruler.
+> * [docs/STACK_DATA.md](docs/STACK_DATA.md) — Layer 2 (`stacks/data`) : S3 documents isolé per-bucket (`SSE-S3 AES256`, RGPD 7j), PG 16 Main privé & Redis 8.6.6 TLS.
 
 ---
 
@@ -144,14 +146,20 @@ flowchart TD
     L1A["Layer 1A : stacks/network (staging / sandbox / prod)<br/>PrivateNetwork, Public Gateway NAT/Bastion, LB IP"]
     L1B1["Layer 1B-1 : stacks/analytics (shared — 0 SSH)<br/>pn-analytics, PG 16 privé, VPC ACLs IPv4 /32 + IPv6 drop"]
     L1B2["Layer 1B-2 : stacks/postgres_analytics (shared — via Bastion staging)<br/>Schémas SQL, RBAC PG 16 (app/dbt/metabase) &amp; Metabase Serverless"]
-    L2["Layers 2 → 4 (à venir)<br/>stacks/data → stacks/cluster → stacks/apps"]
+    L1C["Layer 1C : stacks/observability (shared — 0 SSH)<br/>Dashboards Grafana (IAM SSO), AlertManager (100 % Webhook), Loki Ruler"]
+    L2["Layer 2 : stacks/data (staging / sandbox / prod — 0 SSH)<br/>S3 documents isolé (SSE-S3, RGPD 7j), PG 16 Main privé, Redis 8.6.6 TLS"]
+    L34["Layers 3 → 4 (à venir)<br/>stacks/cluster → stacks/apps"]
 
     L0 --> L1A
     L0 --> L1B1
+    L0 --> L1C
     L1A -- "pgw_public_ip (staging Bastion :61000)" --> L1B2
     L1B1 -- "analytics_db_private_host" --> L1B2
     L1A --> L2
+    L1B2 -- "analytics_db_*, env_schemas[env]" --> L2
     L1B1 -- "Invariant sécurité : VPC ACLs actives avant Layer 2/3/4" --> L2
+    L1A --> L34
+    L2 --> L34
 ```
 
 | Étape | Stack & environnement | Dépendances amont | Commande |
@@ -161,6 +169,8 @@ flowchart TD
 | **3. Layer 1B-1** | `stacks/analytics` (`shared`) | `base (shared)` | `make up stack=analytics env=shared` |
 | **4. Miroir Metabase** | Image OCI `linux/amd64` → Registry privé | `base (shared)` | `make mirror-metabase version=v0.65.7` |
 | **5. Layer 1B-2** | `stacks/postgres_analytics` (`shared`) | `base (shared)`, `network (staging)`, `analytics (shared)` | `make up stack=postgres_analytics env=shared` |
+| **6. Layer 1C** | `stacks/observability` (`shared`) | `base (shared)` | `make up stack=observability env=shared` |
+| **7. Layer 2** | `stacks/data` (`staging`, `sandbox`, `prod`) | `network (network_env)`, `postgres_analytics (shared)` | `make up stack=data env=staging` *(puis `sandbox`, `prod`)* |
 
 > **Note Bastion SSH** : `stacks/postgres_analytics` réutilise le Bastion SSH de `stacks/network (staging)` via le routage natif du VPC partagé (`vpc-documentia-shared`, autorisé par la VPC ACL IPv4). En cas de maintenance sur `staging`, basculez sur `sandbox` via `ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared`. Le Bastion `prod` reste désactivé par défaut (mode *break-glass*).
 
