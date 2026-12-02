@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -64,7 +64,7 @@ _REQUIRED_REDIS_MAXMEMORY_POLICY = "noeviction"
 _DEFAULT_REDIS_PORT = 6379
 
 _PASSWORD_LENGTH = 32
-_PASSWORD_OVERRIDE_SPECIAL = "-_=+!^*()"
+_PASSWORD_OVERRIDE_SPECIAL = "-_=+!*()~"
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
 
 _UUID_RFC4122_RE = re.compile(
@@ -96,9 +96,9 @@ _EXPECTED_SECRET_KEYS: frozenset[str] = frozenset(DataStackSecrets.__annotations
 class DataStackConfig:
     """Configuration de la stack Layer 2 `data` (`staging`, `sandbox`, `prod`)."""
 
-    s3_iam_application_id: str | pulumi.Output[str]
-    s3_access_key: str | pulumi.Output[str]
-    s3_secret_key: str | pulumi.Output[str]
+    s3_iam_application_id: str | pulumi.Output[str] = field(repr=False)
+    s3_access_key: str | pulumi.Output[str] = field(repr=False)
+    s3_secret_key: str | pulumi.Output[str] = field(repr=False)
     network_env: str = "staging"
     postgres_analytics_env: str = _DEFAULT_POSTGRES_ANALYTICS_ENV
     s3_lifecycle_expiration_days: int = _DEFAULT_S3_LIFECYCLE_EXPIRATION_DAYS
@@ -525,7 +525,10 @@ def _extract_pg_private_port(
     """Extrait le port PostgreSQL Main depuis `private_network` (défaut 5432)."""
     if private_network is None or private_network.port is None:
         return _DEFAULT_PG_PORT
-    return _validate_tcp_port(int(private_network.port), "l'instance PostgreSQL Main")
+    raw_port = private_network.port
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Port TCP invalide pour l'instance PostgreSQL Main : {raw_port!r}.")
+    return _validate_tcp_port(int(raw_port), "l'instance PostgreSQL Main")
 
 
 def _extract_redis_private_host(
@@ -559,15 +562,21 @@ def _extract_redis_port(
     raw_port = first_pn.get("port") if isinstance(first_pn, Mapping) else first_pn.port
     if raw_port is None:
         return _DEFAULT_REDIS_PORT
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Port TCP invalide pour le cluster Redis : {raw_port!r}.")
     return _validate_tcp_port(int(raw_port), "le cluster Redis")
 
 
 def _validate_redis_ca_cert(raw_cert: object) -> str:
-    """Valide que le certificat CA TLS Redis est un bloc PEM non vide."""
-    if not isinstance(raw_cert, str) or "-----BEGIN CERTIFICATE-----" not in raw_cert:
+    """Valide que le certificat CA TLS Redis est un bloc PEM complet non vide."""
+    if (
+        not isinstance(raw_cert, str)
+        or "-----BEGIN CERTIFICATE-----" not in raw_cert
+        or "-----END CERTIFICATE-----" not in raw_cert
+    ):
         raise ValueError(
-            "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM "
-            "'-----BEGIN CERTIFICATE-----')."
+            "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM complet "
+            "'-----BEGIN CERTIFICATE-----' ... '-----END CERTIFICATE-----')."
         )
     return raw_cert.strip()
 
@@ -643,8 +652,9 @@ def build_data_stack(
         lambda out: _resolve_required_str(out, "private_network_id", "NetworkStackOutput")
     )
     analytics_db_private_host = postgres_analytics_output.apply(
-        lambda out: _resolve_required_str(
-            out, "analytics_db_private_host", "PostgresAnalyticsStackOutput"
+        lambda out: _validate_rfc1918_ip(
+            _resolve_required_str(out, "analytics_db_private_host", "PostgresAnalyticsStackOutput"),
+            "PostgresAnalyticsStackOutput.analytics_db_private_host",
         )
     )
     analytics_db_port = postgres_analytics_output.apply(

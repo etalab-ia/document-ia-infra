@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pulumi
 import pytest
@@ -18,6 +18,8 @@ from data import (
 from data.__main__ import (
     MAIN_DB_NAME,
     DataStackConfig,
+    _extract_pg_private_port,
+    _extract_redis_port,
     build_data_stack,
     load_data_config,
     validate_data_config,
@@ -430,7 +432,8 @@ def test_build_data_stack_staging_topology_a() -> None:
             assert pwd.inputs["length"] == 32
             assert pwd.inputs["special"] is True
             assert "#" not in pwd.inputs["overrideSpecial"]
-            assert pwd.inputs["overrideSpecial"] == "-_=+!^*()"
+            assert "^" not in pwd.inputs["overrideSpecial"]
+            assert pwd.inputs["overrideSpecial"] == "-_=+!*()~"
             assert pwd.inputs["minLower"] == 1
             assert pwd.inputs["minUpper"] == 1
             assert pwd.inputs["minNumeric"] == 1
@@ -825,3 +828,69 @@ def test_data_stack_output_and_secrets_helpers() -> None:
         assert sec["redis_ca_cert"] == DEFAULT_MOCK_REDIS_CA_CERT
 
     run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+
+
+# ===========================================================================
+# 8. Correctifs revue sécurité & qualité (SEC-01, QUAL-02, QUAL-03, QUAL-04)
+# ===========================================================================
+
+
+def test_data_stack_config_repr_hides_s3_secrets() -> None:
+    cfg = _valid_cfg()
+    rendered = repr(cfg)
+    assert _TEST_APP_ID not in rendered
+    assert _TEST_ACCESS_KEY not in rendered
+    assert _TEST_SECRET_KEY not in rendered
+
+
+def test_build_data_stack_rejects_truncated_redis_ca_cert() -> None:
+    def _truncated_cert_redis(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
+        state = dict(args.inputs or {})
+        state["privateNetworks"] = [{"id": "fr-par/pn-id", "ips": ["172.16.4.20"], "port": 6379}]
+        state["privateIps"] = [{"id": "fr-par-1/ip-0", "address": "172.16.4.20"}]
+        state["certificate"] = "-----BEGIN CERTIFICATE-----\nMIIBIjANtruncated"
+        return f"fr-par-1/{args.name}-id", state
+
+    mocks = DocumentIAMocks(
+        resource_handlers={"scaleway:redis/cluster:Cluster": _truncated_cert_redis},
+    )
+
+    def _run() -> None:
+        build_data_stack(
+            _data_ctx(),
+            _valid_cfg(),
+            pulumi.Output.from_input(_mock_network_output()),
+            pulumi.Output.from_input(_mock_pg_analytics_output()),
+        )
+
+    with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
+        run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
+
+
+def test_build_data_stack_rejects_public_analytics_db_host() -> None:
+    mocks = DocumentIAMocks()
+    analytics_out = _mock_pg_analytics_output()
+    analytics_out["analytics_db_private_host"] = "198.51.100.42"
+
+    def _run() -> None:
+        build_data_stack(
+            _data_ctx(),
+            _valid_cfg(),
+            pulumi.Output.from_input(_mock_network_output()),
+            pulumi.Output.from_input(analytics_out),
+        )
+
+    with pytest.raises(ValueError, match=r"doit être privée \(RFC 1918\)"):
+        run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
+
+
+@pytest.mark.parametrize("bool_port", [True, False])
+def test_extract_ports_reject_bool(bool_port: bool) -> None:
+    class _FakePgPrivateNet:
+        port: Any = bool_port
+
+    with pytest.raises(ValueError, match="Port TCP invalide"):
+        _extract_pg_private_port(cast(Any, _FakePgPrivateNet()))
+
+    with pytest.raises(ValueError, match="Port TCP invalide"):
+        _extract_redis_port([{"port": bool_port}])
