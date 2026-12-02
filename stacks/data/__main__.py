@@ -13,7 +13,12 @@ import pulumi
 import pulumi_random as random
 import pulumiverse_scaleway as scaleway
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    S3BucketServerSideEncryption,
+    export_stack_data,
+    export_stack_secrets,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -123,7 +128,7 @@ class DataStackResources(TypedDict):
 
     s3_bucket: scaleway.object.Bucket
     s3_bucket_acl: scaleway.object.BucketAcl
-    s3_bucket_sse: scaleway.object.BucketServerSideEncryptionConfiguration
+    s3_bucket_sse: S3BucketServerSideEncryption
     s3_bucket_policy: scaleway.object.BucketPolicy
     pg_admin_password: random.RandomPassword
     pg_api_password: random.RandomPassword
@@ -713,31 +718,26 @@ def build_data_stack(
         region=ctx.region,
     )
 
-    s3_bucket_sse = scaleway.object.BucketServerSideEncryptionConfiguration(
+    s3_bucket_sse = S3BucketServerSideEncryption(
         ctx.resource_name("documents-sse"),
-        bucket=s3_bucket.id,
-        rules=[
-            scaleway.object.BucketServerSideEncryptionConfigurationRuleArgs(
-                apply_server_side_encryption_by_default=(
-                    scaleway.object.BucketServerSideEncryptionConfigurationRuleApplyServerSideEncryptionByDefaultArgs(
-                        sse_algorithm="AES256",
-                    )
-                ),
-            )
-        ],
-        project_id=project_id,
+        bucket_name=s3_bucket.name,
         region=ctx.region,
+        sse_algorithm="AES256",
+        opts=pulumi.ResourceOptions(depends_on=[s3_bucket]),
     )
 
     bucket_policy_json = pulumi.Output.all(s3_bucket.name, s3_iam_app_id_out).apply(
         lambda values: _build_bucket_policy_json(ctx.env, values[0], values[1])
     )
+    # Sur Scaleway Object Storage, la BucketPolicy restreint immédiatement l'accès
+    # opérateur au bucket : elle doit donc être appliquée en dernier (après ACL et SSE).
     s3_bucket_policy = scaleway.object.BucketPolicy(
         ctx.resource_name("documents-policy"),
         bucket=s3_bucket.id,
         policy=bucket_policy_json,
         project_id=project_id,
         region=ctx.region,
+        opts=pulumi.ResourceOptions(depends_on=[s3_bucket_acl, s3_bucket_sse]),
     )
 
     # 2. Main PostgreSQL 16 (100% privé, IPAM, RGPD 7j, Option 5B : admin + api + worker)

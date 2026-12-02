@@ -544,6 +544,9 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 namespace = str(state.get("namespace") or "document-ia")
                 group_name = str(state.get("group_name") or args.name)
                 resource_id = f"loki-rule-group:{region}:{namespace}/{group_name}"
+            elif "sse_algorithm" in state:
+                bucket_name = str(state.get("bucket_name") or args.name)
+                resource_id = f"s3-sse:{region}/{bucket_name}"
 
         return resource_id, state
 

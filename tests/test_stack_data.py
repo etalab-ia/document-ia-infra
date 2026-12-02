@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -355,6 +359,18 @@ def test_build_data_stack_staging_topology_a() -> None:
     mocks = DocumentIAMocks()
 
     async def _run() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+
+        def _capture_depends_on(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_depends_on)
+
         resources = build_data_stack(
             _data_ctx(env="staging"),
             _valid_cfg(env="staging", is_prod=False),
@@ -401,15 +417,14 @@ def test_build_data_stack_staging_topology_a() -> None:
 
         bucket_sse = mocks.find_resource("documents-sse-documentia-staging")
         assert bucket_sse is not None
-        assert bucket_sse.type_token == (
-            "scaleway:object/bucketServerSideEncryptionConfiguration:"
-            "BucketServerSideEncryptionConfiguration"
-        )
-        assert bucket_sse.inputs["projectId"] == _PROJECT_ID
+        assert bucket_sse.type_token == "pulumi-python:dynamic:Resource"
+        assert bucket_sse.inputs["bucket_name"] == "documents-documentia-staging"
         assert bucket_sse.inputs["region"] == "fr-par"
-        sse_rules = bucket_sse.inputs["rules"]
-        assert len(sse_rules) == 1
-        assert sse_rules[0]["applyServerSideEncryptionByDefault"]["sseAlgorithm"] == "AES256"
+        assert bucket_sse.inputs["sse_algorithm"] == "AES256"
+        assert bucket_sse.resource_id == "s3-sse:fr-par/documents-documentia-staging"
+        assert recorded_depends_on.get("documents-sse-documentia-staging") == [
+            resources["s3_bucket"],
+        ]
 
         bucket_policy = mocks.find_resource("documents-policy-documentia-staging")
         assert bucket_policy is not None
@@ -417,6 +432,19 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert bucket_policy.inputs["projectId"] == _PROJECT_ID
         assert bucket_policy.inputs["region"] == "fr-par"
         assert await is_output_secret(resources["s3_bucket_policy"].policy) is True
+
+        # Ordonnancement explicite : BucketPolicy appliquée après BucketAcl et BucketSSE
+        assert recorded_depends_on.get("documents-policy-documentia-staging") == [
+            resources["s3_bucket_acl"],
+            resources["s3_bucket_sse"],
+        ]
+        resource_names = [r.name for r in mocks.resources]
+        assert resource_names.index("documents-acl-documentia-staging") < resource_names.index(
+            "documents-policy-documentia-staging"
+        )
+        assert resource_names.index("documents-sse-documentia-staging") < resource_names.index(
+            "documents-policy-documentia-staging"
+        )
 
         raw_policy = await resolve_output(resources["s3_bucket_policy"].policy)
         policy_doc = json.loads(raw_policy)
@@ -985,3 +1013,494 @@ def test_password_override_special_matches_scaleway_and_rfc3986() -> None:
 def test_validate_redis_ca_cert_rejects_empty_or_inverted_pem(bad_pem: str) -> None:
     with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
         _validate_redis_ca_cert(bad_pem)
+
+
+# ===========================================================================
+# 9. Scripts tunnels SSH Bastion (`dbMainConnection.sh`, `redisConnection.sh`)
+# ===========================================================================
+
+
+def _write_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _dummy_data_sentinel(label: str) -> str:
+    return f"dummy-data-{label}-value"
+
+
+@pytest.mark.parametrize("script_name", ["dbMainConnection.sh", "redisConnection.sh"])
+def test_data_connection_scripts_executable_and_syntax(script_name: str) -> None:
+    script_path = _REPO_ROOT / "scripts" / script_name
+    assert script_path.is_file()
+    mode = script_path.stat().st_mode
+    assert (mode & stat.S_IXUSR) != 0
+    assert (mode & stat.S_IXGRP) != 0
+    assert (mode & stat.S_IXOTH) != 0
+    res = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected_env", "expected_user", "sentinel_label"),
+    [
+        ([], "staging", "docia_staging_api", "pg-api"),
+        (["prod", "worker"], "prod", "docia_prod_worker", "pg-worker"),
+    ],
+)
+def test_db_main_connection_opens_tunnel_and_copies_password_without_leaking(
+    tmp_path: Path,
+    cli_args: list[str],
+    expected_env: str,
+    expected_user: str,
+    sentinel_label: str,
+) -> None:
+    expected_secret = _dummy_data_sentinel(sentinel_label)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    ssh_log = tmp_path / "ssh.log"
+    clipboard_file = tmp_path / "clipboard.txt"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_public_dict = {
+        "network_boundary": expected_env,
+        "pg_main_private_host": "172.16.4.10",
+        "pg_main_port": 5432,
+        "pg_main_db_name": MAIN_DB_NAME,
+        "pg_main_api_user": f"docia_{expected_env}_api",
+        "pg_main_worker_user": f"docia_{expected_env}_worker",
+    }
+    data_public = json.dumps({"stack_data": data_public_dict, "stack_secrets": "[secret]"})
+    data_secret = json.dumps(
+        {
+            "stack_data": data_public_dict,
+            "stack_secrets": {
+                "pg_main_api_password": _dummy_data_sentinel("pg-api"),
+                "pg_main_worker_password": _dummy_data_sentinel("pg-worker"),
+            },
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+elif [[ "$*" == *"stacks/data"* ]]; then
+  if [[ "$*" == *"--show-secrets"* ]]; then
+    echo '{data_secret}'
+  else
+    echo '{data_public}'
+  fi
+else
+  exit 1
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f'#!/usr/bin/env bash\necho "$*" >> "{ssh_log}"\nexit 0\n',
+    )
+    _write_executable(
+        bin_dir / "pbcopy",
+        f'#!/usr/bin/env bash\ncat > "{clipboard_file}"\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("DATA_SSH_KEY_FILE", None)
+    env.pop("DATA_BASTION_ENV", None)
+    env.pop("DATA_BASTION_PORT", None)
+    env.pop("DATA_PG_TUNNEL_PORT", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("NO_CLIPBOARD", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbMainConnection.sh"), *cli_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+
+    ssh_calls = ssh_log.read_text(encoding="utf-8")
+    expected_known_hosts = runtime_dir / "ssh_known_hosts"
+    assert ssh_calls.startswith("-N ")
+    assert "-L 127.0.0.1:15433:172.16.4.10:5432" in ssh_calls
+    assert f"-i {key_file}" in ssh_calls
+    assert "-o IdentitiesOnly=yes" in ssh_calls
+    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
+    assert "ExitOnForwardFailure=yes" in ssh_calls
+    assert "BatchMode=yes" in ssh_calls
+    assert expected_known_hosts.is_file()
+    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
+
+    assert clipboard_file.read_text(encoding="utf-8") == expected_secret
+    assert expected_secret not in res.stdout
+    assert expected_secret not in res.stderr
+    assert expected_secret not in ssh_calls
+
+    assert "Host     : 127.0.0.1" in res.stdout
+    assert "Port     : 15433" in res.stdout
+    assert f"Database : {MAIN_DB_NAME}" in res.stdout
+    assert f"User     : {expected_user}" in res.stdout
+    assert "SSL Mode : require" in res.stdout
+    assert (
+        f'psql "host=127.0.0.1 port=15433 dbname={MAIN_DB_NAME} '
+        f'user={expected_user} sslmode=require"'
+    ) in res.stdout
+    assert "pbcopy < /dev/null" in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "error_fragment"),
+    [
+        (["shared"], "Environnement invalide"),
+        (["dev"], "Environnement invalide"),
+        (["staging", "admin"], "Rôle invalide"),
+        (["staging", "api", "extra"], "Usage:"),
+    ],
+)
+def test_db_main_connection_rejects_invalid_args(
+    cli_args: list[str],
+    error_fragment: str,
+) -> None:
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbMainConnection.sh"), *cli_args],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert error_fragment in res.stderr
+
+
+def test_db_main_connection_rejects_non_rfc1918_host(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    bad_pg_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "203.0.113.42",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+else
+  echo '{bad_pg_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbMainConnection.sh"), "staging", "api"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "RFC 1918 requis" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_db_main_connection_rejects_symlink_ssh_key(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real_key = tmp_path / "real_key"
+    real_key.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    real_key.chmod(0o600)
+    symlink_key = tmp_path / "symlink_key"
+    symlink_key.symlink_to(real_key)
+
+    _write_executable(bin_dir / "pulumi", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["DATA_SSH_KEY_FILE"] = str(symlink_key)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "dbMainConnection.sh"), "staging", "api"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Clé SSH Bastion invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_redis_connection_opens_tunnel_writes_0600_ca_and_cleans_up(tmp_path: Path) -> None:
+    expected_secret = _dummy_data_sentinel("redis-pass")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    ssh_log = tmp_path / "ssh.log"
+    ca_check_log = tmp_path / "ca_check.json"
+    clipboard_file = tmp_path / "clipboard.txt"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_public_dict = {
+        "network_boundary": "staging",
+        "redis_private_host": "172.16.4.20",
+        "redis_port": 6379,
+        "redis_tls_enabled": True,
+    }
+    data_public = json.dumps({"stack_data": data_public_dict, "stack_secrets": "[secret]"})
+    data_secret = json.dumps(
+        {
+            "stack_data": data_public_dict,
+            "stack_secrets": {
+                "redis_username": "docia_staging_redis",
+                "redis_password": expected_secret,
+                "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
+            },
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+elif [[ "$*" == *"stacks/data"* ]]; then
+  if [[ "$*" == *"--show-secrets"* ]]; then
+    cat <<'JSON'
+{data_secret}
+JSON
+  else
+    echo '{data_public}'
+  fi
+else
+  exit 1
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f"""#!/usr/bin/env bash
+echo "$*" >> "{ssh_log}"
+"{sys.executable}" -c '
+import glob, json, os, stat
+paths = sorted(glob.glob("/tmp/docia-redis.*/redis-ca.pem"), key=os.path.getmtime)
+assert paths, "redis-ca.pem not found"
+p = paths[-1]
+mode = stat.S_IMODE(os.stat(p).st_mode)
+content = open(p, encoding="utf-8").read()
+with open("{ca_check_log}", "w", encoding="utf-8") as f:
+    json.dump({{"path": p, "mode": mode, "content": content}}, f)
+'
+exit 0
+""",
+    )
+    _write_executable(
+        bin_dir / "pbcopy",
+        f'#!/usr/bin/env bash\ncat > "{clipboard_file}"\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("DATA_SSH_KEY_FILE", None)
+    env.pop("DATA_BASTION_ENV", None)
+    env.pop("DATA_BASTION_PORT", None)
+    env.pop("DATA_REDIS_TUNNEL_PORT", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("NO_CLIPBOARD", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["DOCIA_INFRA_RUNTIME_DIR"] = str(runtime_dir)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "redisConnection.sh"), "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+
+    ssh_calls = ssh_log.read_text(encoding="utf-8")
+    expected_known_hosts = runtime_dir / "ssh_known_hosts"
+    assert ssh_calls.startswith("-N ")
+    assert "-L 127.0.0.1:16379:172.16.4.20:6379" in ssh_calls
+    assert f"-i {key_file}" in ssh_calls
+    assert "-o IdentitiesOnly=yes" in ssh_calls
+    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
+    assert "ExitOnForwardFailure=yes" in ssh_calls
+    assert "BatchMode=yes" in ssh_calls
+    assert expected_known_hosts.is_file()
+    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
+
+    # Certificat CA écrit en 0600 pendant l'exécution puis nettoyé par trap EXIT
+    ca_info = json.loads(ca_check_log.read_text(encoding="utf-8"))
+    ca_path = Path(ca_info["path"])
+    assert ca_info["mode"] == 0o600
+    assert "-----BEGIN CERTIFICATE-----" in ca_info["content"]
+    assert "-----END CERTIFICATE-----" in ca_info["content"]
+    assert not ca_path.exists()
+    assert not ca_path.parent.exists()
+
+    # Mot de passe copié dans le presse-papiers sans fuite stdout/stderr/ssh
+    assert clipboard_file.read_text(encoding="utf-8") == expected_secret
+    assert expected_secret not in res.stdout
+    assert expected_secret not in res.stderr
+    assert expected_secret not in ssh_calls
+
+    assert "Host      : 127.0.0.1" in res.stdout
+    assert "Port      : 16379" in res.stdout
+    assert "TLS       : enabled" in res.stdout
+    assert f"CA Cert   : {ca_path}" in res.stdout
+    assert "User      : docia_staging_redis" in res.stdout
+    assert (
+        f'redis-cli --tls --cacert "{ca_path}" -h 127.0.0.1 -p "16379" '
+        '--user "docia_staging_redis" --askpass'
+    ) in res.stdout
+    assert "pbcopy < /dev/null" in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "error_fragment"),
+    [
+        (["shared"], "Environnement invalide"),
+        (["dev"], "Environnement invalide"),
+        (["staging", "extra"], "Usage:"),
+    ],
+)
+def test_redis_connection_rejects_invalid_args(
+    cli_args: list[str],
+    error_fragment: str,
+) -> None:
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "redisConnection.sh"), *cli_args],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert error_fragment in res.stderr
+
+
+def test_redis_connection_rejects_non_rfc1918_host(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    bad_redis_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "redis_private_host": "203.0.113.55",
+                "redis_port": 6379,
+                "redis_tls_enabled": True,
+            }
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+else
+  echo '{bad_redis_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "redisConnection.sh"), "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "RFC 1918 requis" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+def test_redis_connection_rejects_invalid_ca_cert(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "redis_private_host": "172.16.4.20",
+                "redis_port": 6379,
+                "redis_tls_enabled": True,
+            },
+            "stack_secrets": {
+                "redis_username": "docia_staging_redis",
+                "redis_password": _dummy_data_sentinel("redis-pass"),
+                "redis_ca_cert": "not-a-valid-pem",
+            },
+        }
+    )
+
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+else
+  echo '{payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("DATA_SSH_KEY_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["NO_CLIPBOARD"] = "1"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "redisConnection.sh"), "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Certificat CA TLS Redis absent ou invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr

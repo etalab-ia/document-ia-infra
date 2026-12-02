@@ -26,4 +26,6 @@ config:
     secure: v1:+in8wMF6/1hjbs16:yKI+tsMphlp9Q9Cway3joOIzSN5oJBxoaIOhr7xWzY3t8fBu
   data:s3_secret_key:
     secure: v1:75oiRky7KPfuQwAy:0fTsQHO6jEOuWetVzENPkMLcNIVUMQoUHB/3vV+JtHIiRimrGZse5zbrfxhbwF+VnmBSUw==
+  data:s3_iam_application_id:
+    secure: v1:4WaxqfM9bDE3HsTG:wXe3Fv6U0+x5dGo056s12r6/veb/lI7Sj6Si98ZDbkaTnbzYEfYsdhoGMeJ3cIio2ZnDFg==
 encryptionsalt: v1:F2Xdnlda5BY=:v1:8mI/UE7L9tbtl4L3:4vjF7463Or+EHoAswU1e3y7xxXPpew==

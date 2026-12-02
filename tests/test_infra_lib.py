@@ -57,6 +57,8 @@ def test_public_exports() -> None:
     """Vérifie que l'interface publique de `infra_lib` expose tous les symboles attendus."""
     assert set(infra_lib.__all__) == {
         "InfraContext",
+        "S3BucketServerSideEncryption",
+        "S3BucketSseProvider",
         "STACK_DATA_KEY",
         "STACK_SECRETS_KEY",
         "export_stack_data",
