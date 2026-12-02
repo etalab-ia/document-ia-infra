@@ -493,9 +493,49 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             resource_id = f"mock-access-key-{args.name}"
             state.setdefault("accessKey", resource_id)
             state.setdefault("secretKey", f"mock-secret-key-{args.name}")
+        elif args.typ == "scaleway:kubernetes/cluster:Cluster":
+            region = str(state.get("region", "fr-par"))
+            resource_id = f"{region}/{args.name}-id"
+            apiserver_url = f"https://{args.name}.api.k8s.{region}.scw.cloud:6443"
+            state.setdefault("apiserverUrl", apiserver_url)
+            state.setdefault("wildcardDns", f"{args.name}.nodes.k8s.{region}.scw.cloud")
+            state.setdefault("status", "ready")
+            state.setdefault(
+                "kubeconfigs",
+                [
+                    {
+                        "configFile": (
+                            f"apiVersion: v1\nkind: Config\n"
+                            f"clusters:\n- name: {args.name}\n"
+                            f"  cluster:\n    server: {apiserver_url}\n"
+                        ),
+                        "host": apiserver_url,
+                        "clusterCaCertificate": "bW9jay1rOHMtY2E=",
+                        "token": f"mock-k8s-token-{args.name}",
+                    }
+                ],
+            )
+        elif args.typ == "scaleway:kubernetes/pool:Pool":
+            region = str(state.get("region", "fr-par"))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("status", "ready")
+            state.setdefault("currentSize", state.get("size", 1))
         elif args.typ.startswith("scaleway:"):
             location = str(state.get("zone") or state.get("region") or "fr-par")
             resource_id = f"{location}/{args.name}-id"
+        elif args.typ == "kubernetes:helm.sh/v3:Release":
+            namespace = str(state.get("namespace", "default"))
+            release_name = str(state.get("name", args.name))
+            resource_id = f"{namespace}/{release_name}"
+            state.setdefault(
+                "status",
+                {
+                    "status": "deployed",
+                    "name": release_name,
+                    "namespace": namespace,
+                    "version": str(state.get("version", "0.0.0")),
+                },
+            )
         elif args.typ.startswith("kubernetes:"):
             raw_metadata = state.get("metadata")
             metadata: dict[str, Any] = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
