@@ -97,7 +97,8 @@ sequenceDiagram
 - **Storage & Encryption**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time).
 - **Distinct `admin`, `api`, and `worker` accounts (Option 5B — Zero SSH Tunnel)**:
   - `docia_<env>_admin`: initial RDB instance admin user; its generated 32-character URL-safe password remains strictly in the encrypted Pulumi state and is **never exported** in `DataStackSecrets`.
-  - `docia_<env>_api` and `docia_<env>_worker`: separate Scaleway RDB users (`is_admin=True`) with explicit `scaleway.databases.Privilege(permission="all")` on `document_ia`. Keeping `stacks/data` 100% Scaleway-native preserves `prod` break-glass Bastion isolation (`bastion_enabled=False`) while providing distinct credentials/audit trails for API (Alembic migrations) and Worker pods and guaranteeing zero PostgreSQL 16 `permission denied` errors on tables created dynamically by Alembic.
+  - `docia_<env>_api` and `docia_<env>_worker`: separate Scaleway RDB users (`is_admin=True`) with explicit `scaleway.databases.Privilege(permission="all")` on `document_ia` (both protected with `protect=True` in `prod`). Keeping `stacks/data` 100% Scaleway-native preserves `prod` break-glass Bastion isolation (`bastion_enabled=False`) while providing distinct credentials/audit trails for API (Alembic migrations) and Worker pods and guaranteeing zero PostgreSQL 16 `permission denied` errors on tables created dynamically by Alembic.
+  - **Documented Risk Acceptance & Hardening Target (`SEC-01`)**: In Scaleway Managed PostgreSQL, `is_admin=True` grants the managed `rdb` role (effectively equivalent to `docia_<env>_admin` in SQL privileges, including role/database management). This trade-off is explicitly accepted for initial rollout to keep `stacks/data` 100% Scaleway-native without an SSH Bastion tunnel. **Target hardening**: once a dedicated Alembic migration applies `ALTER DEFAULT PRIVILEGES FOR ROLE docia_<env>_api IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO docia_<env>_worker` (and `USAGE, SELECT ON SEQUENCES`), downgrade `pg_user_worker` to `is_admin=False` with `scaleway.databases.Privilege(permission="readwrite")`.
 
 ### 2.3 Managed Redis 8.6.6 (`>= 7.0`, 100% Private, TLS & `noeviction`)
 
@@ -116,7 +117,7 @@ sequenceDiagram
 | **PG Main Backups (RGPD)** | `fr-par`, `24h`, **`7d`** | `fr-par`, `24h`, **`7d`** | `fr-par`, **`6h`**, **`7d`** |
 | **Redis `version` / `node_type`** | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / **`RED1-2XS` (4 Go)** |
 | **Redis `cluster_size` / TLS** | `1` (Standalone) / `TLS=True` | `1` (Standalone) / `TLS=True` | **`2` (HA)** / `TLS=True` |
-| **Pulumi `protect=True`** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `RandomPassword`, `Redis Cluster`) |
+| **Pulumi `protect=True`** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `PG Users`, `RandomPassword`, `Redis Cluster`) |
 
 ---
 

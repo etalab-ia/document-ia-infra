@@ -16,10 +16,13 @@ from data import (
     get_data_stack_secrets,
 )
 from data.__main__ import (
+    _PASSWORD_OVERRIDE_SPECIAL,
     MAIN_DB_NAME,
     DataStackConfig,
     _extract_pg_private_port,
     _extract_redis_port,
+    _validate_redis_ca_cert,
+    _validate_tcp_port,
     build_data_stack,
     load_data_config,
     validate_data_config,
@@ -433,7 +436,7 @@ def test_build_data_stack_staging_topology_a() -> None:
             assert pwd.inputs["special"] is True
             assert "#" not in pwd.inputs["overrideSpecial"]
             assert "^" not in pwd.inputs["overrideSpecial"]
-            assert pwd.inputs["overrideSpecial"] == "-_=+!*()~"
+            assert pwd.inputs["overrideSpecial"] == "-_=+!*()."
             assert pwd.inputs["minLower"] == 1
             assert pwd.inputs["minUpper"] == 1
             assert pwd.inputs["minNumeric"] == 1
@@ -533,7 +536,7 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert secrets_out["redis_password"].startswith("mock-password-")
         assert "-----BEGIN CERTIFICATE-----" in secrets_out["redis_ca_cert"]
 
-        # Moindre privilège : le mot de passe admin PG n'est PAS exposé dans stack_secrets
+        # Séparation des identifiants : docia_<env>_admin n'est PAS exposé dans stack_secrets
         admin_pwd_val = await resolve_output(resources["pg_admin_password"].result)
         assert admin_pwd_val not in secrets_out.values()
         assert admin_pwd_val not in data_out.values()
@@ -585,6 +588,8 @@ def test_build_data_stack_prod_ha_and_protect() -> None:
             "pg_worker_password",
             "pg_instance",
             "pg_database",
+            "pg_user_api",
+            "pg_user_worker",
             "redis_password",
             "redis_cluster",
         ):
@@ -894,3 +899,67 @@ def test_extract_ports_reject_bool(bool_port: bool) -> None:
 
     with pytest.raises(ValueError, match="Port TCP invalide"):
         _extract_redis_port([{"port": bool_port}])
+
+
+def test_build_data_stack_accepts_float_integer_analytics_port() -> None:
+    mocks = DocumentIAMocks()
+    analytics_out = cast(dict[str, Any], _mock_pg_analytics_output())
+    analytics_out["analytics_db_port"] = 5432.0
+
+    async def _run() -> None:
+        resources = build_data_stack(
+            _data_ctx(),
+            _valid_cfg(),
+            pulumi.Output.from_input(_mock_network_output()),
+            pulumi.Output.from_input(cast(PostgresAnalyticsStackOutput, analytics_out)),
+        )
+        data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+        assert data_out["analytics_db_port"] == 5432
+        assert type(data_out["analytics_db_port"]) is int
+
+    run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
+
+
+@pytest.mark.parametrize(
+    ("bad_port", "error_fragment"),
+    [
+        (5432.5, "Port TCP invalide"),
+        ("5432", "Port TCP invalide"),
+        ("abc", "Port TCP invalide"),
+        (True, "Port TCP invalide"),
+        (False, "Port TCP invalide"),
+        (0, "Port TCP hors plage"),
+        (65536, "Port TCP hors plage"),
+    ],
+)
+def test_validate_tcp_port_rejects_non_integer_float_and_str(
+    bad_port: object,
+    error_fragment: str,
+) -> None:
+    with pytest.raises(ValueError, match=error_fragment):
+        _validate_tcp_port(bad_port, "test-endpoint")
+
+
+def test_password_override_special_matches_scaleway_and_rfc3986() -> None:
+    scaleway_iso27001_specials = set("!@#$%^&*()_+-=[]{}|;:,.<>?")
+    # RFC 3986 userinfo-safe (sans ':', '@', '/', '?', '#', '%', '[', ']', '^', '~')
+    rfc3986_userinfo_safe = set("-._!$&'()*+,;=")
+
+    special_chars = set(_PASSWORD_OVERRIDE_SPECIAL)
+    assert special_chars
+    assert special_chars <= scaleway_iso27001_specials
+    assert special_chars <= rfc3986_userinfo_safe
+    assert special_chars.isdisjoint(set("#^~:@/?%"))
+
+
+@pytest.mark.parametrize(
+    "bad_pem",
+    [
+        "-----END CERTIFICATE-----\nMIIBIjAN\n-----BEGIN CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n   \n\t  \n-----END CERTIFICATE-----",
+    ],
+)
+def test_validate_redis_ca_cert_rejects_empty_or_inverted_pem(bad_pem: str) -> None:
+    with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
+        _validate_redis_ca_cert(bad_pem)

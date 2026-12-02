@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeIs
 
 import pulumi
 import pulumi_random as random
@@ -64,7 +64,7 @@ _REQUIRED_REDIS_MAXMEMORY_POLICY = "noeviction"
 _DEFAULT_REDIS_PORT = 6379
 
 _PASSWORD_LENGTH = 32
-_PASSWORD_OVERRIDE_SPECIAL = "-_=+!*()~"
+_PASSWORD_OVERRIDE_SPECIAL = "-_=+!*()."
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
 
 _UUID_RFC4122_RE = re.compile(
@@ -280,7 +280,7 @@ def _validate_s3_access_key(value: object) -> str:
     return stripped
 
 
-def _is_strict_int(value: object) -> bool:
+def _is_strict_int(value: object) -> TypeIs[int]:
     """Retourne True uniquement pour les vrais entiers (exclut les booléens)."""
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -464,13 +464,18 @@ def _validate_rfc1918_ip(raw_ip: object, label: str) -> str:
 
 
 def _validate_tcp_port(raw_port: object, label: str) -> int:
-    """Valide un port TCP compris entre 1 et 65535."""
-    if not _is_strict_int(raw_port):
+    """Valide un port TCP entier compris entre 1 et 65535 (tolère float entier StackReference)."""
+    if isinstance(raw_port, bool):
         raise ValueError(f"Port TCP invalide pour {label} : {raw_port!r}.")
-    assert isinstance(raw_port, int)
-    if raw_port < 1 or raw_port > 65535:
+    if isinstance(raw_port, int):
+        port = raw_port
+    elif isinstance(raw_port, float) and raw_port.is_integer():
+        port = int(raw_port)
+    else:
+        raise ValueError(f"Port TCP invalide pour {label} : {raw_port!r}.")
+    if port < 1 or port > 65535:
         raise ValueError(f"Port TCP hors plage [1..65535] pour {label} : {raw_port!r}.")
-    return raw_port
+    return port
 
 
 def _resolve_required_str(mapping: Mapping[str, object], key: str, source: str) -> str:
@@ -525,10 +530,7 @@ def _extract_pg_private_port(
     """Extrait le port PostgreSQL Main depuis `private_network` (défaut 5432)."""
     if private_network is None or private_network.port is None:
         return _DEFAULT_PG_PORT
-    raw_port = private_network.port
-    if isinstance(raw_port, bool):
-        raise ValueError(f"Port TCP invalide pour l'instance PostgreSQL Main : {raw_port!r}.")
-    return _validate_tcp_port(int(raw_port), "l'instance PostgreSQL Main")
+    return _validate_tcp_port(private_network.port, "l'instance PostgreSQL Main")
 
 
 def _extract_redis_private_host(
@@ -562,21 +564,30 @@ def _extract_redis_port(
     raw_port = first_pn.get("port") if isinstance(first_pn, Mapping) else first_pn.port
     if raw_port is None:
         return _DEFAULT_REDIS_PORT
-    if isinstance(raw_port, bool):
-        raise ValueError(f"Port TCP invalide pour le cluster Redis : {raw_port!r}.")
-    return _validate_tcp_port(int(raw_port), "le cluster Redis")
+    return _validate_tcp_port(raw_port, "le cluster Redis")
 
 
 def _validate_redis_ca_cert(raw_cert: object) -> str:
     """Valide que le certificat CA TLS Redis est un bloc PEM complet non vide."""
-    if (
-        not isinstance(raw_cert, str)
-        or "-----BEGIN CERTIFICATE-----" not in raw_cert
-        or "-----END CERTIFICATE-----" not in raw_cert
-    ):
+    begin_marker = "-----BEGIN CERTIFICATE-----"
+    end_marker = "-----END CERTIFICATE-----"
+    if not isinstance(raw_cert, str):
         raise ValueError(
             "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM complet "
-            "'-----BEGIN CERTIFICATE-----' ... '-----END CERTIFICATE-----')."
+            f"{begin_marker!r} ... {end_marker!r})."
+        )
+    begin_idx = raw_cert.find(begin_marker)
+    end_idx = raw_cert.find(end_marker)
+    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
+        raise ValueError(
+            "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM complet "
+            f"{begin_marker!r} ... {end_marker!r})."
+        )
+    body = raw_cert[begin_idx + len(begin_marker) : end_idx]
+    if not body.strip():
+        raise ValueError(
+            "Certificat CA TLS Redis absent ou invalide (corps PEM vide entre "
+            f"{begin_marker!r} et {end_marker!r})."
         )
     return raw_cert.strip()
 
@@ -768,6 +779,7 @@ def build_data_stack(
         password=pg_api_password.result,
         is_admin=True,
         region=ctx.region,
+        opts=ctx.protect_options(),
     )
 
     pg_user_worker = scaleway.databases.User(
@@ -777,6 +789,7 @@ def build_data_stack(
         password=pg_worker_password.result,
         is_admin=True,
         region=ctx.region,
+        opts=ctx.protect_options(),
     )
 
     pg_privilege_api = scaleway.databases.Privilege(
