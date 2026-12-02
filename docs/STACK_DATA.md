@@ -1,0 +1,223 @@
+# Layer 2 — `stacks/data` (`staging`, `sandbox`, `prod`) Technical Reference
+
+This document specifies the architecture, security invariants, GDPR retention controls, typed cross-stack contracts, and operational runbooks for **`stacks/data`**, the **Layer 2** per-environment data services Pulumi stack of **Document IA** on Scaleway.
+
+---
+
+## 1. Scope, Topology Support & Position in the Stack DAG
+
+`stacks/data` is **always instantiated per environment** (`staging`, `sandbox`, `prod`) in both **Topology A** (3 symmetric clusters) and **Topology B** (shared `non-prod` + dedicated `prod`), strictly rejecting `env="shared"`.
+
+It provisions **100% isolated data services per environment** inside the single Scaleway Project (`DocumentIA`, region `fr-par`, zone `fr-par-1`):
+
+1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** targeting a DINUM org-managed, policy-less IAM Application (`s3-app-documentia-<env>`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
+2. **100% Private Main PostgreSQL 16** (`pg-main-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (`enable_ipam=True`), empty public ACL (`acl_rules=[]`), `sbs_5k` storage with `encryption_at_rest=True`, same-region backups (`fr-par`) capped at **7 days** (GDPR-aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7`), HA 2-node cluster + `protect=True` in `prod`, database `document_ia`, and **3 distinct roles** (`docia_<env>_admin` kept internal to encrypted state; `docia_<env>_api` and `docia_<env>_worker` exported in encrypted `stack_secrets` for Kubernetes pods).
+3. **100% Private Managed Redis 8.6.6 (`>= 7.0`)** (`redis-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (zero public endpoint, zero public ACLs), **`tls_enabled=True`** (CA certificate PEM exported in `stack_secrets` for apps and KEDA), **`maxmemory-policy=noeviction`** enforced at plan-time, Standalone (`cluster_size=1`) in `staging`/`sandbox` and **HA Primary+Standby (`cluster_size=2`)** in `prod`.
+
+- **Upstream dependencies**:
+  - `stacks/network` (`network_env`, defaults to `ctx.env` in Topology A or `"non-prod"` in Topology B) $\rightarrow$ `private_network_id`.
+  - `stacks/postgres_analytics` (`postgres_analytics_env="shared"`) $\rightarrow$ `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `env_schemas[ctx.env]` (`schema_name`, `db_user`).
+- **Downstream consumers**: `stacks/apps` (`staging`, `sandbox`, `prod`).
+
+```mermaid
+flowchart LR
+    REF_NET[["StackReference: stacks/network (network_env)<br/>-> private_network_id"]]
+    REF_ANA[["StackReference: stacks/postgres_analytics (shared)<br/>-> analytics_db_*, env_schemas[env]"]]
+    CFG[["Pulumi.&lt;env&gt;.yaml (Encrypted Secrets)<br/>s3_iam_application_id, s3_access_key, s3_secret_key"]]
+
+    subgraph S3["1. S3 Documents (Zero scaleway.iam.* · RGPD 7d)"]
+        BKT["scaleway.object.Bucket<br/>documents-documentia-&lt;env&gt;<br/>expiration=7d, multipart=1d, protect=prod"]
+        ACL["scaleway.object.BucketAcl<br/>acl='private', project_id=DocumentIA"]
+        POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · bare resources · 0 Deny"]
+        BKT --> ACL & POL
+        CFG --> POL
+    end
+
+    subgraph PG["2. Main PostgreSQL 16 (100% Private · RGPD 7d)"]
+        PG_PWD["3x RandomPassword (32c URL-safe)<br/>admin (state only), api, worker"]
+        PG_INST["scaleway.databases.Instance<br/>pg-main-documentia-&lt;env&gt; (enable_ipam=True, sbs_5k)<br/>encryption_at_rest=True, retention=7d, HA+protect=prod"]
+        PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP)"]
+        PG_DB["scaleway.databases.Database<br/>document_ia (protect=prod)"]
+        PG_USRS["2x databases.User + 2x databases.Privilege ('all')<br/>docia_&lt;env&gt;_api · docia_&lt;env&gt;_worker"]
+        REF_NET & PG_PWD --> PG_INST
+        PG_INST --> PG_ACL & PG_DB & PG_USRS
+        PG_DB --> PG_USRS
+    end
+
+    subgraph REDIS["3. Managed Redis 8.6.6 (100% Private · TLS · noeviction)"]
+        R_PWD["RandomPassword (32c URL-safe)<br/>protect=prod"]
+        R_CL["scaleway.redis.Cluster<br/>redis-documentia-&lt;env&gt; (v8.6.6, TLS=True)<br/>maxmemory-policy=noeviction · size=1 / 2 (HA prod)"]
+        REF_NET & R_PWD --> R_CL
+    end
+
+    ACL & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
+    CFG & PG_PWD & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 8 encrypted keys)"]]
+```
+
+---
+
+## 2. Security Architecture & Plan-Time Guardrails
+
+### 2.1 S3 Per-Bucket Isolation Without Project-Wide IAM Policy (DINUM Governance)
+
+Because all environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket coexist inside the single Scaleway project **`DocumentIA`**, attaching a project-wide `ObjectStorage*` IAM policy to an application identity would grant access to **every bucket in the project**.
+
+`stacks/data` enforces strict per-bucket isolation through three complementary invariants:
+
+1. **Zero `scaleway.iam.*` resources in Pulumi**: Under DINUM Organization governance, Pulumi operators do not hold organization-level `IAMManager` rights. The DINUM organization administrator pre-creates one IAM Application per environment (`s3-app-documentia-{staging,sandbox,prod}`) with **zero IAM policies attached** and one API key configured with **Preferred Project for Object Storage = `DocumentIA`**.
+2. **Implicit Deny everywhere else**: With zero project-wide IAM policies attached, Scaleway denies every API call (RDB, Redis, Kapsule, Secret Manager, Registry, and all other S3 buckets — including `documents-documentia-prod` and `$PULUMI_STATE_BUCKET`) by default.
+3. **Explicit per-bucket `scaleway.object.BucketPolicy`** on `documents-documentia-<env>`:
+   - Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, `Principal: {"SCW": ["application_id:<uuid>"]}`, bare bucket resource names `["<bucket>", "<bucket>/*"]` without `arn:`).
+   - Grants **strictly 5 S3 actions**: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`.
+   - **Never adds a blanket `Deny` statement**, preserving access for human developers (`user_id`) and the CI admin key.
+   - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
+   - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`.
+
+```mermaid
+sequenceDiagram
+    participant Pod as API / Worker Pod (env=staging)
+    participant S3 as Scaleway Object Storage (fr-par)
+    participant StgBkt as documents-documentia-staging
+    participant OtherBkt as Pulumi State Bucket / prod Bucket
+
+    Note over Pod: IAM Identity: s3-app-documentia-staging<br/>ZERO project-wide IAM Policy
+    Pod->>S3: PutObject / GetObject / DeleteObject -> documents-documentia-staging
+    S3->>StgBkt: Evaluate BucketPolicy (Principal SCW: application_id:<stg_uuid>)
+    StgBkt-->>Pod: 200 OK (Explicit Allow on 5 S3 actions)
+
+    Pod->>S3: ListBucket / GetObject -> $PULUMI_STATE_BUCKET or documents-documentia-prod
+    S3->>OtherBkt: No IAM Policy + No BucketPolicy Allow
+    OtherBkt-->>Pod: 403 AccessDenied (Implicit Deny)
+```
+
+### 2.2 Main PostgreSQL 16 (100% Private, GDPR 7-Day Retention & User Separation)
+
+- **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
+- **GDPR-aligned backups (`EVENT_STORE_PPI_RETENTION_DAYS=7`)**: `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_retention=7` (any value `> 7` or `< 1` is rejected at plan-time), and `backup_schedule_frequency=6` hours in `prod` (`<= 12` enforced in `prod`) / `24` hours in non-prod.
+- **Storage & Encryption**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time).
+- **Distinct `admin`, `api`, and `worker` accounts (Option 5B — Zero SSH Tunnel)**:
+  - `docia_<env>_admin`: initial RDB instance admin user; its generated 32-character URL-safe password remains strictly in the encrypted Pulumi state and is **never exported** in `DataStackSecrets`.
+  - `docia_<env>_api` and `docia_<env>_worker`: separate Scaleway RDB users (`is_admin=True`) with explicit `scaleway.databases.Privilege(permission="all")` on `document_ia`. Keeping `stacks/data` 100% Scaleway-native preserves `prod` break-glass Bastion isolation (`bastion_enabled=False`) while providing distinct credentials/audit trails for API (Alembic migrations) and Worker pods and guaranteeing zero PostgreSQL 16 `permission denied` errors on tables created dynamically by Alembic.
+
+### 2.3 Managed Redis 8.6.6 (`>= 7.0`, 100% Private, TLS & `noeviction`)
+
+- **Version & Eviction Guardrails**: `redis_version` is parsed as SemVer and rejected if `< 7.0` (required for `XINFO GROUPS` lag in Document IA's Lua admission scripts and KEDA). `settings={"maxmemory-policy": "noeviction"}` and `tls_enabled=True` are strictly enforced at plan-time.
+- **HA Mode vs. Sharded Cluster Guardrail**: `redis_cluster_size` is restricted to **`1` (Standalone)** in non-prod and **`2` (HA Primary + Standby)** in `prod` (enforced in `prod`). Values `>= 3` are **rejected at plan-time** because Scaleway Redis Cluster mode (`>= 3` nodes) enables hash-slot sharding, which breaks multi-key Lua scripts (`CROSSSLOT`/`MOVED`) and permanently locks the Private Network configuration.
+- **TLS CA Export**: The per-cluster Scaleway CA certificate (`cluster.certificate`, validated as PEM `-----BEGIN CERTIFICATE-----`) is exported strictly inside encrypted `DataStackSecrets.redis_ca_cert` for consumption by `document-ia-api`, `document-ia-worker`, and KEDA `TriggerAuthentication`.
+
+### 2.4 Environment Sizing & Protection Matrix
+
+| Parameter | `staging` | `sandbox` | `prod` |
+|---|---|---|---|
+| **S3 Bucket** (`force_destroy=False`) | `documents-documentia-staging` | `documents-documentia-sandbox` | `documents-documentia-prod` (`protect=True`) |
+| **S3 Lifecycle** | Expire `7d` / Multipart `1d` | Expire `7d` / Multipart `1d` | Expire `7d` / Multipart `1d` |
+| **PG Main `engine` / `node_type`** | `PostgreSQL-16` / `DB-DEV-S` | `PostgreSQL-16` / `DB-DEV-S` | `PostgreSQL-16` / **`RDB-DEDICATED3-2C-8G`** |
+| **PG Main HA & Storage** | 1 node, `sbs_5k` 20 Go | 1 node, `sbs_5k` 20 Go | **HA 2 nodes**, `sbs_5k` **50 Go** |
+| **PG Main Backups (RGPD)** | `fr-par`, `24h`, **`7d`** | `fr-par`, `24h`, **`7d`** | `fr-par`, **`6h`**, **`7d`** |
+| **Redis `version` / `node_type`** | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / **`RED1-2XS` (4 Go)** |
+| **Redis `cluster_size` / TLS** | `1` (Standalone) / `TLS=True` | `1` (Standalone) / `TLS=True` | **`2` (HA)** / `TLS=True` |
+| **Pulumi `protect=True`** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `RandomPassword`, `Redis Cluster`) |
+
+---
+
+## 3. Typed Cross-Stack Contracts (`stacks/data/outputs.py`)
+
+Downstream stacks (`stacks/apps`) consume Layer 2 outputs via `get_data_stack_output(env)` and `get_data_stack_secrets(env)`:
+
+```python
+class DataStackOutput(TypedDict):
+    """20 strictly non-sensitive keys exported under `stack_data`."""
+    env: str
+    network_boundary: str
+    s3_bucket_name: str
+    s3_endpoint_url: str              # https://s3.fr-par.scw.cloud
+    s3_region: str                    # fr-par
+    pg_main_instance_id: str
+    pg_main_private_host: str         # RFC 1918 IPAM IP
+    pg_main_port: int                 # 5432
+    pg_main_db_name: str              # document_ia
+    pg_main_api_user: str             # docia_<env>_api
+    pg_main_worker_user: str          # docia_<env>_worker
+    redis_cluster_id: str
+    redis_private_host: str           # RFC 1918 IPAM IP
+    redis_port: int                   # 6379
+    redis_tls_enabled: bool           # True
+    analytics_db_private_host: str    # Forwarded from stacks/postgres_analytics
+    analytics_db_port: int
+    analytics_db_name: str
+    analytics_db_schema: str          # data_<env>
+    analytics_db_user: str            # docia_<env>_analytics
+
+
+class DataStackSecrets(TypedDict):
+    """8 encrypted keys exported under `stack_secrets` (`pulumi.Output.secret`)."""
+    s3_iam_application_id: str        # DINUM IAM Application UUID (encrypted)
+    s3_access_key: str
+    s3_secret_key: str
+    pg_main_api_password: str
+    pg_main_worker_password: str
+    redis_username: str               # docia_<env>_redis
+    redis_password: str
+    redis_ca_cert: str                # Scaleway Managed Redis TLS CA PEM
+```
+
+---
+
+## 4. Operator Runbooks
+
+### 4.1 Prerequisite: DINUM Organization-Managed S3 IAM Applications
+
+Before deploying `stacks/data` for an environment `<env>` (`staging`, `sandbox`, `prod`), the DINUM organization administrator must provision in the Scaleway Console:
+
+1. **Create IAM Application**: `s3-app-documentia-<env>` with **zero IAM policies attached** (no `ObjectStorage*`, no project/org permissions).
+2. **Generate API Key** on `s3-app-documentia-<env>` with **Preferred Project for Object Storage = `DocumentIA`**.
+3. **Store all 3 values encrypted** in Pulumi stack config (never commit plaintext keys or UUIDs):
+
+```bash
+pulumi -C stacks/data stack select <env> --create
+pulumi -C stacks/data config set --stack <env> --secret data:s3_iam_application_id "<IAM_APPLICATION_UUID>"
+pulumi -C stacks/data config set --stack <env> --secret data:s3_access_key "<SCW_ACCESS_KEY>"
+pulumi -C stacks/data config set --stack <env> --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"
+```
+
+### 4.2 Deployment & Live Smoke-Test Checklist (`staging`, `sandbox`, `prod`)
+
+```bash
+# 1. Offline static checks, unit tests & secret scanning
+make check
+make gitleaks
+
+# 2. Plan & apply Layer 2
+make preview stack=data env=staging
+make up stack=data env=staging
+make output stack=data env=staging
+```
+
+Verify every Stage Gate criterion before proceeding to Layer 4 (`stacks/apps`):
+
+1. **S3 Positive Test (isolated app credentials)**:
+   Using the `s3_access_key` / `s3_secret_key` of `s3-app-documentia-staging` against `https://s3.fr-par.scw.cloud`:
+   - `PutObject`, `GetObject`, and `DeleteObject` on `documents-documentia-staging` $\rightarrow$ **200 OK**.
+2. **S3 Negative Test (CRITICAL — Implicit Deny proof)**:
+   Using the **exact same credentials** (`s3-app-documentia-staging`):
+   - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
+   - `aws s3 ls s3://documents-documentia-prod --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`**.
+3. **S3 Lifecycle & ACL**:
+   - `aws s3api get-bucket-lifecycle-configuration --bucket documents-documentia-staging --endpoint-url https://s3.fr-par.scw.cloud` confirms `Expiration.Days = 7` and `AbortIncompleteMultipartUpload.DaysAfterInitiation = 1`.
+4. **Main PostgreSQL 16 (100% private + Alembic DDL check via Bastion)**:
+   - `scw rdb instance get <pg_main_instance_id> region=fr-par` confirms **zero public endpoint / IP**, `backup_same_region: true`, `backup_schedule_retention: 7`.
+   - Through an SSH Bastion tunnel (`stacks/network`), connect with `psql` as `docia_staging_api` to `document_ia`, run `SELECT version();` (PostgreSQL 16) and verify `CREATE TABLE _smoke_test (id int); DROP TABLE _smoke_test;` succeeds, then connect as `docia_staging_worker` and confirm `SELECT 1;`.
+5. **Managed Redis 8.6.6 TLS & `noeviction` via Bastion**:
+   - Export `redis_ca_cert` to a temporary `0600` file, open an SSH Bastion tunnel to `<redis_private_host>:6379`, and verify:
+     - `redis-cli --tls --cacert <ca_file> -h 127.0.0.1 -p <local_port> --user docia_staging_redis --askpass PING` $\rightarrow$ `PONG`.
+     - `INFO server` confirms version `>= 7.0` (`8.6.6`).
+     - `CONFIG GET maxmemory-policy` $\rightarrow$ `noeviction`.
+6. **Idempotence (0 diff)**:
+   - Re-run `make preview stack=data env=<env>` $\rightarrow$ **0 resources to create/update/replace/delete**.
+
+### 4.3 S3 API Key Rotation Procedure
+
+1. Request a new API key (Preferred Project = `DocumentIA`) on `s3-app-documentia-<env>` from the DINUM organization administrator.
+2. Update `data:s3_access_key` and `data:s3_secret_key` via `pulumi -C stacks/data config set --stack <env> --secret ...`.
+3. Run `make up stack=data env=<env>` (updates encrypted `stack_secrets` with zero bucket or `BucketPolicy` disruption), then roll out `stacks/apps` to refresh Kubernetes secrets.
+4. Revoke the old API key in the Scaleway Console.
