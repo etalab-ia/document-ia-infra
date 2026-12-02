@@ -127,7 +127,7 @@ def test_load_cluster_config_applies_defaults_by_env() -> None:
     assert non_prod.traefik_chart_version == "43.0.0"
     assert non_prod.cert_manager_chart_version == "v1.21.3"
     assert non_prod.cert_manager_enable_staging_issuer is False
-    assert non_prod.acme_email == "nathanael.romano@numerique.gouv.fr"
+    assert non_prod.acme_email == "document.ia.admin@beta.gouv.fr"
     assert non_prod.keda_chart_version == "2.21.1"
     assert non_prod.target_envs is None
 
@@ -146,7 +146,8 @@ def test_load_cluster_config_applies_defaults_by_env() -> None:
     assert prod.workers_min_size == 1
     assert prod.workers_max_size == 5
     assert prod.lb_type == "LB-GP-M"
-    assert prod.traefik_replicas == 1
+    assert prod.traefik_replicas == 2
+    assert prod.acme_email == "document.ia.admin@beta.gouv.fr"
     assert prod.cert_manager_enable_staging_issuer is False
 
 
@@ -189,6 +190,7 @@ def test_load_cluster_config_parses_target_envs_and_rejects_bad_types() -> None:
                 workers_min_size=1,
                 workers_max_size=5,
                 lb_type="LB-GP-M",
+                traefik_replicas=2,
             ),
             ("prod",),
         ),
@@ -234,6 +236,7 @@ def test_validate_cluster_config_accepts_valid_configs(
                 api_system_size=1,
                 workers_node_type="PRO2-XXS",
                 lb_type="LB-GP-M",
+                traefik_replicas=2,
             ),
             "api_system_size invalide",
         ),
@@ -258,12 +261,26 @@ def test_validate_cluster_config_accepts_valid_configs(
                 api_system_size=2,
                 workers_node_type="PRO2-XXS",
                 lb_type="LB-S",
+                traefik_replicas=2,
             ),
             "lb_type='LB-S' est interdit en 'prod'",
         ),
         ("staging", ClusterStackConfig(lb_timeout_server="0s"), "lb_timeout_server"),
         ("staging", ClusterStackConfig(lb_timeout_server="120"), "lb_timeout_server"),
         ("staging", ClusterStackConfig(traefik_replicas=0), "traefik_replicas"),
+        (
+            "prod",
+            ClusterStackConfig(
+                network_env="prod",
+                pool_zone="fr-par-2",
+                api_system_node_type="PRO2-XXS",
+                api_system_size=2,
+                workers_node_type="PRO2-XXS",
+                lb_type="LB-GP-M",
+                traefik_replicas=1,
+            ),
+            "traefik_replicas invalide",
+        ),
         ("staging", ClusterStackConfig(traefik_chart_version="latest"), "Version Helm"),
         ("staging", ClusterStackConfig(cert_manager_chart_version=""), "Version Helm"),
         ("staging", ClusterStackConfig(keda_chart_version="*"), "Version Helm"),
@@ -348,14 +365,51 @@ def test_extract_kubeconfig_rejects_empty_without_leaking() -> None:
 
 
 def test_build_cluster_stack_staging_nominal() -> None:
-    """Vérifie toutes les ressources, annotations CCM, Helm charts et exports en `staging`."""
+    """Vérifie ressources, annotations CCM, Helm charts, options et exports en `staging`."""
     mocks = DocumentIAMocks()
     ctx = _cluster_context("staging")
     cfg = load_cluster_config(cast(pulumi.Config, _FakeConfig({})), env="staging", is_prod=False)
     net_out = _mock_network_output("staging", zone="fr-par-1", private_subnet_cidr="172.16.4.0/22")
 
     async def _check() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+        recorded_ignore_changes: dict[str, list[str]] = {}
+
+        def _capture_options(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            if args.opts.ignore_changes:
+                recorded_ignore_changes[args.name] = list(args.opts.ignore_changes)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_options)
+
         resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
+
+        # Vérification protect=False en staging sur toutes les ressources protégées en prod
+        assert resources["kapsule_cluster"]._protect is False
+        assert resources["api_system_pool"]._protect is False
+        assert resources["workers_pool"]._protect is False
+        assert resources["namespaces"]["staging"]._protect is False
+        assert resources["traefik_release"]._protect is False
+        assert resources["cert_manager_release"]._protect is False
+        assert resources["cluster_issuer_prod"]._protect is False
+        assert resources["keda_release"]._protect is False
+
+        # Vérification ignore_changes=["size"] sur workers_pool (autoscaling sans drift)
+        assert "size" in recorded_ignore_changes.get("pool-workers-documentia-staging", [])
+
+        # Vérification des dépendances explicites depends_on
+        assert recorded_depends_on.get("k8s-provider-documentia-staging") == [
+            resources["api_system_pool"],
+            resources["workers_pool"],
+        ]
+        assert recorded_depends_on.get("issuer-prod-documentia-staging") == [
+            resources["cert_manager_release"],
+        ]
 
         # Résolution des outputs exportés
         exported = get_exported_outputs()
@@ -402,6 +456,7 @@ def test_build_cluster_stack_staging_nominal() -> None:
         assert cluster_inputs["cni"] == "cilium"
         assert cluster_inputs["privateNetworkId"] == "fr-par/pn-documentia-staging-id"
         assert cluster_inputs["deleteAdditionalResources"] is False
+        assert cluster_inputs["upgradePools"] is False
         assert cluster_inputs["autoUpgrade"]["enable"] is False
         assert cluster_inputs["region"] == "fr-par"
         assert cluster_inputs["projectId"] == _PROJECT_ID
@@ -413,6 +468,7 @@ def test_build_cluster_stack_staging_nominal() -> None:
         pools_by_name = {p.inputs["name"]: p.inputs for p in pools}
 
         api_pool = pools_by_name["api-system"]
+        assert api_pool["version"] == "1.37.2"
         assert api_pool["nodeType"] == "DEV1-M"
         assert api_pool["size"] == 1
         assert api_pool["zone"] == "fr-par-1"
@@ -423,6 +479,7 @@ def test_build_cluster_stack_staging_nominal() -> None:
         assert api_pool["labels"] == {"workload": "api-system"}
 
         workers_pool = pools_by_name["workers"]
+        assert workers_pool["version"] == "1.37.2"
         assert workers_pool["nodeType"] == "DEV1-M"
         assert workers_pool["size"] == 1
         assert workers_pool["minSize"] == 1
@@ -461,12 +518,16 @@ def test_build_cluster_stack_staging_nominal() -> None:
         t_values = traefik["values"]
         assert t_values["deployment"] == {"replicas": 1}
         assert t_values["nodeSelector"] == {"workload": "api-system"}
+        assert t_values["api"] == {"dashboard": False}
         assert t_values["ingressClass"] == {
             "enabled": True,
             "isDefaultClass": True,
             "name": "traefik",
         }
         assert t_values["core"] == {"strictTLSOptions": True}
+        assert t_values["service"]["spec"] == {"externalTrafficPolicy": "Local"}
+        assert "podDisruptionBudget" not in t_values
+        assert "topologySpreadConstraints" not in t_values
 
         annotations = t_values["service"]["annotations"]
         assert annotations["service.beta.kubernetes.io/scw-loadbalancer-zone"] == "fr-par-1"
@@ -526,7 +587,7 @@ def test_build_cluster_stack_staging_nominal() -> None:
         issuer = issuers[0].inputs
         assert issuer["metadata"]["name"] == "letsencrypt-prod"
         assert issuer["spec"]["acme"]["server"] == "https://acme-v02.api.letsencrypt.org/directory"
-        assert issuer["spec"]["acme"]["email"] == "nathanael.romano@numerique.gouv.fr"
+        assert issuer["spec"]["acme"]["email"] == "document.ia.admin@beta.gouv.fr"
         assert issuer["spec"]["acme"]["privateKeySecretRef"] == {
             "name": "letsencrypt-prod-account-key"
         }
@@ -538,31 +599,56 @@ def test_build_cluster_stack_staging_nominal() -> None:
 
 
 def test_build_cluster_stack_prod_nominal_and_protect_enabled() -> None:
-    """Vérifie le dimensionnement `prod` (`PRO2-XXS`, `fr-par-2`, `LB-GP-M`, `protect=True`)."""
+    """Vérifie le dimensionnement `prod` (`PRO2-XXS`, `LB-GP-M`, Traefik HA, `protect=True`)."""
     mocks = DocumentIAMocks()
     ctx = _cluster_context("prod")
     cfg = load_cluster_config(cast(pulumi.Config, _FakeConfig({})), env="prod", is_prod=True)
     net_out = _mock_network_output("prod", zone="fr-par-1", private_subnet_cidr="172.16.12.0/22")
 
     async def _check() -> None:
+        recorded_ignore_changes: dict[str, list[str]] = {}
+
+        def _capture_options(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            if args.opts.ignore_changes:
+                recorded_ignore_changes[args.name] = list(args.opts.ignore_changes)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_options)
+
         resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
         await resolve_output(resources["traefik_release"].id)
+        await resolve_output(resources["cert_manager_release"].id)
+        await resolve_output(resources["cluster_issuer_prod"].id)
         await resolve_output(resources["keda_release"].id)
 
-        # Vérification protect=True sur les ressources critiques en prod
+        # Vérification protect=True sur les ressources critiques et opérateurs plateforme en prod
         assert resources["kapsule_cluster"]._protect is True
         assert resources["api_system_pool"]._protect is True
         assert resources["workers_pool"]._protect is True
         assert resources["namespaces"]["prod"]._protect is True
+        assert resources["traefik_release"]._protect is True
+        assert resources["cert_manager_release"]._protect is True
+        assert resources["cluster_issuer_prod"]._protect is True
+        assert resources["keda_release"]._protect is True
+
+        # Vérification ignore_changes=["size"] préservé avec protect=True en prod
+        assert "size" in recorded_ignore_changes.get("pool-workers-documentia-prod", [])
+
+        clusters = mocks.resources_by_type("scaleway:kubernetes/cluster:Cluster")
+        assert clusters[0].inputs["upgradePools"] is False
 
         pools_by_name = {
             p.inputs["name"]: p.inputs
             for p in mocks.resources_by_type("scaleway:kubernetes/pool:Pool")
         }
+        assert pools_by_name["api-system"]["version"] == "1.37.2"
         assert pools_by_name["api-system"]["nodeType"] == "PRO2-XXS"
         assert pools_by_name["api-system"]["size"] == 2
         assert pools_by_name["api-system"]["zone"] == "fr-par-2"
 
+        assert pools_by_name["workers"]["version"] == "1.37.2"
         assert pools_by_name["workers"]["nodeType"] == "PRO2-XXS"
         assert pools_by_name["workers"]["size"] == 1
         assert pools_by_name["workers"]["minSize"] == 1
@@ -574,16 +660,28 @@ def test_build_cluster_stack_prod_nominal_and_protect_enabled() -> None:
             for r in mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
             if r.inputs["chart"] == "traefik"
         )
-        assert traefik["values"]["deployment"] == {"replicas": 1}
+        t_values = traefik["values"]
+        assert t_values["deployment"] == {"replicas": 2}
+        assert t_values["api"] == {"dashboard": False}
+        assert t_values["service"]["spec"] == {"externalTrafficPolicy": "Local"}
+        assert t_values["podDisruptionBudget"] == {"enabled": True, "minAvailable": 1}
+        assert t_values["topologySpreadConstraints"] == [
+            {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "traefik",
+                    }
+                },
+            }
+        ]
         assert (
-            traefik["values"]["service"]["annotations"][
-                "service.beta.kubernetes.io/scw-loadbalancer-type"
-            ]
+            t_values["service"]["annotations"]["service.beta.kubernetes.io/scw-loadbalancer-type"]
             == "LB-GP-M"
         )
-        assert traefik["values"]["ports"]["web"]["proxyProtocol"]["trustedIPs"] == [
-            "172.16.12.0/22"
-        ]
+        assert t_values["ports"]["web"]["proxyProtocol"]["trustedIPs"] == ["172.16.12.0/22"]
 
     run_with_pulumi_mocks(mocks, _check, project="cluster", stack="prod")
 
@@ -602,6 +700,7 @@ def test_build_cluster_stack_optional_staging_issuer_and_multi_namespaces() -> N
     async def _check() -> None:
         resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
         assert resources["cluster_issuer_staging"] is not None
+        assert resources["cluster_issuer_staging"]._protect is False
         await resolve_output(resources["cluster_issuer_staging"].id)
 
         issuers = {
@@ -659,6 +758,9 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
         env=env,
         is_prod=ctx.is_prod,
     )
+    assert cfg.acme_email == "document.ia.admin@beta.gouv.fr"
+    if ctx.is_prod:
+        assert cfg.traefik_replicas == 2
     assert validate_cluster_config(ctx, cfg) == (env,)
 
 
@@ -766,7 +868,7 @@ def test_kubeconfig_script_security_and_extraction(tmp_path: Path) -> None:
 def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_error(
     tmp_path: Path,
 ) -> None:
-    """`scripts/kubeconfig.sh` bloque symlinks, répertoires, noms `-*` et nettoie en erreur."""
+    """`scripts/kubeconfig.sh` bloque symlinks, répertoires, noms `-*`, JSON invalide et nettoie."""
     script_path = _REPO_ROOT / "scripts" / "kubeconfig.sh"
 
     fake_bin = tmp_path / "bin"
@@ -824,7 +926,19 @@ def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_err
     assert res_dir.returncode != 0
     assert list(existing_dir.iterdir()) == []
 
-    # 4. Rejet d'un nom de fichier commençant par "-" ou "."/".."
+    # 4. Rejet d'un chemin terminé par `/` (ex. répertoire inexistant)
+    trailing_slash_path = f"{tmp_path / 'newdir'}/"
+    res_trailing_slash = subprocess.run(
+        [str(script_path), "staging", trailing_slash_path],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res_trailing_slash.returncode != 0
+    assert not (tmp_path / "newdir").exists()
+
+    # 5. Rejet d'un nom de fichier commençant par "-" ou "."/".."
     for bad_name in ("-evil.yaml", ".", ".."):
         res_bad = subprocess.run(
             [str(script_path), "staging", str(tmp_path / bad_name)],
@@ -835,7 +949,7 @@ def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_err
         )
         assert res_bad.returncode != 0
 
-    # 5. Nettoyage du fichier temporaire lorsque `pulumi` échoue
+    # 6. Nettoyage du fichier temporaire lorsque `pulumi` échoue
     failing_bin = tmp_path / "fail-bin"
     failing_bin.mkdir()
     failing_pulumi = failing_bin / "pulumi"
@@ -855,3 +969,28 @@ def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_err
     )
     assert res_fail.returncode != 0
     assert list(out_dir.iterdir()) == []
+
+    # 7. Rejet d'un JSON malformé ou sans clé `kubeconfig` + nettoyage du fichier temporaire
+    for idx, bad_payload in enumerate(("not-valid-json", '{"other_key": "value"}')):
+        bad_json_bin = tmp_path / f"bad-json-bin-{idx}"
+        bad_json_bin.mkdir()
+        bad_json_pulumi = bad_json_bin / "pulumi"
+        bad_json_pulumi.write_text(
+            f"#!/usr/bin/env bash\ncat <<'EOF'\n{bad_payload}\nEOF\n",
+            encoding="utf-8",
+        )
+        bad_json_pulumi.chmod(0o755)
+        bad_json_env = dict(os.environ)
+        bad_json_env["PATH"] = f"{bad_json_bin}:{bad_json_env.get('PATH', '')}"
+
+        bad_json_out_dir = tmp_path / f"bad-json-out-{idx}"
+        bad_json_out_dir.mkdir()
+        res_bad_json = subprocess.run(
+            [str(script_path), "staging", str(bad_json_out_dir / "kubeconfig.yaml")],
+            capture_output=True,
+            text=True,
+            env=bad_json_env,
+            check=False,
+        )
+        assert res_bad_json.returncode != 0
+        assert list(bad_json_out_dir.iterdir()) == []

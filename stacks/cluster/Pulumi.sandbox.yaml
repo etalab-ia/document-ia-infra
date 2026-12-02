@@ -14,5 +14,5 @@ config:
   cluster:traefik_chart_version: "43.0.0"
   cluster:cert_manager_chart_version: "v1.21.3"
   cluster:cert_manager_enable_staging_issuer: "false"
-  cluster:acme_email: "nathanael.romano@numerique.gouv.fr"
+  cluster:acme_email: "document.ia.admin@beta.gouv.fr"
   cluster:keda_chart_version: "2.21.1"

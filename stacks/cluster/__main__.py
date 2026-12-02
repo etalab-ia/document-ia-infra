@@ -57,11 +57,12 @@ _DEFAULT_LB_TIMEOUT_SERVER = "120s"
 _MIN_LB_TIMEOUT_SECONDS = 1
 _MAX_LB_TIMEOUT_SECONDS = 3600
 
-_DEFAULT_TRAEFIK_REPLICAS = 1
+_DEFAULT_TRAEFIK_REPLICAS_NON_PROD = 1
+_DEFAULT_TRAEFIK_REPLICAS_PROD = 2
 _DEFAULT_TRAEFIK_CHART_VERSION = "43.0.0"
 _DEFAULT_CERT_MANAGER_CHART_VERSION = "v1.21.3"
 _DEFAULT_KEDA_CHART_VERSION = "2.21.1"
-_DEFAULT_ACME_EMAIL = "nathanael.romano@numerique.gouv.fr"
+_DEFAULT_ACME_EMAIL = "document.ia.admin@beta.gouv.fr"
 
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
 _UUID_RFC4122_RE = re.compile(
@@ -103,7 +104,7 @@ class ClusterStackConfig:
     workers_max_size: int = _DEFAULT_WORKERS_MAX_SIZE_NON_PROD
     lb_type: str = _DEFAULT_LB_TYPE_NON_PROD
     lb_timeout_server: str = _DEFAULT_LB_TIMEOUT_SERVER
-    traefik_replicas: int = _DEFAULT_TRAEFIK_REPLICAS
+    traefik_replicas: int = _DEFAULT_TRAEFIK_REPLICAS_NON_PROD
     traefik_chart_version: str = _DEFAULT_TRAEFIK_CHART_VERSION
     cert_manager_chart_version: str = _DEFAULT_CERT_MANAGER_CHART_VERSION
     cert_manager_enable_staging_issuer: bool = False
@@ -190,9 +191,12 @@ def load_cluster_config(
         _DEFAULT_LB_TIMEOUT_SERVER if raw_lb_timeout is None else raw_lb_timeout.strip()
     )
 
+    default_traefik_replicas = (
+        _DEFAULT_TRAEFIK_REPLICAS_PROD if is_prod else _DEFAULT_TRAEFIK_REPLICAS_NON_PROD
+    )
     raw_traefik_replicas = config.get_int("traefik_replicas")
     traefik_replicas = (
-        _DEFAULT_TRAEFIK_REPLICAS if raw_traefik_replicas is None else raw_traefik_replicas
+        default_traefik_replicas if raw_traefik_replicas is None else raw_traefik_replicas
     )
 
     raw_traefik_ver = config.get("traefik_chart_version")
@@ -362,9 +366,11 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
             f"et {_MAX_LB_TIMEOUT_SECONDS}s, ex. '120s')."
         )
 
-    if not _is_strict_int(cfg.traefik_replicas) or cfg.traefik_replicas < 1:
+    min_traefik_replicas = _DEFAULT_TRAEFIK_REPLICAS_PROD if ctx.is_prod else 1
+    if not _is_strict_int(cfg.traefik_replicas) or cfg.traefik_replicas < min_traefik_replicas:
         raise ValueError(
-            f"traefik_replicas invalide : {cfg.traefik_replicas!r} (attendu : entier >= 1)."
+            f"traefik_replicas invalide : {cfg.traefik_replicas!r} "
+            f"(minimum {min_traefik_replicas} requis pour l'environnement {ctx.env!r})."
         )
 
     _validate_helm_version(cfg.traefik_chart_version, "traefik")
@@ -513,9 +519,10 @@ def _build_traefik_values(
     private_subnet_cidr: str,
 ) -> dict[str, Any]:
     """Construit les values Helm Traefik v3 avec annotations Scaleway CCM et Proxy Protocol v2."""
-    return {
+    values: dict[str, Any] = {
         "deployment": {"replicas": cfg.traefik_replicas},
         "nodeSelector": {"workload": "api-system"},
+        "api": {"dashboard": False},
         "ingressClass": {
             "enabled": True,
             "isDefaultClass": True,
@@ -523,6 +530,7 @@ def _build_traefik_values(
         },
         "core": {"strictTLSOptions": True},
         "service": {
+            "spec": {"externalTrafficPolicy": "Local"},
             "annotations": {
                 "service.beta.kubernetes.io/scw-loadbalancer-zone": lb_zone,
                 "service.beta.kubernetes.io/scw-loadbalancer-ip-ids": lb_ip_uuid,
@@ -562,6 +570,21 @@ def _build_traefik_values(
             },
         },
     }
+    if cfg.traefik_replicas >= 2:
+        values["podDisruptionBudget"] = {"enabled": True, "minAvailable": 1}
+        values["topologySpreadConstraints"] = [
+            {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "traefik",
+                    }
+                },
+            }
+        ]
+    return values
 
 
 def _build_cluster_issuer_spec(server: str, email: str, account_key_secret: str) -> dict[str, Any]:
@@ -622,6 +645,7 @@ def build_cluster_stack(
         cni=_FIXED_CNI,
         private_network_id=private_network_id,
         delete_additional_resources=_FIXED_DELETE_ADDITIONAL_RESOURCES,
+        upgrade_pools=False,
         auto_upgrade=scaleway.kubernetes.ClusterAutoUpgradeArgs(
             enable=False,
             maintenance_window_day="any",
@@ -638,6 +662,7 @@ def build_cluster_stack(
         ctx.resource_name("pool-api-system"),
         name="api-system",
         cluster_id=kapsule_cluster.id,
+        version=cfg.kapsule_version,
         node_type=cfg.api_system_node_type,
         size=cfg.api_system_size,
         autoscaling=False,
@@ -655,6 +680,7 @@ def build_cluster_stack(
         ctx.resource_name("pool-workers"),
         name="workers",
         cluster_id=kapsule_cluster.id,
+        version=cfg.kapsule_version,
         node_type=cfg.workers_node_type,
         size=cfg.workers_size,
         min_size=cfg.workers_min_size,
@@ -674,7 +700,7 @@ def build_cluster_stack(
                 effect="NoSchedule",
             )
         ],
-        opts=ctx.protect_options(),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(ignore_changes=["size"])),
     )
 
     # 4. Provider Kubernetes alimenté par le kubeconfig chiffré du cluster
@@ -718,7 +744,7 @@ def build_cluster_stack(
         timeout=_HELM_TIMEOUT_SECONDS,
         repository_opts=k8s.helm.v3.RepositoryOptsArgs(repo=_TRAEFIK_HELM_REPO),
         values=traefik_values,
-        opts=pulumi.ResourceOptions(provider=k8s_provider),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
 
     # 7. Opérateur TLS : cert-manager + ClusterIssuer Let's Encrypt HTTP-01
@@ -737,7 +763,7 @@ def build_cluster_stack(
             "crds": {"enabled": True, "keep": True},
             "global": {"nodeSelector": {"workload": "api-system"}},
         },
-        opts=pulumi.ResourceOptions(provider=k8s_provider),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
 
     cluster_issuer_prod = k8s.apiextensions.CustomResource(
@@ -753,9 +779,11 @@ def build_cluster_stack(
             cfg.acme_email.strip(),
             "letsencrypt-prod-account-key",
         ),
-        opts=pulumi.ResourceOptions(
-            provider=k8s_provider,
-            depends_on=[cert_manager_release],
+        opts=ctx.protect_options(
+            opts=pulumi.ResourceOptions(
+                provider=k8s_provider,
+                depends_on=[cert_manager_release],
+            )
         ),
     )
 
@@ -774,9 +802,12 @@ def build_cluster_stack(
                 cfg.acme_email.strip(),
                 "letsencrypt-staging-account-key",
             ),
-            opts=pulumi.ResourceOptions(
-                provider=k8s_provider,
-                depends_on=[cert_manager_release],
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(
+                    provider=k8s_provider,
+                    depends_on=[cert_manager_release],
+                ),
             ),
         )
 
@@ -793,7 +824,7 @@ def build_cluster_stack(
         timeout=_HELM_TIMEOUT_SECONDS,
         repository_opts=k8s.helm.v3.RepositoryOptsArgs(repo=_KEDA_HELM_REPO),
         values={"nodeSelector": {"workload": "api-system"}},
-        opts=pulumi.ResourceOptions(provider=k8s_provider),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
 
     # 9. Contrats typés exportés (`stack_data` 100 % non sensible, `stack_secrets` chiffré)
