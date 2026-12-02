@@ -36,6 +36,11 @@ DEFAULT_BASE_DIR="${TMPDIR:-/tmp}"
 DEFAULT_BASE_DIR="${DEFAULT_BASE_DIR%/}"
 OUTPUT_PATH="${2:-${DEFAULT_BASE_DIR}/docia-kubeconfig-${ENV}.yaml}"
 
+if [[ "$OUTPUT_PATH" == */ ]]; then
+  echo "❌ Chemin de destination invalide (ne doit pas se terminer par '/') : '${OUTPUT_PATH}'." >&2
+  exit 1
+fi
+
 OUTPUT_DIR="$(dirname -- "$OUTPUT_PATH")"
 OUTPUT_BASENAME="$(basename -- "$OUTPUT_PATH")"
 if [ -z "$OUTPUT_BASENAME" ] \

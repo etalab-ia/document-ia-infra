@@ -10,12 +10,12 @@ This document specifies the architecture, network/ingress design, security invar
 
 It provisions a **100% private Scaleway Kapsule cluster** and its core platform operators inside the single Scaleway Project (`DocumentIA`, region `fr-par`):
 
-1. **Managed Kapsule Control Plane** (`k8s-documentia-<env>`): `scaleway.kubernetes.Cluster` pinned to Kubernetes **`1.37.2`** with **`cni="cilium"`**, attached to the boundary's `PrivateNetwork`, **`delete_additional_resources=False`**, and **`auto_upgrade` disabled** (100% IaC-driven upgrades via Pulumi, `protect=True` in `prod`).
+1. **Managed Kapsule Control Plane** (`k8s-documentia-<env>`): `scaleway.kubernetes.Cluster` pinned to Kubernetes **`1.37.2`** with **`cni="cilium"`**, attached to the boundary's `PrivateNetwork`, **`delete_additional_resources=False`**, **`upgrade_pools=False`** (decoupled IaC upgrades via explicit `Pool.version`), and **`auto_upgrade` disabled** (100% IaC-driven upgrades via Pulumi, `protect=True` in `prod`).
 2. **Two 100% Private Node Pools** (`public_ip_disabled=True`, `autohealing=True`, zero public IPv4/IPv6):
    - **`api-system`**: fixed-size pool (`autoscaling=False`, label `workload=api-system`) hosting platform operators (`traefik`, `cert-manager`, `keda`) as well as future `document-ia-api`, `document-ia-evals`, and `CronJob`s (`DEV1-M` ×1 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` ×2 in `fr-par-2` for `prod` for HA/zero-downtime upgrades).
-   - **`workers`**: autoscaled pool (`autoscaling=True`, label `workload=worker`, taint `workload=worker:NoSchedule`) dedicated exclusively to `document-ia-worker` pods (`DEV1-M` 1..3 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` 1..5 in `fr-par-2` for `prod`).
+   - **`workers`**: autoscaled pool (`autoscaling=True`, `ignore_changes=["size"]` to avoid perpetual drift with the Cluster Autoscaler, label `workload=worker`, taint `workload=worker:NoSchedule`) dedicated exclusively to `document-ia-worker` pods (`DEV1-M` 1..3 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` 1..5 in `fr-par-2` for `prod`). Both pools pin `version=kapsule_version` explicitly.
 3. **Kubernetes Provider & Application Namespace(s)**: `pulumi_kubernetes.Provider` fed by the cluster's secret kubeconfig (`depends_on=[api_system_pool, workers_pool]`), creating `docia-<env>` (`docia-staging`, `docia-sandbox`, `docia-prod`) with standard Document IA Kubernetes labels (`protect=True` in `prod`).
-4. **Traefik Gateway + Single Scaleway Load Balancer (CCM)**: pinned Helm chart **`traefik` `43.0.0`** (App `v3.8.0`) in namespace `traefik`, scheduled on `api-system`, binding its `LoadBalancer` Service directly to the static IP reserved in `stacks/network` via Scaleway CCM in **TCP L4 + Proxy Protocol v2** mode (`scw-loadbalancer-use-hostname: "true"`), with HTTP → HTTPS permanent redirection (`priority: 1`) and `core.strictTLSOptions: true`.
+4. **Traefik Gateway + Single Scaleway Load Balancer (CCM)**: pinned Helm chart **`traefik` `43.0.0`** (App `v3.8.0`) in namespace `traefik`, scheduled on `api-system`, binding its `LoadBalancer` Service (`externalTrafficPolicy: Local`) directly to the static IP reserved in `stacks/network` via Scaleway CCM in **TCP L4 + Proxy Protocol v2** mode (`scw-loadbalancer-use-hostname: "true"`), with HTTP → HTTPS permanent redirection (`priority: 1`), `core.strictTLSOptions: true`, `api.dashboard: false`, and HA scheduling (`replicas=2`, `podDisruptionBudget.minAvailable=1`, `topologySpreadConstraints` per hostname) in `prod`.
 5. **Automated TLS (`cert-manager`)**: pinned Helm chart **`cert-manager` `v1.21.3`** (`crds.enabled=true`, `crds.keep=true`, `global.nodeSelector: {"workload": "api-system"}`) plus ACME **HTTP-01** `ClusterIssuer` **`letsencrypt-prod`** (`depends_on=[cert_manager_release]`, `ingressClassName: traefik`). An optional `letsencrypt-staging` `ClusterIssuer` can be toggled via config (`cert_manager_enable_staging_issuer`, `false` by default).
 6. **KEDA Operator**: pinned Helm chart **`keda` `2.21.1`** in namespace `keda` (`nodeSelector: {"workload": "api-system"}`), installing `ScaledObject` and `TriggerAuthentication` CRDs before Layer 4 (`stacks/apps`).
 
@@ -98,15 +98,16 @@ sequenceDiagram
 ```
 
 - **Why `ports.web.http.redirections.entryPoint.priority = 1` is mandatory**: In Traefik v3 (`43.0.0`), global entrypoint redirection defaults to priority `MaxInt32` (`2147483647`), which would intercept `cert-manager`'s temporary HTTP-01 solver `Ingress` (priority ~80–120) and redirect it to HTTPS (`404`). Setting `priority: 1` makes the 301 redirect the lowest-priority fallback so ACME HTTP-01 challenges always succeed on port 80.
-- **Traefik TLS hardening**: `core.strictTLSOptions: true` disables unsafe fallback to default TLS options on conflict (mitigating GHSA-g55h-rg46-x9c5).
-- **Proxy Protocol trust boundary**: Both `ports.web.proxyProtocol.trustedIPs` and `ports.websecure.proxyProtocol.trustedIPs` are strictly scoped to `[private_subnet_cidr]` (validated as strict RFC 1918 IPv4 CIDR) with `insecure: false`.
+- **Traefik TLS & surface hardening**: `core.strictTLSOptions: true` disables unsafe fallback to default TLS options on conflict (mitigating GHSA-g55h-rg46-x9c5), and `api.dashboard: false` disables the internal `:9000` dashboard.
+- **Proxy Protocol trust boundary & `externalTrafficPolicy: Local`**: `service.spec.externalTrafficPolicy: "Local"` eliminates cross-node SNAT under Cilium and switches Scaleway CCM health checks to `healthCheckNodePort` (`/healthz`), ensuring Traefik always receives the Load Balancer's real Private Network source IP inside `private_subnet_cidr`. Both `ports.web.proxyProtocol.trustedIPs` and `ports.websecure.proxyProtocol.trustedIPs` are strictly scoped to `[private_subnet_cidr]` (validated as strict RFC 1918 IPv4 CIDR) with `insecure: false`.
+- **Production Ingress HA**: In `prod`, `traefik_replicas >= 2` is enforced at plan-time (`2` by default), automatically enabling `podDisruptionBudget` (`minAvailable: 1`) and hostname `topologySpreadConstraints` (`maxSkew: 1`, `DoNotSchedule`) across the 2 `api-system` nodes.
 
 ### 2.3 Plan-Time Fail-Closed Guardrails (`validate_cluster_config`)
 
 - Rejects `env == "shared"` and invalid boundary slugs.
 - Enforces pinned SemVer `kapsule_version` (`X.Y.Z`, `>= 1.30`, never `latest`).
 - Enforces `pool_zone` syntax (`<cc>-<city>-<n>`) and regional prefix match against `ctx.region`.
-- Enforces `api_system_size >= 2` and forbids `LB-S` in `prod`.
+- Enforces `api_system_size >= 2`, `traefik_replicas >= 2`, and forbids `LB-S` in `prod`.
 - Enforces `1 <= workers_min_size <= workers_size <= workers_max_size`.
 - Enforces pinned SemVer Helm chart versions for `traefik`, `cert-manager`, and `keda` (never `latest` or empty).
 - Validates `acme_email` format and rejects placeholder domains (`example.com`, `localhost`, `test`, etc.).
@@ -124,12 +125,12 @@ sequenceDiagram
 | `api_system_node_type` / `size` | `DEV1-M` / `1` | `DEV1-M` / `1` | **`PRO2-XXS` / `2`** |
 | `workers_node_type` / `min..max` | `DEV1-M` / `1..3` | `DEV1-M` / `1..3` | **`PRO2-XXS` / `1..5`** |
 | `lb_type` / `lb_timeout_server` | `LB-S` / `120s` | `LB-S` / `120s` | **`LB-GP-M`** / `120s` |
-| `traefik_replicas` | `1` | `1` | `1` |
+| `traefik_replicas` | `1` | `1` | **`2`** *(+ PDB & anti-affinity)* |
 | `traefik_chart_version` | `"43.0.0"` | `"43.0.0"` | `"43.0.0"` |
 | `cert_manager_chart_version` | `"v1.21.3"` | `"v1.21.3"` | `"v1.21.3"` |
 | `cert_manager_enable_staging_issuer` | `false` | `false` | `false` |
 | `keda_chart_version` | `"2.21.1"` | `"2.21.1"` | `"2.21.1"` |
-| Pulumi `protect` (Cluster, Pools, Namespace) | `false` | `false` | **`true`** |
+| Pulumi `protect` (Cluster, Pools, Namespace, Operators, `letsencrypt-prod`) | `false` | `false` | **`true`** |
 
 ---
 

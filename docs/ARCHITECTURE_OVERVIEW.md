@@ -238,7 +238,7 @@ flowchart LR
     subgraph KAPSULE["Scaleway Kubernetes Kapsule (Control Plane Manage · CNI Cilium)"]
         CP["Managed Control Plane<br/>API Server · Scheduler · Cluster Autoscaler"]:::control
 
-        subgraph POOL_SYS["Node Pool: api-system (Prive · 2x PRO2-S en Prod)"]
+        subgraph POOL_SYS["Node Pool: api-system (Prive · 2x PRO2-XXS en Prod)"]
             subgraph NS_SYS["Namespaces Systeme"]
                 TRAEFIK["Traefik Ingress<br/>TLS 1.3"]:::ingress
                 CERTMGR["cert-manager<br/>Let's Encrypt HTTP-01"]:::sys
@@ -254,10 +254,10 @@ flowchart LR
             end
         end
 
-        subgraph POOL_WRK["Node Pool: workers (Prive · Autoscaling 1..5x PRO2-S en Prod)"]
+        subgraph POOL_WRK["Node Pool: workers (Prive · Autoscaling 1..5x PRO2-XXS en Prod)"]
             subgraph NS_APP_WRK["Namespace docia-&lt;env&gt; — Traitement IA/OCR"]
                 KEDA_SO["KEDA ScaledObject + TriggerAuth<br/>lagCount=10 · +1/2min · -1/5min"]:::sys
-                WORKERS["document-ia-worker<br/>2Gi RAM/pod · ~2 pods/PRO2-S<br/>1 thread CPU (semaphore) + 7 HTTP I/O<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
+                WORKERS["document-ia-worker<br/>2Gi RAM/pod · ~2 pods/PRO2-XXS<br/>1 thread CPU (semaphore) + 7 HTTP I/O<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
             end
         end
     end
@@ -276,7 +276,7 @@ flowchart LR
 
     KEDA_OP --> KEDA_SO
     KEDA_SO -.->|"Scale 1..N pods"| WORKERS
-    WORKERS -.->|"Pod Pending -> Ajoute VM PRO2-S"| CP
+    WORKERS -.->|"Pod Pending -> Ajoute VM PRO2-XXS"| CP
 
     API -->|"XADD / Quotas"| REDIS
     API -->|"SQL :5432"| PG_MAIN
@@ -295,7 +295,7 @@ flowchart LR
 
 | Domaine | Choix retenu | Justification clé |
 |---|---|---|
-| **Compute** | **Scaleway Kapsule** (Control Plane gratuit, CNI Cilium) | 2 Node Pools privés : `api-system` (`2x PRO2-S` en prod pour HA/upgrades sans coupure) + `workers` (`1..3x DEV1-M` en non-prod, `1..5x PRO2-S` en prod, ~2 workers `2Gi`/nœud calibrés pour ~26k fichiers/j). |
+| **Compute** | **Scaleway Kapsule** (Control Plane gratuit, CNI Cilium) | 2 Node Pools privés : `api-system` (`2x PRO2-XXS` en prod pour HA/upgrades sans coupure) + `workers` (`1..3x DEV1-M` en non-prod, `1..5x PRO2-XXS` en prod, ~2 workers `2Gi`/nœud calibrés pour ~26k fichiers/j). |
 | **Ingress & TLS** | **Traefik + `cert-manager`** (Let's Encrypt HTTP-01) | Remplace `ingress-nginx` (EOL 2026) ; 1 seul Load Balancer par cluster sur IP statique réservée (`Proxy Protocol v2` + `scw-loadbalancer-use-hostname=true`). |
 | **DNS** | **Zone conservée sur OVH** | 7 entrées statiques (`api.*`, `console.*` en `A`, `metabase.*` en `CNAME`) pour une bascule progressive environnement par environnement depuis Scalingo. |
 | **Auto-scaling** | **KEDA (`redis-streams`) + HPA `behavior`** | Parité 1:1 avec `document-ia-auto-scaler` (`lagCount=10`, `+1/2min`, `-1/5min` après 5 min de calme), `TriggerAuthentication` TLS+CA, `terminationGracePeriodSeconds: 180` + `XAUTOCLAIM`. |
