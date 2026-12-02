@@ -1,0 +1,8 @@
+name: observability
+description: Layer 1C Document IA — Dashboards Grafana (IAM SSO), AlertManager Cockpit (100% Webhook) et moteur de regles Loki Ruler
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

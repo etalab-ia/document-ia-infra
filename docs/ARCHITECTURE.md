@@ -123,7 +123,7 @@ sequenceDiagram
   * **Layer 1A — `stacks/network` (per network boundary)**: Isolated `PrivateNetwork` (dedicated non-overlapping CIDR inside the shared VPC), Public Gateway (NAT + static egress IP + SSH Bastion), Reserved Ingress Load Balancer IP, and scoped Cockpit logging token.
   * **Layer 1B-1 — `stacks/analytics` (`env=shared`, 100 % Scaleway, zero SSH)**: Dedicated `pn-analytics` Private Network (`pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")`, `172.16.0.0/24`) inside the shared VPC, **100 % private** Shared Analytics PostgreSQL 16 RDB (`pg-analytics-documentia-shared`, `enable_ipam=True`, `sbs_5k`, zero public IP, database `docia_analytics`), and **IPv4 + IPv6 VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, dynamically pinned to `<analytics_db_ip>/32:5432` with return ports `32768-65535`).
   * **Layer 1B-2 — `stacks/postgres_analytics` (`env=shared`, via `scripts/with_analytics_tunnel.sh`)**: SQL schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, plus `public`) and least-privilege RBAC (`docia_<env>_analytics`, `dbt`, `metabase` with `postgresql.GrantRole` for PG 16) via `pulumi-postgresql`, and **Metabase** hosted as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `https_connections_only=True`, attached to `pn-analytics`) with optional managed TLS custom domain (falling back to the native Scaleway HTTPS `public_endpoint`).
-  * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`), `scaleway.observability.AlertManager` (preconfigured infra alerts + contact points), and versioned custom Loki/Mimir alerting rules.
+  * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`, dynamic datasource UID resolution), `scaleway.observability.AlertManager` (preconfigured managed-metric infra alerts, zero email) paired with declarative Slack/Mattermost or generic webhook routing (`CockpitAlertmanagerConfig`), and versioned custom Loki (LogQL) alerting rules (`CockpitRuleGroup`).
   * **Layer 2 — `stacks/data` (always per environment: `staging`, `sandbox`, `prod`)**: Dedicated S3 Documents bucket (7-day lifecycle + policy-less IAM App + S3 Bucket Policy), Main PostgreSQL RDB (private only), and Managed Redis 7+ (`noeviction`, private only), exporting non-sensitive coordinates in `stack_data` and generated credentials in encrypted `stack_secrets`.
   * **Layer 3 — `stacks/cluster` (per Kubernetes cluster)**: Scaleway Kapsule cluster (`cni="cilium"`), private Node Pools (`api-system`, `workers`), **Traefik** bound to the reserved LB IP via Scaleway CCM (TCP L4 + Proxy Protocol v2), **`cert-manager`** (Let's Encrypt HTTP-01), KEDA Operator, and Kubernetes Namespaces.
   * **Layer 4 — `stacks/apps` (always per environment: `staging`, `sandbox`, `prod`)**: Application Kubernetes workloads (`document-ia-api`, `document-ia-worker`, `document-ia-evals` exposed on `console.*`, 3 `CronJob`s including `dbt-transform`, KEDA `ScaledObject`, Cilium `NetworkPolicy`, `Ingress` with automated TLS, and **least-privilege role-scoped `core.v1.Secret`s per workload** built from upstream encrypted `stack_secrets` + external secrets stored via `pulumi config set --secret` in `stacks/apps/Pulumi.<env>.yaml`).
@@ -143,7 +143,7 @@ flowchart TD
     NET["Layer 1A: stacks/network (per topology)<br/>Private Network (isolated CIDR), Public Gateway (NAT/Bastion),<br/>Reserved LB IP, Scoped Cockpit Token"]
     ANALYTICS["Layer 1B-1: stacks/analytics (env=shared, 0 SSH)<br/>pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k),<br/>docia_analytics DB, VPC ACL IPv4+IPv6 (DROP, /32)"]
     PG_ANALYTICS["Layer 1B-2: stacks/postgres_analytics (env=shared, SSH tunnel)<br/>Schemas (data_*, dbt_dev, dbt_prod) & RBAC (pulumi-postgresql),<br/>Metabase Serverless Container (https_connections_only=True)"]
-    OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager & Custom Loki/Mimir Rules"]
+    OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager (Webhook, 0 Email) & Custom Loki Rules"]
     DATA["Layer 2: stacks/data (per env)<br/>S3 Bucket (7d Lifecycle + IAM App + Bucket Policy),<br/>Main PostgreSQL RDB, Managed Redis 7+ (noeviction)"]
     CLUSTER["Layer 3: stacks/cluster (per topology)<br/>Kapsule Private Cluster (Cilium), Node Pools,<br/>Traefik (LB via CCM) + cert-manager, KEDA, Namespaces"]
     APPS["Layer 4: stacks/apps (per env)<br/>7 Role-Scoped v1.Secrets (Pulumi), NetworkPolicies, API, Worker,<br/>KEDA ScaledObject, Console/Evals (ProConnect), 3 CronJobs,<br/>Ingress (Automated TLS)"]
@@ -225,9 +225,9 @@ flowchart TD
   1. Provision a **single shared private Scaleway Container Registry** (`rg.fr-par.scw.cloud/registry-documentia-shared`, `is_public=False`, `protect=True`) in `stacks/base` (`env=shared`), paired with a dedicated CI push IAM Application (`ci-registry-documentia-shared`, pre-created out-of-band by the DINUM organization administrator — zero `scaleway.iam.*` / `scaleway.secrets.*` resources created by `stacks/base`), so `document-ia` builds immutable multi-stage Nix `FROM scratch` images once and promotes them across `staging`, `sandbox`, and `prod`.
   2. Rely on **Scaleway Cockpit** (project-level prerequisite, enabled by default on Scaleway projects) via **`scaleway.observability.get_grafana_output(...)`** and **`scaleway.observability.get_config_output(...)`** (dynamic `retention_days` bounds validation) and provision a dedicated custom **`scaleway.observability.Source` (`type="logs"`)** once in `stacks/base` (`env=shared`) — automatically wired as a Loki datasource in Cockpit Grafana and exposing its HTTPS `push_url` — while creating per-boundary **write-only** `scaleway.observability.Token` credentials (`write_logs=True`, `query_logs=False`, `write_metrics=False`, `setup_*_rules=False`) in `stacks/network` (no mTLS enrollment required; zero read/admin rights if a pod token leaks).
   3. Manage **Grafana dashboards and alerting declaratively as code** in a dedicated stack **`stacks/observability` (`env=shared`)**:
-     * **Dashboards**: Versioned JSON files (`stacks/observability/dashboards/*.json`) provisioned into a custom `Document IA` folder via **`pulumiverse-grafana`**, authenticating to Scaleway Cockpit's Grafana endpoint using Scaleway IAM (`auth="anonymous"` + `X-Auth-Token: <SCW_SECRET_KEY>` — no legacy Grafana user/password).
-     * **Infrastructure Alerts**: Managed natively via **`scaleway.observability.AlertManager`** (`preconfigured_alert_ids` for Kapsule, PostgreSQL RDB, Redis, Load Balancer + notification `contact_points`).
-     * **Custom Application Alerts (Loki/Mimir)**: Because Scaleway Cockpit evaluates alerting rules at the data-source level rather than via Grafana-managed Alertmanager, custom application alert rules (e.g., API 5xx spikes, Redis DLQ growth, queue lag) are versioned as YAML in `stacks/observability/alerts/` and pushed declaratively to Cockpit's standard Loki/Mimir Ruler APIs (`/loki/api/v1/rules`, `/prometheus/config/v1/rules`), routed through Cockpit's Alert Manager.
+     * **Dashboards**: Versioned JSON files (`stacks/observability/dashboards/*.json`, zero hardcoded Scaleway UUIDs via dynamic `${DOCIA_LOKI_DATASOURCE_UID}` substitution) provisioned into a custom `Document IA` folder via **`pulumiverse-grafana`**, authenticating to Scaleway Cockpit's Grafana endpoint using Scaleway IAM (`auth="anonymous"` + secret `X-Auth-Token: <SCW_SECRET_KEY>`, `store_dashboard_sha256=True` — no legacy Grafana user/password).
+     * **Infrastructure Alerts & Webhook-Only Routing (Zero Email)**: Scaleway's native managed-metric alerts (Kubernetes Kapsule, PostgreSQL RDB, Redis, Load Balancer) are dynamically selected via `scaleway.observability.get_preconfigured_alert_output` and enabled on **`scaleway.observability.AlertManager`** with `contact_points=[]` (zero email notifications). Because Scaleway's `AlertManager` Terraform/Pulumi resource only supports email contact points, webhook delivery (Slack / Mattermost `slack_configs` by default, or generic `webhook_configs`) is provisioned declaratively via an autonomous Pulumi dynamic resource (`CockpitAlertmanagerConfig`) targeting Cockpit's Alertmanager API (`POST /api/v1/alerts`, authenticated by a least-privilege token with `setup_alerts=True`) whenever the encrypted `observability:webhook_url` secret is set.
+     * **Custom Application Alerts (100 % Loki / LogQL)**: Because Document IA emits all application logs and operational metrics (`redis_delivery`, `event_purge`) exclusively to Loki (`logs-documentia-shared`, zero custom Prometheus/Mimir metrics source) and Scaleway Cockpit evaluates rules at the data-source level, custom application alert rules are versioned as YAML in `stacks/observability/alerts/` and pushed declaratively to Cockpit's Loki Ruler API (`/loki/api/v1/rules/<namespace>`) via `CockpitRuleGroup` (`setup_logs_rules=True`, `setup_metrics_rules=False`), routed through Cockpit's Alert Manager.
 * **Rationale**:
   * Scaleway Cockpit is a **singleton per Scaleway Project** (`DocumentIA`); declaring its custom log `observability.Source` and Grafana lookup in `stacks/base` prevents duplicate-resource conflicts across per-environment stacks.
   * Isolating dashboards and alert rules into **`stacks/observability`** guarantees zero blast radius on `stacks/base` (VPC, Registry) or `stacks/analytics` (VPC Network ACLs) whenever dashboards or alert thresholds are updated, and makes the entire observability setup reproducible with a single `make up stack=observability env=shared`.
@@ -1070,10 +1070,10 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 | Resource | Pulumi Class (`pulumiverse_grafana` / `pulumiverse_scaleway`) | Key Configuration | Scope |
 |---|---|---|---|
-| **Grafana Provider (Cockpit IAM)** | `grafana.Provider` | Targets `cockpit_grafana_url` from `stacks/base` using `auth="anonymous"` and `http_headers={"X-Auth-Token": SCW_SECRET_KEY}` (no legacy user/password) | Project-wide |
-| **Grafana Folder & Dashboards** | `grafana.oss.Folder` + `grafana.oss.Dashboard` | Custom `Document IA` folder hosting the 2+ versioned JSON dashboards from `stacks/observability/dashboards/*.json` (alongside Scaleway's built-in read-only product dashboards) | Project-wide |
-| **Cockpit Alert Manager** | `scaleway.observability.AlertManager` | Enables selected Scaleway `preconfigured_alert_ids` (Kapsule, PostgreSQL RDB, Redis, Load Balancer) and configures notification `contact_points` | Project-wide |
-| **Custom Loki / Mimir Rules** | Versioned YAML rules (`stacks/observability/alerts/`) pushed via Cockpit Ruler API | Application-level alerts on Loki logs & metrics (API error rates, worker failures, Redis DLQ / queue lag), routed through Cockpit Alert Manager | Project-wide |
+| **Grafana Provider (Cockpit IAM)** | `grafana.Provider` | Targets `cockpit_grafana_url` from `stacks/base` using `auth="anonymous"`, secret `http_headers={"X-Auth-Token": SCW_SECRET_KEY}`, and `store_dashboard_sha256=True` (no legacy user/password) | Project-wide |
+| **Grafana Folder & Dashboards** | `grafana.oss.get_data_source_output` + `Folder` + `Dashboard` | Custom `Document IA` folder hosting versioned JSON dashboards from `stacks/observability/dashboards/*.json` with dynamic `${DOCIA_LOKI_DATASOURCE_UID}` injection (zero UUIDs in Git; baseline `cockpit-logs-overview.json` + domain dashboards in Issue #22) | Project-wide |
+| **Cockpit Alert Manager & Webhook** | `scaleway.observability.AlertManager` + `Token` (`setup_logs_rules`, `setup_alerts`) + `CockpitAlertmanagerConfig` | Dynamically enables Scaleway managed-metric `preconfigured_alert_ids` (`Kubernetes`, `PostgreSQL`, `Redis`, `Load Balancer`) with `contact_points=[]` (zero email); pushes declarative Slack/Mattermost or generic JSON webhook config to `<alert_manager_url>/api/v1/alerts` when secret `observability:webhook_url` is set | Project-wide |
+| **Custom Loki Rules (LogQL)** | `CockpitRuleGroup` (`stacks/observability/alerts/*.yaml`) | Application-level LogQL alert groups pushed idempotently to `<loki_source_url>/loki/api/v1/rules/<namespace>` via least-privilege token (`setup_logs_rules=True`, `setup_metrics_rules=False`), routed through Cockpit Alert Manager | Project-wide |
 
 #### Layer 2 — Stack `stacks/data` (Always Per Environment: `staging`, `sandbox`, `prod`)
 
@@ -1136,7 +1136,7 @@ flowchart TB
     end
 
     subgraph LAYER_1C["Layer 1C: Observability-as-Code (Global: env=shared)"]
-        S_OBS["stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager & Custom Loki/Mimir Rules<br/>Exports: ObservabilityStackOutput"]
+        S_OBS["stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager (Webhook, 0 Email) & Custom Loki Rules<br/>Exports: ObservabilityStackOutput"]
     end
 
     subgraph LAYER_2["Layer 2: Environment Data Stores (Always per env: staging, sandbox, prod)"]
@@ -1190,7 +1190,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    # Layer 1B-2 (SSH tunnel via staging Bastion): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 & Metabase
    make up stack=postgres_analytics env=shared
 
-   # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager & custom Loki/Mimir alert rules
+   # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager (webhook, 0 email) & custom Loki alert rules
    make up stack=observability env=shared
 
    # -> One-time OVH DNS setup: point api.*, console.* (A) -> lb_public_ip & metabase.* (CNAME) -> metabase_cname_target
@@ -1229,7 +1229,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    # Layer 1B-2 (SSH tunnel via non-prod Bastion): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 & Metabase
    make up stack=postgres_analytics env=shared
 
-   # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager & custom Loki/Mimir alert rules
+   # Layer 1C: Grafana dashboards (JSON), Cockpit AlertManager (webhook, 0 email) & custom Loki alert rules
    make up stack=observability env=shared
 
    # -> One-time OVH DNS setup: point staging/sandbox api.*, console.* (A) -> non-prod lb_public_ip,
@@ -1447,10 +1447,10 @@ class PostgresAnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.sec
 
 ### 5.6. Layer 1C — `stacks/observability` (Grafana Dashboards & Cockpit Alerting as Code)
 
-* **Scope**: Global shared stack (`env="shared"`).
+* **Scope**: Global shared stack (`env="shared"`, all stateless resources use `protect=False`). See [`docs/STACK_OBSERVABILITY.md`](./STACK_OBSERVABILITY.md) for the complete technical reference, security controls, and smoke-test runbook.
 * **Upstream Stack Dependencies**:
-  * `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url` (ensures Cockpit is activated before provisioning dashboards and alerts).
-* **Zero Blast Radius**: Iterating on dashboard JSON files or alert thresholds never runs against `stacks/base` (VPC / Registry), `stacks/analytics` (VPC Network ACLs), or any Kubernetes cluster.
+  * `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url` (ensures Cockpit and `logs-documentia-shared` are provisioned before dashboards and alerts).
+* **Zero Blast Radius**: Iterating on dashboard JSON files, webhook config, or Loki alert thresholds never runs against `stacks/base` (VPC / Registry), `stacks/analytics` (VPC Network ACLs), or any Kubernetes cluster.
 
 #### Intra-Stack Resource Dependency Graph (`stacks/observability`)
 
@@ -1458,24 +1458,28 @@ class PostgresAnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.sec
 flowchart LR
     REF_BASE[["StackReference: stacks/base (shared)<br/>-> cockpit_grafana_url, cockpit_loki_url"]]
 
-    REF_BASE --> G_PROV["pulumiverse_grafana.Provider<br/>(auth='anonymous', X-Auth-Token=SCW_SECRET_KEY)"]
-    G_PROV --> G_FLD["grafana.oss.Folder<br/>('Document IA')"]
-    G_FLD --> G_DASH["grafana.oss.Dashboard[]<br/>(Versioned dashboards/*.json)"]
+    REF_BASE --> G_PROV["pulumiverse_grafana.Provider<br/>(auth='anonymous', secret X-Auth-Token, store_dashboard_sha256=True)"]
+    G_PROV --> G_DS["grafana.oss.get_data_source_output<br/>('<source.name> - <region>' -> UID)"]
+    G_PROV --> G_FLD["grafana.oss.Folder<br/>('Document IA', uid='document-ia')"]
+    G_FLD & G_DS --> G_DASH["grafana.oss.Dashboard[]<br/>(Versioned dashboards/*.json + dynamic UID)"]
 
-    REF_BASE --> AM["scaleway.observability.AlertManager<br/>(preconfigured_alert_ids + contact_points)"]
-    REF_BASE --> RULES["Custom Loki / Mimir Rules<br/>(Versioned alerts/*.yaml -> Cockpit Ruler API)"]
+    REF_BASE --> AM["scaleway.observability.AlertManager<br/>(preconfigured_alert_ids by product, contact_points=[] — 0 email)"]
+    REF_BASE --> TOK["scaleway.observability.Token<br/>(setup_logs_rules=True, setup_alerts=True; 7 other scopes False)"]
+    AM & TOK --> WH["CockpitAlertmanagerConfig (optional)<br/>(Slack/Mattermost or generic webhook -> /api/v1/alerts)"]
+    AM & TOK --> RULES["CockpitRuleGroup[]<br/>(Versioned alerts/*.yaml -> Loki Ruler /loki/api/v1/rules)"]
 
-    G_DASH & AM & RULES --> OUT[["Export: ObservabilityStackOutput<br/>(stack_data)"]]
+    G_DASH & AM & WH & RULES --> OUT[["Export: ObservabilityStackOutput<br/>(stack_data — 5 non-sensitive keys)"]]
 ```
 
 #### Typed Output Contract (`stacks/observability/outputs.py`)
 
 ```python
 class ObservabilityStackOutput(TypedDict):
-    grafana_url: str                  # Cockpit Grafana URL
-    grafana_folder_uid: str           # UID of the 'Document IA' Grafana folder
-    dashboard_uids: list[str]         # Provisioned dashboard UIDs
+    grafana_url: str                      # Cockpit Grafana URL
+    grafana_folder_uid: str               # UID of the 'Document IA' Grafana folder
+    dashboard_uids: list[str]             # Provisioned dashboard UIDs
     alert_manager_enabled: bool
+    alert_manager_webhook_configured: bool  # True when secret observability:webhook_url is active
 ```
 
 ---
@@ -1718,6 +1722,7 @@ document-ia-infra/
 ├── docs/
 │   ├── ARCHITECTURE.md                  # This document (ADRs, target cloud topology & stack contracts)
 │   ├── STACK_ANALYTICS.md               # Layer 1B runbook (stacks/analytics + stacks/postgres_analytics, RBAC & smoke tests)
+│   ├── STACK_OBSERVABILITY.md           # Layer 1C runbook (stacks/observability, Grafana IAM, webhook AlertManager & Loki Ruler)
 │   ├── SECURITY_AND_SECRETS.md          # Security model, isolation matrix & IAM guidelines
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # CI/CD security policy (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
@@ -1739,7 +1744,7 @@ document-ia-infra/
     ├── network/               # Layer 1A (per boundary): Isolated Private Network, Public Gateway (NAT/Bastion), Reserved LB IP, Cockpit Token
     ├── analytics/             # Layer 1B-1 (shared, 0 SSH): pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k), VPC ACLs (IPv4 /32 + IPv6 DROP)
     ├── postgres_analytics/    # Layer 1B-2 (shared, SSH tunnel): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 (pulumi-postgresql), Metabase Serverless Container
-    ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager & custom Loki/Mimir alert rules
+    ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager (webhook, 0 email) & custom Loki alert rules
     ├── data/                  # Layer 2 (per env): S3 (+ 7d Lifecycle + Bucket Policy), Main PG 16, Redis 7+, Secrets
     ├── cluster/               # Layer 3 (per boundary): Kapsule Private Cluster (Cilium), Node Pools, Traefik + cert-manager, KEDA, Namespaces
     └── apps/                  # Layer 4 (per env): 7 v1.Secrets, NetPol, API, Worker + KEDA SO, Console/Evals, 3 CronJobs, Ingress (TLS)

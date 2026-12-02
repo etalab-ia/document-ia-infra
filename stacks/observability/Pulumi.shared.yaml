@@ -1,0 +1,15 @@
+config:
+  observability:base_env: "shared"
+  observability:grafana_folder_title: "Document IA"
+  observability:grafana_folder_uid: "document-ia"
+  observability:rule_namespace: "document-ia"
+  observability:preconfigured_alert_products:
+    - "Kubernetes"
+    - "PostgreSQL"
+    - "Redis"
+    - "Load Balancer"
+  observability:webhook_type: "slack"
+  observability:webhook_send_resolved: "true"
+  observability:webhook_url:
+    secure: v1:ydI3ZkkLyZo5g82r:Cu+wPScgkCIeRs4OcpOqXCHFYrfpOakfxeZjktbDVGllM41CU2Qb5ibUVkkKBHhfQ5SLSO6NismPmBNTZ6AJ+4mXY66AZ6QOcTaVB63J3aw4p01lUCZKJqzLhNJV+XprHIth/rsj75GPVOnT24TgJ82hyHHewkunF8+bP36Fw+pXtfOfT/Vfwr/z3s9MJBFvaOXTCWJbLmAqQ8AaEP1xKHbm4/GxjIiptyyCjs0cTI+BGRhg44UaPnOyW0rEXliJv7/QEm+OTFURVmjr0cb3NkAqF/voU3EQoTpNFopW6dfr4ME9YV+dPdOeBvZqJRP2YJHJgg4clQWE0vFZa8uHM1Uh4d5flSHYGvo7Kaz0UuhiCtEwolXJRKiKqBzjCoX1BqDfTyVQPqSedmOabF9M6uW00KtOwrXegN1rjNJwrozJ5z40lCQ/UB+W9v3oknbiAPMiww/DkfI4OoT2tl2MM6kaVhshQyU0UQ==
+encryptionsalt: v1:c0Z2jhb2Uyk=:v1:0/gyMcpYzbzpzCZ7:gvFP938b6++798dzxANHEEcIRiY7RA==
