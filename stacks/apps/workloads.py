@@ -7,6 +7,7 @@ import pulumi
 import pulumi_kubernetes as k8s
 
 from apps.config import AppsStackConfig
+from apps.network_policies import NetworkPoliciesBundle
 from apps.secrets import (
     REDIS_CA_MOUNT_DIR,
     REGISTRY_PULL_SECRET_NAME,
@@ -125,10 +126,15 @@ def create_workloads(
     s3_region: pulumi.Output[str],
     loki_url: pulumi.Output[str],
     secrets: AppSecretsBundle,
+    network_policies: NetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> WorkloadsBundle:
     """Provisionne `document-ia-api`, `document-ia-worker` et (optionnel) `document-ia-evals`."""
     pull_secrets = [k8s.core.v1.LocalObjectReferenceArgs(name=REGISTRY_PULL_SECRET_NAME)]
+    base_netpols: list[pulumi.Resource] = [
+        network_policies.default_deny_all,
+        network_policies.allow_coredns_egress,
+    ]
 
     # ------------------------------------------------------------------
     # 1. document-ia-api (Deployment + Service ClusterIP :8000)
@@ -255,7 +261,12 @@ def create_workloads(
         ),
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
-            depends_on=[secrets.api_secret, secrets.registry_pull_secret],
+            depends_on=[
+                secrets.api_secret,
+                secrets.registry_pull_secret,
+                *base_netpols,
+                network_policies.api,
+            ],
         ),
     )
 
@@ -392,7 +403,12 @@ def create_workloads(
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
             ignore_changes=["spec.replicas"],
-            depends_on=[secrets.worker_secret, secrets.registry_pull_secret],
+            depends_on=[
+                secrets.worker_secret,
+                secrets.registry_pull_secret,
+                *base_netpols,
+                network_policies.worker,
+            ],
         ),
     )
 
@@ -406,6 +422,11 @@ def create_workloads(
         if secrets.evals_secret is None:
             raise RuntimeError(
                 "Incohérence interne : docia-evals-secret absent alors que evals_enabled=True."
+            )
+        if network_policies.evals is None:
+            raise RuntimeError(
+                "Incohérence interne : netpol-document-ia-evals absente alors que "
+                "evals_enabled=True."
             )
         evals_labels = ctx.k8s_labels("document-ia-evals")
         evals_tmp_vol, evals_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "256Mi")
@@ -515,7 +536,13 @@ def create_workloads(
             ),
             opts=pulumi.ResourceOptions(
                 provider=k8s_provider,
-                depends_on=[secrets.evals_secret, secrets.registry_pull_secret, api_service],
+                depends_on=[
+                    secrets.evals_secret,
+                    secrets.registry_pull_secret,
+                    api_service,
+                    *base_netpols,
+                    network_policies.evals,
+                ],
             ),
         )
 

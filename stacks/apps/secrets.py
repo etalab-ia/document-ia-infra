@@ -5,7 +5,7 @@ import hashlib
 import json
 import urllib.parse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pulumi
 import pulumi_kubernetes as k8s
@@ -205,33 +205,33 @@ class AppSecretsInputs:
     pg_main_port: pulumi.Output[int]
     pg_main_db_name: pulumi.Output[str]
     pg_main_api_user: pulumi.Output[str]
-    pg_main_api_password: pulumi.Output[str]
+    pg_main_api_password: pulumi.Output[str] = field(repr=False)
     pg_main_worker_user: pulumi.Output[str]
-    pg_main_worker_password: pulumi.Output[str]
+    pg_main_worker_password: pulumi.Output[str] = field(repr=False)
     analytics_db_host: pulumi.Output[str]
     analytics_db_port: pulumi.Output[int]
     analytics_db_name: pulumi.Output[str]
     analytics_db_user: pulumi.Output[str]
-    analytics_db_password: pulumi.Output[str]
+    analytics_db_password: pulumi.Output[str] = field(repr=False)
     redis_host: pulumi.Output[str]
     redis_port: pulumi.Output[int]
-    redis_username: pulumi.Output[str]
-    redis_password: pulumi.Output[str]
-    redis_ca_cert: pulumi.Output[str]
-    s3_access_key: pulumi.Output[str]
-    s3_secret_key: pulumi.Output[str]
-    loki_bearer_token: pulumi.Output[str]
-    openai_api_key: pulumi.Output[str]
-    api_key_pepper_hash: pulumi.Output[str]
-    api_key_pepper_chk: pulumi.Output[str]
-    webhook_secret_encryption_key: pulumi.Output[str]
-    document_ia_api_key: pulumi.Output[str]
+    redis_username: pulumi.Output[str] = field(repr=False)
+    redis_password: pulumi.Output[str] = field(repr=False)
+    redis_ca_cert: pulumi.Output[str] = field(repr=False)
+    s3_access_key: pulumi.Output[str] = field(repr=False)
+    s3_secret_key: pulumi.Output[str] = field(repr=False)
+    loki_bearer_token: pulumi.Output[str] = field(repr=False)
+    openai_api_key: pulumi.Output[str] = field(repr=False)
+    api_key_pepper_hash: pulumi.Output[str] = field(repr=False)
+    api_key_pepper_chk: pulumi.Output[str] = field(repr=False)
+    webhook_secret_encryption_key: pulumi.Output[str] = field(repr=False)
+    document_ia_api_key: pulumi.Output[str] = field(repr=False)
     registry_endpoint: pulumi.Output[str]
     registry_pull_username: str
-    registry_pull_password: pulumi.Output[str]
+    registry_pull_password: pulumi.Output[str] = field(repr=False)
     evals_enabled: bool
-    proconnect_client_secret: pulumi.Output[str] | None
-    proconnect_cookie_secret: pulumi.Output[str] | None
+    proconnect_client_secret: pulumi.Output[str] | None = field(repr=False)
+    proconnect_cookie_secret: pulumi.Output[str] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,10 +269,11 @@ def build_postgresql_url(
     port: int,
     database: str,
 ) -> str:
-    """Construit une URI PostgreSQL avec encodage percent strict des identifiants."""
+    """Construit une URI PostgreSQL avec encodage percent strict des identifiants et de la base."""
     encoded_user = urllib.parse.quote(user, safe="")
     encoded_password = urllib.parse.quote(password, safe="")
-    return f"postgresql://{encoded_user}:{encoded_password}@{host}:{port}/{database}"
+    encoded_database = urllib.parse.quote(database, safe="")
+    return f"postgresql://{encoded_user}:{encoded_password}@{host}:{port}/{encoded_database}"
 
 
 def build_redis_tls_url(
@@ -298,14 +299,25 @@ def build_dockerconfigjson(
     password: str,
 ) -> str:
     """Construit le JSON `.dockerconfigjson` pour le pull privé Scaleway Container Registry."""
-    registry_host = registry_endpoint.strip().split("/", 1)[0]
-    if not registry_host:
-        raise ValueError("Hôte de registry OCI absent dans registry_endpoint.")
-    auth_token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    cleaned_endpoint = registry_endpoint.strip()
+    if not cleaned_endpoint or "://" in cleaned_endpoint:
+        raise ValueError(
+            "registry_endpoint invalide pour .dockerconfigjson "
+            "(attendu : hôte OCI sans schéma '://', ex. 'rg.fr-par.scw.cloud/ns')."
+        )
+    registry_host = cleaned_endpoint.split("/", 1)[0]
+    if not registry_host or any(ch.isspace() for ch in registry_host):
+        raise ValueError("Hôte de registry OCI absent ou invalide dans registry_endpoint.")
+    clean_username = username.strip()
+    if not clean_username or ":" in clean_username or any(ch.isspace() for ch in clean_username):
+        raise ValueError("registry_pull_username invalide pour .dockerconfigjson.")
+    if not isinstance(password, str) or not password.strip():
+        raise ValueError("registry_pull_password invalide pour .dockerconfigjson (valeur masquée).")
+    auth_token = base64.b64encode(f"{clean_username}:{password}".encode()).decode("ascii")
     payload = {
         "auths": {
             registry_host: {
-                "username": username,
+                "username": clean_username,
                 "password": password,
                 "auth": auth_token,
             }
@@ -353,16 +365,9 @@ def validate_secret_payload(role: str, data: Mapping[str, str]) -> dict[str, str
     return validated
 
 
-def compute_secret_checksum(
-    secret_data: Mapping[str, str],
-    extra_config: Mapping[str, str] | None = None,
-) -> str:
+def compute_secret_checksum(secret_data: Mapping[str, str]) -> str:
     """Calcule un digest SHA-256 déterministe (non secret) pour déclencher un rollout propre."""
-    canonical: dict[str, dict[str, str]] = {
-        "secret": {k: secret_data[k] for k in sorted(secret_data)},
-    }
-    if extra_config:
-        canonical["config"] = {k: extra_config[k] for k in sorted(extra_config)}
+    canonical = {"secret": {k: secret_data[k] for k in sorted(secret_data)}}
     serialized = json.dumps(canonical, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 

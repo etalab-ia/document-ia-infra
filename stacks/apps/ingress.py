@@ -4,6 +4,7 @@ import pulumi
 import pulumi_kubernetes as k8s
 
 from apps.config import AppsStackConfig
+from apps.network_policies import NetworkPoliciesBundle
 from infra_lib import InfraContext
 
 
@@ -43,9 +44,10 @@ def create_ingress(
     console_hostname: str,
     api_service: k8s.core.v1.Service,
     evals_service: k8s.core.v1.Service | None,
+    network_policies: NetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> k8s.networking.v1.Ingress | None:
-    """Provisionne l'Ingress Traefik + cert-manager TLS 1.3 (conditionnel sur `ingress_enabled`)."""
+    """Provisionne l'Ingress Traefik HTTPS exclusif (`websecure`) + cert-manager ACME HTTP-01."""
     if not cfg.ingress_enabled:
         return None
 
@@ -63,6 +65,8 @@ def create_ingress(
         )
     ]
     dependencies: list[pulumi.Resource] = [api_service]
+    if network_policies.cert_manager_http01 is not None:
+        dependencies.append(network_policies.cert_manager_http01)
 
     if cfg.evals_enabled:
         if evals_service is None:
@@ -92,6 +96,10 @@ def create_ingress(
             labels=ctx.k8s_labels("ingress"),
             annotations={
                 "cert-manager.io/cluster-issuer": cert_manager_issuer_name,
+                # Force le routage exclusif sur websecure (:443) pour préserver la redirection
+                # globale web -> websecure (priority: 1) de Traefik et les challenges ACME HTTP-01.
+                "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
+                "traefik.ingress.kubernetes.io/router.tls": "true",
             },
         ),
         spec=k8s.networking.v1.IngressSpecArgs(

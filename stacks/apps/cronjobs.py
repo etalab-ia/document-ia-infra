@@ -6,6 +6,7 @@ import pulumi
 import pulumi_kubernetes as k8s
 
 from apps.config import AppsStackConfig
+from apps.network_policies import NetworkPoliciesBundle
 from apps.secrets import REGISTRY_PULL_SECRET_NAME, SECRET_NAMES, AppSecretsBundle
 from apps.workloads import (
     SECRET_CHECKSUM_ANNOTATION,
@@ -40,10 +41,15 @@ def create_cronjobs(
     analytics_db_schema: pulumi.Output[str],
     loki_url: pulumi.Output[str],
     secrets: AppSecretsBundle,
+    network_policies: NetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> CronJobsBundle:
     """Provisionne `remove-ppi` (03:00 UTC) et `replicate-analytics` (05:00 UTC)."""
     pull_secrets = [k8s.core.v1.LocalObjectReferenceArgs(name=REGISTRY_PULL_SECRET_NAME)]
+    base_netpols: list[pulumi.Resource] = [
+        network_policies.default_deny_all,
+        network_policies.allow_coredns_egress,
+    ]
 
     # ------------------------------------------------------------------
     # 1. remove-ppi (RGPD 7j — 03:00 UTC quotidien)
@@ -121,7 +127,12 @@ def create_cronjobs(
         ),
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
-            depends_on=[secrets.cron_ppi_secret, secrets.registry_pull_secret],
+            depends_on=[
+                secrets.cron_ppi_secret,
+                secrets.registry_pull_secret,
+                *base_netpols,
+                network_policies.cron_ppi,
+            ],
         ),
     )
 
@@ -202,7 +213,12 @@ def create_cronjobs(
         ),
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
-            depends_on=[secrets.cron_analytics_secret, secrets.registry_pull_secret],
+            depends_on=[
+                secrets.cron_analytics_secret,
+                secrets.registry_pull_secret,
+                *base_netpols,
+                network_policies.cron_analytics,
+            ],
         ),
     )
 
