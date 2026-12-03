@@ -75,8 +75,15 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "                 make up stack=cluster env=prod     # PRO2-XXS fr-par-2, LB-GP-M, protect=True"
 	@echo "                 scripts/kubeconfig.sh staging      # Extraction kubeconfig sécurisée (chmod 600)"
 	@echo ""
-	@echo "  Layer suivant (à venir, dépend de base + network + analytics + data + cluster) :"
-	@echo "    • Layer 4 : stacks/apps         (env=staging | sandbox | prod)"
+	@echo "  Layer 4  (par env, 0 SSH)   : stacks/apps (env=staging | sandbox | prod)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env),"
+	@echo "           │               stacks/postgres_analytics (shared), stacks/data (env), stacks/cluster (cluster_env)"
+	@echo "           ├── 6 Secrets K8s par rôle + pull secret Scaleway, NetworkPolicies Cilium,"
+	@echo "           │   Deployments API/Worker/Evals, KEDA Redis TLS, 2 CronJobs, Ingress TLS 1.3"
+	@echo "           └── Commandes :"
+	@echo "                 make up stack=apps env=staging"
+	@echo "                 make up stack=apps env=sandbox"
+	@echo "                 make up stack=apps env=prod        # API 1 replica (AUTO_MIGRATE), KEDA 2..5, Ingress TLS"
 	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
@@ -111,6 +118,7 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh destroy "$(env)"
 else
 	@echo "--> Destroy stacks/$(stack) ($(env))"
+	@pulumi -C stacks/$(stack) stack select $(env)
 	@pulumi -C stacks/$(stack) destroy --stack $(env)
 endif
 
