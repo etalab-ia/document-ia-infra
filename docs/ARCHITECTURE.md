@@ -764,7 +764,7 @@ flowchart LR
     subgraph KAPSULE["Scaleway Kubernetes Kapsule (Managed Control Plane · CNI Cilium)"]
         CP["Managed Control Plane<br/>API Server · Scheduler · Cluster Autoscaler"]:::control
 
-        subgraph POOL_SYS["Node Pool: api-system (public_ip_disabled=True · autohealing=True · 2x PRO2-S Prod)"]
+        subgraph POOL_SYS["Node Pool: api-system (public_ip_disabled=True · autohealing=True · 2x PRO2-XXS Prod)"]
             subgraph NS_SYS["System Namespaces (stacks/cluster)"]
                 TRAEFIK["Traefik Ingress Controller<br/>TLS 1.3 · trustedIPs: 172.16.x.0/22"]:::ingress
                 CERTMGR["cert-manager<br/>Let's Encrypt HTTP-01"]:::sys
@@ -780,10 +780,10 @@ flowchart LR
             end
         end
 
-        subgraph POOL_WRK["Node Pool: workers (public_ip_disabled=True · autoscaling=True · 1..5x PRO2-S Prod)"]
+        subgraph POOL_WRK["Node Pool: workers (public_ip_disabled=True · autoscaling=True · 1..5x PRO2-XXS Prod)"]
             subgraph NS_APP_WRK["Namespace docia-&lt;env&gt; — AI/OCR Processing (stacks/apps)"]
                 KEDA_SO["KEDA ScaledObject + TriggerAuth<br/>lagCount=10 · +1/2min · -1/5min"]:::sys
-                WORKERS["Deployment: document-ia-worker<br/>2Gi RAM/pod · ~2 pods/PRO2-S<br/>1 CPU thread (semaphore) + 7 HTTP I/O<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
+                WORKERS["Deployment: document-ia-worker<br/>2Gi RAM/pod · ~2 pods/PRO2-XXS<br/>1 CPU thread (semaphore) + 7 HTTP I/O<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
             end
         end
     end
@@ -804,7 +804,7 @@ flowchart LR
     %% Scaling loop (KEDA -> Workers -> Cluster Autoscaler)
     KEDA_OP --> KEDA_SO
     KEDA_SO -.->|"Scale 1..N pods"| WORKERS
-    WORKERS -.->|"Pod Pending -> Adds PRO2-S VM"| CP
+    WORKERS -.->|"Pod Pending -> Adds PRO2-XXS VM"| CP
 
     %% Private Data Flows
     API -->|"XADD / Quotas"| REDIS
@@ -994,7 +994,7 @@ spec:
 | **Scale-Up Policy** | `+1 Pod / 120s` (`stabilizationWindow: 30s`) | `+1 Pod / 120s` (`stabilizationWindow: 30s`) |
 | **Scale-Down Policy** | `-1 Pod / 300s` (`stabilizationWindow: 300s`) | `-1 Pod / 300s` (`stabilizationWindow: 300s`) |
 | **`terminationGracePeriodSeconds`** | `180` *(+ built-in `XAUTOCLAIM` zero-loss reclaim)* | `180` *(+ built-in `XAUTOCLAIM` zero-loss reclaim)* |
-| **Kapsule `workers` Node Pool (`min_size..max_size`)** | `1..3` (`DEV1-M` 4 GiB, 1 pod/node with `request <= 2Gi`, aligned with `maxReplicaCount: 3`) | `1..5` (`PRO2-S` 2 vCPU / 8 GiB, ~2 worker pods/node) |
+| **Kapsule `workers` Node Pool (`min_size..max_size`)** | `1..3` (`DEV1-M` 4 GiB, 1 pod/node with `request <= 2Gi`, aligned with `maxReplicaCount: 3`) | `1..5` (`PRO2-XXS` 2 vCPU / 8 GiB, ~2 worker pods/node) |
 
 > [!WARNING]
 > **`document-ia-api` Multi-Replica Constraint (`AUTO_MIGRATE=true`)**:
@@ -1089,9 +1089,9 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 | Resource | Pulumi Class (`pulumiverse_scaleway` / `pulumi_kubernetes`) | Key Configuration | Sizing (`staging`/`sandbox` or `non-prod`) | Sizing (`prod`) |
 |---|---|---|---|---|
-| **Kapsule Cluster** | `scaleway.kubernetes.Cluster` | Managed control plane (`cni="cilium"`), attached to `PrivateNetwork` | Kapsule (free control plane) | Kapsule (free control plane) |
-| **Node Pool `api-system`** | `scaleway.kubernetes.Pool` | **`public_ip_disabled=True`**, `autohealing=True`; runs API (`1Gi`), Console/Evals, CronJobs, Traefik, `cert-manager`, KEDA | 1–2x `DEV1-M` (3 vCPU, 4 GiB) | 2x `PRO2-S` (2 vCPU, 8 GiB) |
-| **Node Pool `workers`** | `scaleway.kubernetes.Pool` | **`public_ip_disabled=True`**, `autoscaling=True`, `autohealing=True`; dedicated to `document-ia-worker` pods (`2Gi` RAM/pod, 1 CPU-bound inference thread via semaphore + 7 HTTP I/O threads, see [Section 4.6](#46-event-driven-worker-auto-scaling-keda--hpa--kapsule-cluster-autoscaler)) | 1..3x `DEV1-M` (4 GiB, 1 pod/node with `request <= 2Gi`, aligned with `maxReplicaCount: 3`) | 1..5x `PRO2-S` (2 vCPU, 8 GiB, ~2 worker pods/node) |
+| **Kapsule Cluster** | `scaleway.kubernetes.Cluster` | Managed control plane (`cni="cilium"`, pinned K8s `1.37.2`, `delete_additional_resources=False`, `auto_upgrade` disabled), attached to `PrivateNetwork` | Kapsule (`fr-par-1`) | Kapsule (`fr-par-2` pools, `protect=True`) |
+| **Node Pool `api-system`** | `scaleway.kubernetes.Pool` | **`public_ip_disabled=True`**, `autohealing=True`; runs API (`1Gi`), Console/Evals, CronJobs, Traefik, `cert-manager`, KEDA | 1–2x `DEV1-M` (3 vCPU, 4 GiB) | 2x `PRO2-XXS` (2 vCPU, 8 GiB) |
+| **Node Pool `workers`** | `scaleway.kubernetes.Pool` | **`public_ip_disabled=True`**, `autoscaling=True`, `autohealing=True`; dedicated to `document-ia-worker` pods (`2Gi` RAM/pod, 1 CPU-bound inference thread via semaphore + 7 HTTP I/O threads, see [Section 4.6](#46-event-driven-worker-auto-scaling-keda--hpa--kapsule-cluster-autoscaler)) | 1..3x `DEV1-M` (4 GiB, 1 pod/node with `request <= 2Gi`, aligned with `maxReplicaCount: 3`) | 1..5x `PRO2-XXS` (2 vCPU, 8 GiB, ~2 worker pods/node) |
 | **Traefik Gateway + LB** | `helm.v3.Release` (`traefik`) | Provisioned with Scaleway CCM annotations binding the single Scaleway Load Balancer (`LB-S` / `LB-GP-M`) to `lb_reserved_ip_id` in **TCP L4 + Proxy Protocol v2** mode (`scw-loadbalancer-proxy-protocol-v2: "true"`, **`scw-loadbalancer-use-hostname: "true"`** to prevent `cert-manager` HTTP-01 hairpinning failures, and `proxyProtocol.trustedIPs` set to `private_subnet_cidr`) | 1 LB per cluster | 1 LB |
 | **Automated TLS (`cert-manager`)** | `helm.v3.Release` (`cert-manager`) + `ClusterIssuer` | ACME Let's Encrypt **HTTP-01** `ClusterIssuer` (`letsencrypt-prod`); issues & renews TLS 1.3 certs automatically for every `Ingress` (DNS-provider agnostic, works with OVH) | 1 per cluster | 1 |
 | **KEDA Operator** | `helm.v3.Release` (`keda`) | Installs KEDA controller & `ScaledObject` CRDs before `stacks/apps` runs | 1 per cluster | 1 |
@@ -1575,7 +1575,7 @@ class DataStackSecrets(TypedDict):    # Exported via pulumi.Output.secret(...) u
 
 ### 5.8. Layer 3 — `stacks/cluster` (Kapsule Private Cluster, Operators & Namespaces)
 
-* **Scope**: Instantiated per cluster boundary (`staging`, `sandbox`, `prod` in Topology A; `non-prod`, `prod` in Topology B).
+* **Scope**: Instantiated per cluster boundary (`staging`, `sandbox`, `prod` in Topology A; `non-prod`, `prod` in Topology B; `env="shared"` rejected). See [`docs/STACK_CLUSTER.md`](./STACK_CLUSTER.md) for the complete technical reference, Scaleway CCM UUID/PPv2 annotations, Traefik HTTP-01 redirect priority, and live smoke-test runbook.
 * **Upstream Stack Dependencies**:
   1. `stacks/network` (`get_network_stack_output(ctx.env)`) $\rightarrow$ `private_network_id`, `lb_reserved_ip_id`, `lb_public_ip`.
 
@@ -1731,6 +1731,7 @@ document-ia-infra/
 │   ├── STACK_ANALYTICS.md               # Layer 1B runbook (stacks/analytics + stacks/postgres_analytics, RBAC & smoke tests)
 │   ├── STACK_OBSERVABILITY.md           # Layer 1C runbook (stacks/observability, Grafana IAM, webhook AlertManager & Loki Ruler)
 │   ├── STACK_DATA.md                    # Layer 2 runbook (stacks/data: S3 7d + BucketPolicy, PG 16 Main, Redis 8.6.6 TLS & smoke tests)
+│   ├── STACK_CLUSTER.md                 # Layer 3 runbook (stacks/cluster: Kapsule 1.37.2 Cilium, Traefik 43.0.0 PPv2, cert-manager v1.21.3, KEDA 2.21.1)
 │   ├── SECURITY_AND_SECRETS.md          # Security model, isolation matrix & IAM guidelines
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # CI/CD security policy (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
@@ -1740,6 +1741,7 @@ document-ia-infra/
 │   ├── dbAnalyticsConnection.sh         # Interactive local SSH tunnel helper (psql / IDE) to pg-analytics
 │   ├── dbMainConnection.sh              # Interactive local SSH tunnel helper (psql / IDE) to pg-main
 │   ├── redisConnection.sh               # Interactive local SSH TLS tunnel helper (redis-cli) to Managed Redis
+│   ├── kubeconfig.sh                    # Secure chmod 600 kubeconfig extractor from stacks/cluster stack_secrets
 │   ├── mirror_metabase.sh               # Mirrors Metabase linux/amd64 OCI image via skopeo & pins @sha256 digest
 │   ├── check_vulnerability_policy.py    # Policy D7 validator & OSV Union-Find deduplication
 │   ├── verify_gitleaks_synthetic.sh     # Synthetic Gitleaks probes & .env.local.example check
