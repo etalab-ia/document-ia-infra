@@ -201,7 +201,7 @@ def load_apps_config(
     ingress_enabled = True if raw_ingress_enabled is None else raw_ingress_enabled
 
     raw_evals_enabled = config.get_bool("evals_enabled")
-    evals_enabled = True if raw_evals_enabled is None else raw_evals_enabled
+    evals_enabled = is_prod if raw_evals_enabled is None else raw_evals_enabled
 
     raw_consumer_group = config.get("event_consumer_group")
     event_consumer_group = (

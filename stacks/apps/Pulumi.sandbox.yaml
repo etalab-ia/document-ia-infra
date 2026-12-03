@@ -6,7 +6,8 @@ config:
   apps:app_image_version: "v1.0.0"
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
-  apps:evals_enabled: "true"
+  # Console document-ia-evals desactivee hors production (deployee uniquement en prod).
+  apps:evals_enabled: "false"
   apps:event_consumer_group: "document-ia-worker-workflow"
   apps:api_replicas: "1"
   apps:web_concurrency: "1"
@@ -25,7 +26,7 @@ config:
   apps:proconnect_metadata_url: "https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"
   apps:proconnect_scopes: "openid email profile"
   # ---------------------------------------------------------------------------
-  # Parametres sensibles & OIDC a initialiser/renouveler via `pulumi config set`
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set`
   # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_APPS.md) :
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:openai_api_key "<OPENAI_API_KEY>"
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:api_key_pepper_hash "<PEPPER_HASH_32_CHARS_MIN>"
@@ -33,8 +34,9 @@ config:
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:webhook_secret_encryption_key "<FERNET_KEY_44_CHARS>"
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:document_ia_api_key "<DIA_SANDBOX_API_KEY>"
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
-  #   # Requis uniquement lorsque apps:evals_enabled = "true" :
-  #   pulumi -C stacks/apps config set --stack sandbox apps:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
-  #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
-  #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET>"
+  #   # Console document-ia-evals desactivee hors production : ProConnect n'est PAS requis
+  #   # tant que apps:evals_enabled = "false". En cas d'activation temporaire (apps:evals_enabled = "true") :
+  #   #   pulumi -C stacks/apps config set --stack sandbox apps:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
+  #   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
+  #   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET_32_CHARS_MIN>"
   # ---------------------------------------------------------------------------
