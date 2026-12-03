@@ -327,14 +327,12 @@ def _build_default_stack(
 
 def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     """`load_apps_config` applique les valeurs arbitrées par défaut (non-prod vs prod)."""
+    non_prod_secrets = _default_fake_secrets("staging")
+    non_prod_secrets.pop("proconnect_client_secret")
+    non_prod_secrets.pop("proconnect_cookie_secret")
+
     staging_cfg = load_apps_config(
-        cast(
-            pulumi.Config,
-            _FakeConfig(
-                {"proconnect_client_id": "client-staging"},
-                _default_fake_secrets("staging"),
-            ),
-        ),
+        cast(pulumi.Config, _FakeConfig({}, non_prod_secrets)),
         env="staging",
         is_prod=False,
     )
@@ -346,7 +344,7 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert staging_cfg.event_consumer_group == "document-ia-worker-workflow"
     assert staging_cfg.pg_ssl_mode is None
     assert staging_cfg.ingress_enabled is True
-    assert staging_cfg.evals_enabled is True
+    assert staging_cfg.evals_enabled is False
     assert staging_cfg.api_replicas == 1
     assert staging_cfg.web_concurrency == 1
     assert staging_cfg.rate_limit_requests_per_minute == 100
@@ -369,6 +367,7 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
         env="prod",
         is_prod=True,
     )
+    assert prod_cfg.evals_enabled is True
     assert prod_cfg.api_replicas == 1
     assert prod_cfg.rate_limit_requests_per_minute == 300
     assert prod_cfg.rate_limit_requests_per_day == 5000
@@ -1538,14 +1537,25 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         else:
             stripped[short_key] = val
 
-    # Injection des identifiants OIDC + secrets synthétiques pour valider la config complète
-    stripped.setdefault("proconnect_client_id", f"docia-proconnect-{env}")
     ctx = _apps_context(env)
+    expected_evals_raw = "true" if ctx.is_prod else "false"
+    assert raw_config.get("apps:evals_enabled") == expected_evals_raw
+
+    fake_secrets = _default_fake_secrets(env)
+    if ctx.is_prod:
+        # En prod uniquement (`evals_enabled: "true"`), ProConnect est requis.
+        stripped.setdefault("proconnect_client_id", f"docia-proconnect-{env}")
+    else:
+        # Hors prod (`evals_enabled: "false"`), ProConnect ne doit PAS être requis.
+        fake_secrets.pop("proconnect_client_secret")
+        fake_secrets.pop("proconnect_cookie_secret")
+
     cfg = load_apps_config(
-        cast(pulumi.Config, _FakeConfig(stripped, _default_fake_secrets(env))),
+        cast(pulumi.Config, _FakeConfig(stripped, fake_secrets)),
         env=env,
         is_prod=ctx.is_prod,
     )
+    assert cfg.evals_enabled is ctx.is_prod
     assert cfg.event_consumer_group == "document-ia-worker-workflow"
     assert cfg.web_concurrency == 1
     assert cfg.pg_ssl_mode is None

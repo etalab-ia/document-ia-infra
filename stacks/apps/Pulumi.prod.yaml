@@ -6,6 +6,7 @@ config:
   apps:app_image_version: "v1.0.0"
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
+  # Console document-ia-evals deployee uniquement en production.
   apps:evals_enabled: "true"
   apps:event_consumer_group: "document-ia-worker-workflow"
   # Conserve a 1 tant que AUTO_MIGRATE=true sans pg_advisory_lock (§4.6) avant passage multi-replica.
@@ -34,8 +35,8 @@ config:
   #   pulumi -C stacks/apps config set --stack prod --secret apps:webhook_secret_encryption_key "<FERNET_KEY_44_CHARS>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:document_ia_api_key "<DIA_PROD_API_KEY>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
-  #   # Requis uniquement lorsque apps:evals_enabled = "true" :
+  #   # Requis en production (apps:evals_enabled = "true") :
   #   pulumi -C stacks/apps config set --stack prod apps:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
-  #   pulumi -C stacks/apps config set --stack prod --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET>"
+  #   pulumi -C stacks/apps config set --stack prod --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET_32_CHARS_MIN>"
   # ---------------------------------------------------------------------------
