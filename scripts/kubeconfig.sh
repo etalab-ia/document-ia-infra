@@ -105,4 +105,4 @@ mv -f -- "$TMP_FILE" "$RESOLVED_OUTPUT_PATH"
 TMP_FILE=""
 
 echo "✅ Kubeconfig extrait (chmod 600) : ${RESOLVED_OUTPUT_PATH}"
-echo "   export KUBECONFIG=${RESOLVED_OUTPUT_PATH}"
+printf '   export KUBECONFIG=%q\n' "${RESOLVED_OUTPUT_PATH}"

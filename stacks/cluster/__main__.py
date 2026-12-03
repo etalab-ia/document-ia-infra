@@ -72,7 +72,7 @@ _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _KAPSULE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _HELM_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 _SCW_ZONE_RE = re.compile(r"^[a-z]{2}-[a-z]{3}-\d+$")
-_SCW_NODE_TYPE_RE = re.compile(r"^[A-Z0-9]+-[A-Z0-9-]+$")
+_SCW_NODE_TYPE_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")
 _TIMEOUT_SECONDS_RE = re.compile(r"^(\d+)s$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DISALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset(
@@ -142,7 +142,8 @@ def load_cluster_config(
     is_prod: bool = False,
 ) -> ClusterStackConfig:
     """Charge la configuration typée de `stacks/cluster` depuis `pulumi.Config`."""
-    network_env = (config.get("network_env") or env).strip()
+    raw_network_env = config.get("network_env")
+    network_env = env.strip() if raw_network_env is None else raw_network_env.strip()
 
     raw_kapsule_version = config.get("kapsule_version")
     kapsule_version = (
@@ -285,10 +286,10 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
             "(attendu : slug minuscule [a-z0-9-], 1 à 32 caractères)."
         )
 
-    if not _BOUNDARY_NAME_RE.fullmatch(cfg.network_env):
+    if cfg.network_env == "shared" or not _BOUNDARY_NAME_RE.fullmatch(cfg.network_env):
         raise ValueError(
             f"Nom d'environnement network_env invalide : {cfg.network_env!r} "
-            "(attendu : slug minuscule [a-z0-9-], 1 à 32 caractères)."
+            "(attendu : slug minuscule [a-z0-9-] différent de 'shared', 1 à 32 caractères)."
         )
 
     k8s_ver_match = _KAPSULE_VERSION_RE.fullmatch(cfg.kapsule_version)
@@ -388,7 +389,9 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
             f"acme_email invalide : {cfg.acme_email!r} (attendu : adresse email ACME valide)."
         )
     email_domain = cfg.acme_email.strip().rsplit("@", 1)[1].lower()
-    if email_domain in _DISALLOWED_EMAIL_DOMAINS:
+    if email_domain in _DISALLOWED_EMAIL_DOMAINS or any(
+        email_domain.endswith(f".{disallowed}") for disallowed in _DISALLOWED_EMAIL_DOMAINS
+    ):
         raise ValueError(f"acme_email invalide : domaine placeholder interdit ({email_domain!r}).")
 
     if cfg.target_envs is None:
@@ -713,12 +716,12 @@ def build_cluster_stack(
 
     # 5. Namespaces applicatifs (`docia-<env>`)
     namespaces: dict[str, k8s.core.v1.Namespace] = {}
-    namespace_names: dict[str, str] = {}
+    namespace_outputs: dict[str, pulumi.Output[str]] = {}
     for target_env in normalized_target_envs:
         ns_name = f"docia-{target_env}"
         ns_labels = dict(ctx.k8s_labels("namespace"))
         ns_labels["docia.beta.gouv.fr/env"] = target_env
-        namespaces[target_env] = k8s.core.v1.Namespace(
+        ns_resource = k8s.core.v1.Namespace(
             ctx.resource_name("ns", target_env),
             metadata=k8s.meta.v1.ObjectMetaArgs(
                 name=ns_name,
@@ -726,7 +729,8 @@ def build_cluster_stack(
             ),
             opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
         )
-        namespace_names[target_env] = ns_name
+        namespaces[target_env] = ns_resource
+        namespace_outputs[target_env] = ns_resource.id.apply(lambda _, n=ns_name: n)
 
     # 6. Opérateur Ingress : Traefik v3 (IP LB réservée + Proxy Protocol v2 + redirect priority=1)
     traefik_values = pulumi.Output.all(lb_zone, lb_ip_uuid, private_subnet_cidr).apply(
@@ -837,7 +841,7 @@ def build_cluster_stack(
         "ingress_class_name": _INGRESS_CLASS_NAME,
         "cert_manager_issuer_name": _CERT_MANAGER_ISSUER_PROD,
         "load_balancer_ip": load_balancer_ip,
-        "namespaces": namespace_names,
+        "namespaces": pulumi.Output.all(**namespace_outputs),
     }
     if "kubeconfig" in stack_data:
         raise RuntimeError(
