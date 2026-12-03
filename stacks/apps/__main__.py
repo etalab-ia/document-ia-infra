@@ -15,12 +15,16 @@ if _STACKS_DIR not in sys.path:
     sys.path.append(_STACKS_DIR)
 
 from apps.config import (  # noqa: E402
+    MIN_COOKIE_SECRET_LENGTH,
     AppsStackConfig,
     load_apps_config,
     resolve_workload_image,
     validate_apps_config,
+    validate_distinct_peppers,
     validate_document_ia_api_key,
     validate_fernet_key,
+    validate_https_url,
+    validate_min_length_secret,
     validate_non_empty_secret,
     validate_pem_certificate,
     validate_pepper_secret,
@@ -118,12 +122,17 @@ def _resolve_analytics_env_password(
     return pwd.strip()
 
 
-def _validate_redis_tls_enabled(data_out: Mapping[str, object]) -> None:
+def _resolve_redis_host(data_out: Mapping[str, object]) -> str:
+    """Vérifie `redis_tls_enabled is True` puis valide l'IP privée RFC 1918 de Redis."""
     if data_out.get("redis_tls_enabled") is not True:
         raise ValueError(
             "DataStackOutput.redis_tls_enabled doit être True : "
             "le chiffrement TLS Redis est obligatoire pour `stacks/apps`."
         )
+    return validate_rfc1918_host(
+        data_out.get("redis_private_host"),
+        "DataStackOutput.redis_private_host",
+    )
 
 
 def _validate_secret_output(
@@ -131,6 +140,11 @@ def _validate_secret_output(
     validator: Callable[[object], str],
 ) -> pulumi.Output[str]:
     return pulumi.Output.secret(pulumi.Output.from_input(raw).apply(validator))
+
+
+def _ensure_distinct_peppers(pair: list[str]) -> tuple[str, str]:
+    validate_distinct_peppers(pair[0], pair[1])
+    return pair[0], pair[1]
 
 
 def build_apps_stack(
@@ -153,7 +167,9 @@ def build_apps_stack(
         lambda out: _resolve_required_str(out, "registry_endpoint", "BaseStackOutput")
     )
     loki_url = base_output.apply(
-        lambda out: _resolve_required_str(out, "cockpit_loki_url", "BaseStackOutput")
+        lambda out: validate_https_url(
+            out.get("cockpit_loki_url"), "BaseStackOutput.cockpit_loki_url"
+        )
     )
     loki_bearer_token = pulumi.Output.secret(
         network_secrets.apply(
@@ -165,7 +181,9 @@ def build_apps_stack(
         lambda out: _resolve_required_str(out, "s3_bucket_name", "DataStackOutput")
     )
     s3_endpoint_url = data_output.apply(
-        lambda out: _resolve_required_str(out, "s3_endpoint_url", "DataStackOutput")
+        lambda out: validate_https_url(
+            out.get("s3_endpoint_url"), "DataStackOutput.s3_endpoint_url"
+        )
     )
     s3_region = data_output.apply(
         lambda out: _resolve_required_str(out, "s3_region", "DataStackOutput")
@@ -189,14 +207,7 @@ def build_apps_stack(
         lambda out: _resolve_required_str(out, "pg_main_worker_user", "DataStackOutput")
     )
 
-    redis_host = data_output.apply(
-        lambda out: (
-            _validate_redis_tls_enabled(out)
-            or validate_rfc1918_host(
-                out.get("redis_private_host"), "DataStackOutput.redis_private_host"
-            )
-        )
-    )
+    redis_host = data_output.apply(_resolve_redis_host)
     redis_port = data_output.apply(
         lambda out: validate_tcp_port(out.get("redis_port"), "DataStackOutput.redis_port")
     )
@@ -266,14 +277,21 @@ def build_apps_stack(
         cfg.openai_api_key,
         lambda v: validate_non_empty_secret(v, "openai_api_key"),
     )
-    api_key_pepper_hash = _validate_secret_output(
+    raw_pepper_hash = _validate_secret_output(
         cfg.api_key_pepper_hash,
         lambda v: validate_pepper_secret(v, "api_key_pepper_hash"),
     )
-    api_key_pepper_chk = _validate_secret_output(
+    raw_pepper_chk = _validate_secret_output(
         cfg.api_key_pepper_chk,
         lambda v: validate_pepper_secret(v, "api_key_pepper_chk"),
     )
+    # Chaînage systématique vers `api_payload` pour garantir la séparation de domaine HMAC.
+    distinct_peppers = pulumi.Output.secret(
+        pulumi.Output.all(raw_pepper_hash, raw_pepper_chk).apply(_ensure_distinct_peppers)
+    )
+    api_key_pepper_hash = pulumi.Output.secret(distinct_peppers.apply(lambda pair: pair[0]))
+    api_key_pepper_chk = pulumi.Output.secret(distinct_peppers.apply(lambda pair: pair[1]))
+
     webhook_secret_encryption_key = _validate_secret_output(
         cfg.webhook_secret_encryption_key,
         lambda v: validate_fernet_key(v, "webhook_secret_encryption_key"),
@@ -301,7 +319,9 @@ def build_apps_stack(
         )
         proconnect_cookie_secret = _validate_secret_output(
             cfg.proconnect_cookie_secret,
-            lambda v: validate_non_empty_secret(v, "proconnect_cookie_secret"),
+            lambda v: validate_min_length_secret(
+                v, "proconnect_cookie_secret", MIN_COOKIE_SECRET_LENGTH
+            ),
         )
 
     # 2. Provider Kubernetes alimenté par le kubeconfig chiffré de `stacks/cluster`
@@ -392,7 +412,7 @@ def build_apps_stack(
         k8s_provider=k8s_provider,
     )
 
-    # 5. NetworkPolicies Cilium / K8s (Default-Deny + CoreDNS + politiques par rôle)
+    # 5. NetworkPolicies Cilium / K8s (Default-Deny, CoreDNS, ACME HTTP-01, politiques par rôle)
     network_policies = create_network_policies(
         ctx,
         namespace=namespace,
@@ -403,10 +423,11 @@ def build_apps_stack(
         analytics_db_host=analytics_db_host,
         analytics_db_port=analytics_db_port,
         evals_enabled=cfg.evals_enabled,
+        ingress_enabled=cfg.ingress_enabled,
         k8s_provider=k8s_provider,
     )
 
-    # 6. Workloads applicatifs (API, Worker, Evals)
+    # 6. Workloads applicatifs (API, Worker, Evals) — dépendent des NetworkPolicies (SEC-03)
     workloads = create_workloads(
         ctx,
         cfg,
@@ -421,6 +442,7 @@ def build_apps_stack(
         s3_region=s3_region,
         loki_url=loki_url,
         secrets=secrets_bundle,
+        network_policies=network_policies,
         k8s_provider=k8s_provider,
     )
 
@@ -446,10 +468,11 @@ def build_apps_stack(
         analytics_db_schema=analytics_db_schema,
         loki_url=loki_url,
         secrets=secrets_bundle,
+        network_policies=network_policies,
         k8s_provider=k8s_provider,
     )
 
-    # 9. Ingress Traefik + cert-manager TLS 1.3 (conditionnel sur cfg.ingress_enabled)
+    # 9. Ingress Traefik HTTPS exclusif + cert-manager (conditionnel sur cfg.ingress_enabled)
     ingress = create_ingress(
         ctx,
         cfg,
@@ -460,6 +483,7 @@ def build_apps_stack(
         console_hostname=console_hostname,
         api_service=workloads.api_service,
         evals_service=workloads.evals_service,
+        network_policies=network_policies,
         k8s_provider=k8s_provider,
     )
 

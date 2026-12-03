@@ -12,13 +12,17 @@ import yaml
 from apps import AppsStackOutput, get_apps_stack_output
 from apps.__main__ import AppsStackResources, build_apps_stack
 from apps.config import (
+    MIN_COOKIE_SECRET_LENGTH,
     AppsStackConfig,
     load_apps_config,
     resolve_hostnames,
     resolve_workload_image,
     validate_apps_config,
+    validate_distinct_peppers,
     validate_document_ia_api_key,
     validate_fernet_key,
+    validate_https_url,
+    validate_min_length_secret,
     validate_pepper_secret,
 )
 from apps.network_policies import PRIVATE_EGRESS_EXCEPT_CIDRS
@@ -94,7 +98,7 @@ def _valid_apps_config(env: str = "staging", **overrides: Any) -> AppsStackConfi
         "document_ia_api_key": _synthetic_api_key(env=env),
         "registry_pull_password": "mock-registry-pull-" + env,
         "proconnect_client_secret": "mock-proconnect-client-" + env,
-        "proconnect_cookie_secret": "mock-proconnect-cookie-" + env,
+        "proconnect_cookie_secret": f"mock-proconnect-cookie-{env}-" + "k" * 16,
         "network_env": env,
         "cluster_env": env,
         "proconnect_client_id": f"docia-proconnect-client-{env}",
@@ -252,7 +256,7 @@ def _default_fake_secrets(env: str = "staging") -> dict[str, str]:
         "document_ia_api_key": _synthetic_api_key(env=env),
         "registry_pull_password": f"mock-registry-pass-{env}",
         "proconnect_client_secret": f"mock-pc-secret-{env}",
-        "proconnect_cookie_secret": f"mock-pc-cookie-{env}",
+        "proconnect_cookie_secret": f"mock-pc-cookie-{env}-" + "k" * 20,
     }
 
 
@@ -415,6 +419,8 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
     [
         ("shared", {}, "env='shared'"),
         ("Bad_Env", {}, "Nom d'environnement invalide"),
+        ("staging_1", {}, "Nom d'environnement invalide"),
+        ("staging-", {}, "Nom d'environnement invalide"),
         ("staging", {"network_env": "shared"}, "network_env invalide"),
         ("staging", {"cluster_env": "shared"}, "cluster_env invalide"),
         ("staging", {"app_image_version": ""}, "app_image_version invalide"),
@@ -426,6 +432,29 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
             "staging",
             {"evals_image": "rg.fr-par.scw.cloud/ns/document-ia-evals@sha256:nothex"},
             "digest OCI",
+        ),
+        (
+            "staging",
+            {"api_image": "INVALID_REPO/api@sha256:" + "a" * 64},
+            "nom de dépôt OCI invalide",
+        ),
+        (
+            "staging",
+            {"api_image": "rg.fr-par.scw.cloud/ns/api:latest@sha256:" + "a" * 64},
+            "latest",
+        ),
+        (
+            "staging",
+            {"api_image": "rg.fr-par.scw.cloud/ns/api:bad$tag@sha256:" + "a" * 64},
+            "tag OCI invalide",
+        ),
+        (
+            "staging",
+            {
+                "api_key_pepper_hash": _synthetic_pepper("z"),
+                "api_key_pepper_chk": _synthetic_pepper("z"),
+            },
+            "strictement distincts",
         ),
         ("staging", {"api_key_pepper_hash": "default_pepper_hash_value"}, "valeur par défaut"),
         ("staging", {"api_key_pepper_chk": "default_pepper_chk_value"}, "valeur par défaut"),
@@ -448,9 +477,11 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
         ("staging", {"registry_pull_username": "user:bad"}, "registry_pull_username invalide"),
         ("staging", {"proconnect_client_secret": "  "}, "proconnect_client_secret invalide"),
         ("staging", {"proconnect_cookie_secret": ""}, "proconnect_cookie_secret invalide"),
+        ("staging", {"proconnect_cookie_secret": "short-cookie"}, "longueur minimale"),
         ("staging", {"proconnect_client_id": ""}, "proconnect_client_id"),
         ("staging", {"proconnect_scopes": "email profile"}, "openid"),
         ("staging", {"pg_ssl_mode": "invalid-mode"}, "pg_ssl_mode invalide"),
+        ("staging", {"pg_ssl_mode": "disable"}, "pg_ssl_mode invalide"),
         ("staging", {"event_consumer_group": "bad group name"}, "event_consumer_group invalide"),
         ("staging", {"base_domain": "example.com"}, "placeholder"),
         ("staging", {"base_domain": "localhost"}, "FQDN"),
@@ -464,7 +495,14 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
             "distincts",
         ),
         ("staging", {"openai_base_url": "http://albert.api.etalab.gouv.fr/v1"}, "https://"),
-        ("staging", {"openai_base_url": "https://127.0.0.1/v1"}, "IP privée/locale"),
+        ("staging", {"openai_base_url": "https://127.0.0.1/v1"}, "IP non publique/globale"),
+        ("staging", {"openai_base_url": "https://100.64.0.1/v1"}, "IP non publique/globale"),
+        ("staging", {"openai_base_url": "https://0.0.0.0/v1"}, "IP non publique/globale"),
+        (
+            "staging",
+            {"openai_base_url": "https://user:secretpass@albert.api.etalab.gouv.fr/v1"},
+            "identifiants embarqués",
+        ),
         ("staging", {"api_replicas": 0}, "api_replicas invalide"),
         ("staging", {"web_concurrency": 0}, "web_concurrency invalide"),
         ("staging", {"max_file_size": 0}, "max_file_size invalide"),
@@ -510,6 +548,21 @@ def test_secret_validators_never_echo_sensitive_values() -> None:
     with pytest.raises(ValueError, match="valeur masquée") as exc3:
         validate_document_ia_api_key(bad_api_key, "staging")
     assert bad_api_key not in str(exc3.value)
+
+    bad_cookie = "SENSITIVE_SHORT_COOKIE_999"
+    with pytest.raises(ValueError, match="valeur masquée") as exc4:
+        validate_min_length_secret(bad_cookie, "proconnect_cookie_secret", MIN_COOKIE_SECRET_LENGTH)
+    assert bad_cookie not in str(exc4.value)
+
+    same_pepper = "SENSITIVE_DUP_PEPPER_" + "x" * 20
+    with pytest.raises(ValueError, match="valeur masquée") as exc5:
+        validate_distinct_peppers(same_pepper, same_pepper)
+    assert same_pepper not in str(exc5.value)
+
+    cred_url = "https://admin:SUPER_SECRET_URL_PWD@albert.api.etalab.gouv.fr/v1"
+    with pytest.raises(ValueError, match="valeur masquée") as exc6:
+        validate_https_url(cred_url, "openai_base_url")
+    assert "SUPER_SECRET_URL_PWD" not in str(exc6.value)
 
 
 def test_resolve_hostnames_and_image_overrides() -> None:
@@ -600,6 +653,14 @@ def test_url_builders_dockerconfig_and_checksum_determinism() -> None:
         pg_url
         == "postgresql://docia_staging_api:p%40ss%3Aw%2Ford%231%25%21@172.16.4.10:5432/document_ia"
     )
+    pg_url_db = build_postgresql_url(
+        user="u",
+        password="p",
+        host="172.16.4.10",
+        port=5432,
+        database="doc/db?x=1",
+    )
+    assert pg_url_db.endswith("/doc%2Fdb%3Fx%3D1")
 
     redis_url = build_redis_tls_url(
         username="docia_staging_redis",
@@ -626,6 +687,19 @@ def test_url_builders_dockerconfig_and_checksum_determinism() -> None:
         base64.b64decode(auth_entry["auth"]).decode("utf-8") == "nologin:mock-scw-registry-password"
     )
 
+    with pytest.raises(ValueError, match="sans schéma"):
+        build_dockerconfigjson(
+            registry_endpoint="https://rg.fr-par.scw.cloud/ns",
+            username="nologin",
+            password="pwd",
+        )
+    with pytest.raises(ValueError, match="valeur masquée"):
+        build_dockerconfigjson(
+            registry_endpoint="rg.fr-par.scw.cloud/ns",
+            username="nologin",
+            password="   ",
+        )
+
     c1 = compute_secret_checksum({"B": "2", "A": "1"})
     c2 = compute_secret_checksum({"A": "1", "B": "2"})
     c3 = compute_secret_checksum({"A": "1", "B": "rotated"})
@@ -647,18 +721,46 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
 
     async def _check() -> None:
         recorded_ignore_changes: dict[str, list[str]] = {}
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
 
         def _capture_options(
             args: pulumi.ResourceTransformationArgs,
         ) -> pulumi.ResourceTransformationResult | None:
             if args.opts.ignore_changes:
                 recorded_ignore_changes[args.name] = list(args.opts.ignore_changes)
+            if isinstance(args.opts.depends_on, list):
+                recorded_depends_on[args.name] = list(args.opts.depends_on)
             return None
 
         pulumi.runtime.register_stack_transformation(_capture_options)
 
         resources = _build_default_stack(ctx, cfg)
         await _await_apps_resources(resources)
+
+        # 0. Vérification explicite que les checksums de rollout ne sont PAS marqués [secret]
+        for role, checksum_out in resources["secrets"].checksums.items():
+            assert await is_output_secret(checksum_out) is False, (
+                f"Le checksum de rollout {role!r} ne doit pas être marqué secret"
+            )
+
+        # 0bis. Vérification DAG depends_on (SEC-03 : NetPol créées avant workloads et Ingress)
+        np_bundle = resources["network_policies"]
+        assert np_bundle.cert_manager_http01 is not None
+        assert np_bundle.evals is not None
+        for res_name, role_np in (
+            ("deploy-api-documentia-staging", np_bundle.api),
+            ("deploy-worker-documentia-staging", np_bundle.worker),
+            ("deploy-evals-documentia-staging", np_bundle.evals),
+            ("cron-remove-ppi-documentia-staging", np_bundle.cron_ppi),
+            ("cron-replicate-analytics-documentia-staging", np_bundle.cron_analytics),
+        ):
+            deps = recorded_depends_on.get(res_name, [])
+            assert np_bundle.default_deny_all in deps
+            assert np_bundle.allow_coredns_egress in deps
+            assert role_np in deps
+        assert np_bundle.cert_manager_http01 in recorded_depends_on.get(
+            "ingress-documentia-staging", []
+        )
 
         # 1. Outputs exportés (`stack_data` uniquement, ZERO `stack_secrets`)
         exported = get_exported_outputs()
@@ -980,7 +1082,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         }
         assert ana_env["ANALYTICS_POSTGRES_SCHEMA"] == "data_staging"
 
-        # 6. NetworkPolicies : Default-Deny + CoreDNS + 5 politiques par rôle (ZERO dbt)
+        # 6. NetworkPolicies : Default-Deny + CoreDNS + ACME HTTP-01 + 5 rôles (ZERO dbt)
         netpols = {
             r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
@@ -988,6 +1090,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert set(netpols.keys()) == {
             "default-deny-all",
             "allow-coredns-egress",
+            "allow-cert-manager-http01-solver",
             "netpol-document-ia-api",
             "netpol-document-ia-worker",
             "netpol-document-ia-evals",
@@ -998,6 +1101,29 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
 
         assert netpols["default-deny-all"]["spec"]["policyTypes"] == ["Ingress", "Egress"]
         assert netpols["default-deny-all"]["spec"]["podSelector"] == {}
+
+        # Vérification QUAL-01 & QUAL-03 : solver ACME HTTP-01 (:8089) & podSelector Traefik
+        expected_traefik_peer = {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "traefik"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
+        }
+        acme_np = netpols["allow-cert-manager-http01-solver"]["spec"]
+        assert acme_np["podSelector"] == {
+            "matchLabels": {"acme.cert-manager.io/http01-solver": "true"}
+        }
+        assert acme_np["policyTypes"] == ["Ingress"]
+        assert acme_np["ingress"] == [
+            {
+                "from": [expected_traefik_peer],
+                "ports": [{"protocol": "TCP", "port": 8089}],
+            }
+        ]
+        assert netpols["netpol-document-ia-api"]["spec"]["ingress"][0]["from"] == [
+            expected_traefik_peer
+        ]
+        assert netpols["netpol-document-ia-evals"]["spec"]["ingress"][0]["from"] == [
+            expected_traefik_peer
+        ]
 
         # Extraction des CIDRs egress par rôle
         def _egress_cidrs(np_name: str) -> set[str]:
@@ -1050,9 +1176,11 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert len(ingresses) == 1
         ing = ingresses[0].inputs
         assert ing["metadata"]["name"] == "docia-ingress"
-        assert (
-            ing["metadata"]["annotations"]["cert-manager.io/cluster-issuer"] == "letsencrypt-prod"
-        )
+        assert ing["metadata"]["annotations"] == {
+            "cert-manager.io/cluster-issuer": "letsencrypt-prod",
+            "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
+            "traefik.ingress.kubernetes.io/router.tls": "true",
+        }
         assert ing["spec"]["ingressClassName"] == "traefik"
         rules_by_host = {r["host"]: r for r in ing["spec"]["rules"]}
         assert set(rules_by_host.keys()) == {
@@ -1214,9 +1342,15 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
     async def _check() -> None:
         resources = _build_default_stack(ctx, cfg)
         assert resources["ingress"] is None
+        assert resources["network_policies"].cert_manager_http01 is None
         await _await_apps_resources(resources)
 
         assert mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress") == []
+        np_names = {
+            r.inputs["metadata"]["name"]
+            for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+        }
+        assert "allow-cert-manager-http01-solver" not in np_names
         api_dep = next(
             r.inputs
             for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
@@ -1290,6 +1424,70 @@ def test_build_apps_stack_rejects_invalid_output_secret_without_leaking() -> Non
     with pytest.raises(ValueError, match="webhook_secret_encryption_key invalide") as exc_info:
         run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
     assert leaked_sentinel not in str(exc_info.value)
+
+
+def test_build_apps_stack_rejects_short_output_cookie_secret_without_leaking() -> None:
+    """Un `proconnect_cookie_secret` < 32 car. fourni en `Output.secret` échoue sans fuite."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    short_cookie = "LEAK_SHORT_COOKIE_SECRET_999"
+    cfg = _valid_apps_config(
+        "staging",
+        proconnect_cookie_secret=pulumi.Output.secret(short_cookie),
+    )
+
+    def _run() -> None:
+        _build_default_stack(ctx, cfg)
+
+    with pytest.raises(ValueError, match="proconnect_cookie_secret invalide") as exc_info:
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+    assert short_cookie not in str(exc_info.value)
+
+
+def test_build_apps_stack_rejects_identical_output_peppers_without_leaking() -> None:
+    """Des peppers identiques fournis via `Output.secret` sont rejetés sans fuite."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    dup_pepper = "SENSITIVE_OUTPUT_DUP_PEPPER_" + "q" * 20
+    cfg = _valid_apps_config(
+        "staging",
+        api_key_pepper_hash=pulumi.Output.secret(dup_pepper),
+        api_key_pepper_chk=pulumi.Output.secret(dup_pepper),
+    )
+
+    def _run() -> None:
+        _build_default_stack(ctx, cfg)
+
+    with pytest.raises(ValueError, match="strictement distincts") as exc_info:
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+    assert dup_pepper not in str(exc_info.value)
+
+
+def test_build_apps_stack_rejects_non_https_upstream_urls() -> None:
+    """`cockpit_loki_url` et `s3_endpoint_url` amont doivent être des URLs HTTPS publiques."""
+    mocks1 = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config("staging")
+    bad_base = dict(_mock_base_output())
+    bad_base["cockpit_loki_url"] = "http://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
+
+    def _run_bad_loki() -> None:
+        _build_default_stack(ctx, cfg, base_out=cast(BaseStackOutput, bad_base))
+
+    with pytest.raises(ValueError, match="cockpit_loki_url invalide"):
+        run_with_pulumi_mocks(mocks1, _run_bad_loki, project="apps", stack="staging")
+
+    mocks2 = DocumentIAMocks()
+
+    def _run_bad_s3() -> None:
+        _build_default_stack(
+            ctx,
+            cfg,
+            data_out=_mock_data_output("staging", s3_endpoint_url="https://100.64.0.10"),
+        )
+
+    with pytest.raises(ValueError, match="s3_endpoint_url invalide"):
+        run_with_pulumi_mocks(mocks2, _run_bad_s3, project="apps", stack="staging")
 
 
 # ---------------------------------------------------------------------------
