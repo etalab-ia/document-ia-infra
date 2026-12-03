@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
 from pathlib import Path
@@ -18,6 +19,7 @@ from cluster import (
 )
 from cluster.__main__ import (
     ClusterStackConfig,
+    ClusterStackResources,
     _extract_kubeconfig,
     _parse_lb_reserved_ip_id,
     _validate_rfc1918_cidr,
@@ -100,6 +102,21 @@ class _FakeConfig:
         return self._values.get(key)
 
 
+async def _await_cluster_resources(resources: ClusterStackResources) -> None:
+    """Attend l'enregistrement complet de toutes les ressources Pulumi de la stack cluster."""
+    await resolve_output(resources["kapsule_cluster"].id)
+    await resolve_output(resources["api_system_pool"].id)
+    await resolve_output(resources["workers_pool"].id)
+    for ns in resources["namespaces"].values():
+        await resolve_output(ns.id)
+    await resolve_output(resources["traefik_release"].id)
+    await resolve_output(resources["cert_manager_release"].id)
+    await resolve_output(resources["cluster_issuer_prod"].id)
+    if resources["cluster_issuer_staging"] is not None:
+        await resolve_output(resources["cluster_issuer_staging"].id)
+    await resolve_output(resources["keda_release"].id)
+
+
 # ---------------------------------------------------------------------------
 # 1. Chargement & Validation de la configuration
 # ---------------------------------------------------------------------------
@@ -173,6 +190,18 @@ def test_load_cluster_config_parses_target_envs_and_rejects_bad_types() -> None:
         )
 
 
+def test_load_cluster_config_preserves_explicit_empty_network_env() -> None:
+    """Un `network_env=""` explicite n'est pas masqué par `env` et échoue en validation."""
+    cfg = load_cluster_config(
+        cast(pulumi.Config, _FakeConfig({"network_env": ""})),
+        env="staging",
+        is_prod=False,
+    )
+    assert cfg.network_env == ""
+    with pytest.raises(ValueError, match="network_env invalide"):
+        validate_cluster_config(_cluster_context("staging"), cfg)
+
+
 @pytest.mark.parametrize(
     ("env", "cfg", "expected_envs"),
     [
@@ -219,12 +248,14 @@ def test_validate_cluster_config_accepts_valid_configs(
         ("shared", ClusterStackConfig(), "env='shared'"),
         ("Prod_Bad", ClusterStackConfig(), "Nom d'environnement invalide"),
         ("staging", ClusterStackConfig(network_env="BAD_ENV"), "network_env invalide"),
+        ("staging", ClusterStackConfig(network_env="shared"), "network_env invalide"),
         ("staging", ClusterStackConfig(kapsule_version="latest"), "Version Kubernetes"),
         ("staging", ClusterStackConfig(kapsule_version="v1.37.2"), "Version Kubernetes"),
         ("staging", ClusterStackConfig(kapsule_version="1.29.4"), "Version Kubernetes"),
         ("staging", ClusterStackConfig(pool_zone="nl-ams-1"), "Zone de node pool"),
         ("staging", ClusterStackConfig(pool_zone="invalid-zone"), "Zone de node pool"),
         ("staging", ClusterStackConfig(api_system_node_type="bad_node"), "api-system invalide"),
+        ("staging", ClusterStackConfig(api_system_node_type="DEV1-"), "api-system invalide"),
         ("staging", ClusterStackConfig(workers_node_type=""), "workers invalide"),
         ("staging", ClusterStackConfig(api_system_size=0), "api_system_size invalide"),
         (
@@ -286,6 +317,8 @@ def test_validate_cluster_config_accepts_valid_configs(
         ("staging", ClusterStackConfig(keda_chart_version="*"), "Version Helm"),
         ("staging", ClusterStackConfig(acme_email="not-an-email"), "acme_email invalide"),
         ("staging", ClusterStackConfig(acme_email="ops@example.com"), "domaine placeholder"),
+        ("staging", ClusterStackConfig(acme_email="ops@sub.example.com"), "domaine placeholder"),
+        ("staging", ClusterStackConfig(acme_email="ops@mail.localhost"), "domaine placeholder"),
         ("staging", ClusterStackConfig(target_envs=()), "séquence non vide"),
         ("staging", ClusterStackConfig(target_envs=("shared",)), "environnement cible invalide"),
     ],
@@ -440,11 +473,8 @@ def test_build_cluster_stack_staging_nominal() -> None:
         assert set(stack_secrets.keys()) == set(ClusterStackSecrets.__annotations__)
         assert "apiVersion: v1" in stack_secrets["kubeconfig"]
 
-        # Résolution des releases Helm pour forcer l'enregistrement complet dans mocks
-        await resolve_output(resources["traefik_release"].id)
-        await resolve_output(resources["cert_manager_release"].id)
-        await resolve_output(resources["cluster_issuer_prod"].id)
-        await resolve_output(resources["keda_release"].id)
+        # Résolution complète de toutes les ressources Pulumi avant inspection des mocks
+        await _await_cluster_resources(resources)
         assert resources["cluster_issuer_staging"] is None
 
         # 1. Cluster Kapsule
@@ -618,10 +648,7 @@ def test_build_cluster_stack_prod_nominal_and_protect_enabled() -> None:
         pulumi.runtime.register_stack_transformation(_capture_options)
 
         resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
-        await resolve_output(resources["traefik_release"].id)
-        await resolve_output(resources["cert_manager_release"].id)
-        await resolve_output(resources["cluster_issuer_prod"].id)
-        await resolve_output(resources["keda_release"].id)
+        await _await_cluster_resources(resources)
 
         # Vérification protect=True sur les ressources critiques et opérateurs plateforme en prod
         assert resources["kapsule_cluster"]._protect is True
@@ -701,7 +728,7 @@ def test_build_cluster_stack_optional_staging_issuer_and_multi_namespaces() -> N
         resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
         assert resources["cluster_issuer_staging"] is not None
         assert resources["cluster_issuer_staging"]._protect is False
-        await resolve_output(resources["cluster_issuer_staging"].id)
+        await _await_cluster_resources(resources)
 
         issuers = {
             r.inputs["metadata"]["name"]: r.inputs
@@ -729,6 +756,38 @@ def test_build_cluster_stack_optional_staging_issuer_and_multi_namespaces() -> N
         }
 
     run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"private_subnet_cidr": "203.0.113.0/24"}, "RFC 1918"),
+        ({"lb_public_ip": "not-an-ip"}, "Adresse IPv4 invalide"),
+        ({"private_network_id": ""}, "private_network_id"),
+    ],
+)
+def test_build_cluster_stack_rejects_invalid_upstream_network_output(
+    overrides: dict[str, Any],
+    match: str,
+) -> None:
+    """`build_cluster_stack` échoue proprement si `NetworkStackOutput` amont est invalide."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging")
+    bad_net_out: dict[str, Any] = dict(_mock_network_output("staging"))
+    bad_net_out.update(overrides)
+
+    async def _check() -> None:
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(cast(NetworkStackOutput, bad_net_out)),
+        )
+        await _await_cluster_resources(resources)
+        await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+
+    with pytest.raises(ValueError, match=match):
+        run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
 
 
 # ---------------------------------------------------------------------------
@@ -863,6 +922,29 @@ def test_kubeconfig_script_security_and_extraction(tmp_path: Path) -> None:
     assert output_file.read_text(encoding="utf-8") == fake_kubeconfig
     assert "secret-sentinel-value" not in res_ok.stdout
     assert "secret-sentinel-value" not in res_ok.stderr
+
+    # 5. Chemin de destination contenant un espace : échappement shell correct (`printf %q`)
+    spaced_dir = tmp_path / "dir with space"
+    spaced_dir.mkdir()
+    spaced_file = spaced_dir / "docia kubeconfig.yaml"
+    res_space = subprocess.run(
+        [str(script_path), "staging", str(spaced_file)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res_space.returncode == 0, res_space.stderr
+    assert spaced_file.is_file()
+    assert stat.S_IMODE(spaced_file.stat().st_mode) == 0o600
+    export_lines = [
+        line.strip()
+        for line in res_space.stdout.splitlines()
+        if line.strip().startswith("export KUBECONFIG=")
+    ]
+    assert len(export_lines) == 1
+    parsed_export = shlex.split(export_lines[0])
+    assert parsed_export == ["export", f"KUBECONFIG={spaced_file.resolve()}"]
 
 
 def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_error(
