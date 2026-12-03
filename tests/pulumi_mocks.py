@@ -17,6 +17,11 @@ CallHandler = Callable[[pulumi.runtime.MockCallArgs], dict[str, Any]]
 DEFAULT_MOCK_REGISTRY_DIGEST = (
     "sha256:a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
 )
+DEFAULT_MOCK_REDIS_CA_CERT = (
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0mockdocumentiaredis\n"
+    "-----END CERTIFICATE-----"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +354,21 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             resource_id = f"{region}/{bucket_name}"
             state.setdefault("endpoint", f"https://{bucket_name}.s3.{region}.scw.cloud")
             state.setdefault("apiEndpoint", f"https://s3.{region}.scw.cloud")
+        elif args.typ == "scaleway:object/bucketAcl:BucketAcl":
+            region = str(state.get("region", "fr-par"))
+            bucket = str(state.get("bucket", args.name))
+            resource_id = f"{region}/{bucket}"
+            state.setdefault("acl", "private")
+        elif args.typ in {
+            "scaleway:object/bucketPolicy:BucketPolicy",
+            (
+                "scaleway:object/bucketServerSideEncryptionConfiguration:"
+                "BucketServerSideEncryptionConfiguration"
+            ),
+        }:
+            region = str(state.get("region", "fr-par"))
+            bucket = str(state.get("bucket", args.name))
+            resource_id = f"{region}/{bucket}"
         elif args.typ == "scaleway:observability/source:Source":
             region = str(state.get("region", "fr-par"))
             source_type = str(state.get("type", "logs"))
@@ -402,6 +422,56 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             private_net.setdefault("name", f"pn-{args.name}")
             private_net.setdefault("zone", f"{region}-1")
             state["privateNetwork"] = private_net
+        elif args.typ == "scaleway:databases/database:Database":
+            region = str(state.get("region", "fr-par"))
+            db_name = str(state.get("name", args.name))
+            resource_id = f"{region}/{args.name}/{db_name}"
+            state.setdefault("name", db_name)
+        elif args.typ == "scaleway:databases/user:User":
+            region = str(state.get("region", "fr-par"))
+            user_name = str(state.get("name", args.name))
+            resource_id = f"{region}/{args.name}/{user_name}"
+            state.setdefault("name", user_name)
+        elif args.typ == "scaleway:databases/privilege:Privilege":
+            region = str(state.get("region", "fr-par"))
+            resource_id = f"{region}/{args.name}-id"
+            state.setdefault("effectivePermission", str(state.get("permission", "all")))
+            state.setdefault("permissionStatus", "ready")
+        elif args.typ == "scaleway:redis/cluster:Cluster":
+            zone = str(state.get("zone", "fr-par-1"))
+            resource_id = f"{zone}/{args.name}-id"
+            raw_pns = state.get("privateNetworks")
+            synthesized_pns: list[dict[str, Any]] = []
+            if isinstance(raw_pns, list) and raw_pns:
+                for idx, raw_pn in enumerate(raw_pns):
+                    pn_entry: dict[str, Any] = dict(raw_pn) if isinstance(raw_pn, dict) else {}
+                    pn_entry.setdefault("id", f"fr-par/pn-{args.name}-id")
+                    pn_entry.setdefault("endpointId", f"{zone}/ep-{args.name}-{idx}")
+                    pn_entry.setdefault("ips", [f"172.16.4.{20 + idx}"])
+                    pn_entry.setdefault("port", 6379)
+                    pn_entry.setdefault("serviceIps", [f"172.16.4.{20 + idx}/22"])
+                    pn_entry.setdefault("zone", zone)
+                    synthesized_pns.append(pn_entry)
+            else:
+                synthesized_pns.append(
+                    {
+                        "id": f"fr-par/pn-{args.name}-id",
+                        "endpointId": f"{zone}/ep-{args.name}-0",
+                        "ips": ["172.16.4.20"],
+                        "port": 6379,
+                        "serviceIps": ["172.16.4.20/22"],
+                        "zone": zone,
+                    }
+                )
+            state["privateNetworks"] = synthesized_pns
+            first_ip = str(synthesized_pns[0]["ips"][0])
+            first_port = int(synthesized_pns[0]["port"])
+            state.setdefault(
+                "privateIps",
+                [{"id": f"{zone}/ip-{args.name}-0", "address": first_ip}],
+            )
+            state.setdefault("certificate", DEFAULT_MOCK_REDIS_CA_CERT)
+            state.setdefault("connectionString", f"rediss://{first_ip}:{first_port}")
         elif args.typ == "scaleway:containers/namespace:Namespace":
             region = str(state.get("region", "fr-par"))
             namespace_name = str(state.get("name", args.name))
@@ -474,6 +544,9 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                 namespace = str(state.get("namespace") or "document-ia")
                 group_name = str(state.get("group_name") or args.name)
                 resource_id = f"loki-rule-group:{region}:{namespace}/{group_name}"
+            elif "sse_algorithm" in state:
+                bucket_name = str(state.get("bucket_name") or args.name)
+                resource_id = f"s3-sse:{region}/{bucket_name}"
 
         return resource_id, state
 

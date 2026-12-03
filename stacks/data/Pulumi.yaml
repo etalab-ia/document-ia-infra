@@ -1,0 +1,8 @@
+name: data
+description: Layer 2 Document IA — Stockage S3 documents isole per-bucket (RGPD 7j), PostgreSQL 16 Main prive (IPAM, RGPD 7j) et Redis 8.6.6 prive TLS noeviction
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

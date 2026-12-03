@@ -124,7 +124,7 @@ sequenceDiagram
   * **Layer 1B-1 — `stacks/analytics` (`env=shared`, 100 % Scaleway, zero SSH)**: Dedicated `pn-analytics` Private Network (`pn-analytics-documentia-shared` via `InfraContext.resource_name("pn", "analytics")`, `172.16.0.0/24`) inside the shared VPC, **100 % private** Shared Analytics PostgreSQL 16 RDB (`pg-analytics-documentia-shared`, `enable_ipam=True`, `sbs_5k`, zero public IP, database `docia_analytics`), and **IPv4 + IPv6 VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, dynamically pinned to `<analytics_db_ip>/32:5432` with return ports `32768-65535`).
   * **Layer 1B-2 — `stacks/postgres_analytics` (`env=shared`, via `scripts/with_analytics_tunnel.sh`)**: SQL schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, plus `public`) and least-privilege RBAC (`docia_<env>_analytics`, `dbt`, `metabase` with `postgresql.GrantRole` for PG 16) via `pulumi-postgresql`, and **Metabase** hosted as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `https_connections_only=True`, attached to `pn-analytics`) with optional managed TLS custom domain (falling back to the native Scaleway HTTPS `public_endpoint`).
   * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`, dynamic datasource UID resolution), `scaleway.observability.AlertManager` (preconfigured managed-metric infra alerts, zero email) paired with declarative Slack/Mattermost or generic webhook routing (`CockpitAlertmanagerConfig`), and versioned custom Loki (LogQL) alerting rules (`CockpitRuleGroup`).
-  * **Layer 2 — `stacks/data` (always per environment: `staging`, `sandbox`, `prod`)**: Dedicated S3 Documents bucket (7-day lifecycle + policy-less IAM App + S3 Bucket Policy), Main PostgreSQL RDB (private only), and Managed Redis 7+ (`noeviction`, private only), exporting non-sensitive coordinates in `stack_data` and generated credentials in encrypted `stack_secrets`.
+  * **Layer 2 — `stacks/data` (always per environment: `staging`, `sandbox`, `prod`)**: Dedicated S3 Documents bucket (7-day lifecycle, SSE-S3 `AES256`, private ACL & S3 Bucket Policy evaluated in intersection (`IAM Policy ∩ BucketPolicy`) with the out-of-band DINUM-managed IAM App holding minimal object-level IAM permissions on `DocumentIA` — never `ObjectStorageFullAccess`; zero `scaleway.iam.*` resources created in Pulumi), Main PostgreSQL 16 RDB (private only), and Managed Redis 8.6.6 (TLS, `noeviction`, private only), exporting non-sensitive coordinates in `stack_data` and generated credentials in encrypted `stack_secrets`.
   * **Layer 3 — `stacks/cluster` (per Kubernetes cluster)**: Scaleway Kapsule cluster (`cni="cilium"`), private Node Pools (`api-system`, `workers`), **Traefik** bound to the reserved LB IP via Scaleway CCM (TCP L4 + Proxy Protocol v2), **`cert-manager`** (Let's Encrypt HTTP-01), KEDA Operator, and Kubernetes Namespaces.
   * **Layer 4 — `stacks/apps` (always per environment: `staging`, `sandbox`, `prod`)**: Application Kubernetes workloads (`document-ia-api`, `document-ia-worker`, `document-ia-evals` exposed on `console.*`, 3 `CronJob`s including `dbt-transform`, KEDA `ScaledObject`, Cilium `NetworkPolicy`, `Ingress` with automated TLS, and **least-privilege role-scoped `core.v1.Secret`s per workload** built from upstream encrypted `stack_secrets` + external secrets stored via `pulumi config set --secret` in `stacks/apps/Pulumi.<env>.yaml`).
 * **Rationale**:
@@ -144,7 +144,7 @@ flowchart TD
     ANALYTICS["Layer 1B-1: stacks/analytics (env=shared, 0 SSH)<br/>pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k),<br/>docia_analytics DB, VPC ACL IPv4+IPv6 (DROP, /32)"]
     PG_ANALYTICS["Layer 1B-2: stacks/postgres_analytics (env=shared, SSH tunnel)<br/>Schemas (data_*, dbt_dev, dbt_prod) & RBAC (pulumi-postgresql),<br/>Metabase Serverless Container (https_connections_only=True)"]
     OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager (Webhook, 0 Email) & Custom Loki Rules"]
-    DATA["Layer 2: stacks/data (per env)<br/>S3 Bucket (7d Lifecycle + IAM App + Bucket Policy),<br/>Main PostgreSQL RDB, Managed Redis 7+ (noeviction)"]
+    DATA["Layer 2: stacks/data (per env)<br/>S3 Bucket (7d Lifecycle, SSE-S3 AES256 + Bucket Policy),<br/>Main PostgreSQL 16 RDB, Managed Redis 8.6.6 (TLS, noeviction)"]
     CLUSTER["Layer 3: stacks/cluster (per topology)<br/>Kapsule Private Cluster (Cilium), Node Pools,<br/>Traefik (LB via CCM) + cert-manager, KEDA, Namespaces"]
     APPS["Layer 4: stacks/apps (per env)<br/>7 Role-Scoped v1.Secrets (Pulumi), NetworkPolicies, API, Worker,<br/>KEDA ScaledObject, Console/Evals (ProConnect), 3 CronJobs,<br/>Ingress (Automated TLS)"]
 
@@ -158,7 +158,7 @@ flowchart TD
     NET -->|"private_network_id"| DATA
     NET -->|"private_network_id, lb_reserved_ip_id, lb_public_ip"| CLUSTER
     NET -->|"stack_secrets (cockpit_loki_token)"| APPS
-    PG_ANALYTICS -->|"analytics_db_private_host, env_schemas[env], dbt_schemas"| DATA
+    PG_ANALYTICS -->|"analytics_db_private_host, env_schemas[env]"| DATA
     PG_ANALYTICS -->|"stack_secrets (env_db_passwords[env], dbt_db_password)"| APPS
     DATA -->|"main_db, redis, s3 + stack_secrets (creds)"| APPS
     CLUSTER -->|"namespace, ingress_class, cert_issuer + stack_secrets (kubeconfig)"| APPS
@@ -241,7 +241,7 @@ flowchart TD
   * **Topology B — Shared Non-Prod + Dedicated Prod (2 Clusters: `non-prod`, `prod`)**: `staging` and `sandbox` share a single `non-prod` Private Network, Public Gateway, Load Balancer, and Kapsule cluster, isolated by dedicated **Kubernetes Namespaces** (`docia-staging`, `docia-sandbox`) and strict **Cilium `NetworkPolicy`** rules; `prod` remains 100% physically isolated in its own `prod` Private Network and cluster.
 * **Key Invariant Across Both Topologies**:
   * **100 % Private Analytics & Metabase**: Both topologies share the exact same `stacks/base` (Shared VPC), `stacks/analytics` (`pn-analytics-documentia-shared` + private Analytics RDB + default-deny IPv4/IPv6 VPC ACLs), and `stacks/postgres_analytics` (SQL schemas/RBAC + Metabase Serverless Container).
-  * **`stacks/data` is ALWAYS 100% isolated per environment** (`staging`, `sandbox`, `prod` each have their own dedicated Main PostgreSQL RDB, Managed Redis 7+, S3 Bucket with 7-day lifecycle, S3 Bucket Policy, and Secret Manager bundle).
+  * **`stacks/data` is ALWAYS 100% isolated per environment** (`staging`, `sandbox`, `prod` each have their own dedicated Main PostgreSQL 16 RDB, Managed Redis 8.6.6 TLS, S3 Bucket with 7-day lifecycle + SSE-S3 `AES256`, and S3 Bucket Policy).
   * **`stacks/apps` is ALWAYS deployed per environment** (`staging`, `sandbox`, `prod`), consuming `network_env` and `cluster_env` from Pulumi stack config (`network_env == env` in Topology A; `network_env == "non-prod"` for `staging`/`sandbox` in Topology B).
 
 | Dimension | Topology A — Fully Symmetric (`staging` / `sandbox` / `prod`) | Topology B — 2 Clusters (`non-prod` + `prod`) |
@@ -289,7 +289,7 @@ flowchart TD
 * **Decision**: Rely exclusively on **Scaleway-native managed backups, snapshots, HA, and versioning** (zero custom backup scripts), enforce **`backup_same_region=True`** (`fr-par`) for DINUM data sovereignty, align **`pg-main` backup retention to 7 days** with Document IA's GDPR anonymization cycle, retain **`pg-analytics` backups for 30 days**, and enforce **`pulumi.ResourceOptions(protect=True)`** on critical stateful production resources.
 * **Rationale**:
   * **GDPR / PPI consistency**: Because `remove-ppi` anonymizes Main DB `event_store` payloads after 7 days (`EVENT_STORE_PPI_RETENTION_DAYS=7`) and S3 expires uploaded documents after 7 days, keeping `pg-main` backups for 30+ days would retain un-anonymized PPI well past its retention horizon. Capping `pg-main` at **`backup_schedule_retention=7`** keeps backup retention aligned with GDPR minimization.
-  * **Compensating for no native WAL PITR on Scaleway RDB**: On production `DB-PRO2` (Block Storage) instances, Scaleway automated backups are fast **Block Storage snapshots** rather than continuous WAL Point-in-Time Recovery (PITR). Scheduling **`backup_schedule_frequency=6` or `12` hours** on `prod` `pg-main` bounds the logical RPO (accidental drop / bad migration) without adding custom WAL-archiving infrastructure, while **`is_ha_cluster=True`** provides zero-data-loss failover against hardware failures.
+  * **Compensating for no native WAL PITR on Scaleway RDB**: On production `RDB-DEDICATED3-2C-8G` (`sbs_5k` Block Storage) instances, Scaleway automated backups are fast **Block Storage snapshots** rather than continuous WAL Point-in-Time Recovery (PITR). Scheduling **`backup_schedule_frequency=6` or `12` hours** on `prod` `pg-main` bounds the logical RPO (accidental drop / bad migration) without adding custom WAL-archiving infrastructure, while **`is_ha_cluster=True`** provides zero-data-loss failover against hardware failures.
   * **Longer retention for anonymized Analytics & Metabase**: `pg-analytics-documentia-shared` stores only anonymized events (`data_staging`/`data_sandbox`/`data_prod` and `dbt_dev`/`dbt_prod` schemas) plus Metabase dashboards/metadata (`public` schema), allowing a safe **30-day retention** to protect BI work.
   * **Accidental deletion guard**: Enabling Pulumi `protect=True` on production `pg-main`, `pg-analytics`, and critical secrets prevents accidental destruction or destructive replacement via `make destroy` / `make up`. See [Section 4.7](#47-backup-retention--disaster-recovery-policy) for the full policy matrix and recovery procedure.
 
@@ -1010,10 +1010,10 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 | Component | Backup / Resilience Mechanism | Schedule / RPO | Retention | Sovereignty & Deletion Protection | Recovery Procedure (RTO) |
 |---|---|---|---|---|---|
-| **Main PostgreSQL (`pg-main` — `prod`)** | Scaleway RDB automated **Block Storage snapshots** (`DB-PRO2`) + **HA 2-node cluster** (`is_ha_cluster=True`) | **Every 6–12h** (logical RPO); **0s** on node crash (HA failover) | **7 days** *(GDPR-aligned with `remove-ppi` J+7)* | `backup_same_region=True` (`fr-par`), Pulumi `protect=True` | Restore snapshot into a new isolated RDB instance (~5–15 min) and repoint secret / re-import state |
+| **Main PostgreSQL (`pg-main` — `prod`)** | Scaleway RDB automated **Block Storage snapshots** (`RDB-DEDICATED3-2C-8G`, `sbs_5k`) + **HA 2-node cluster** (`is_ha_cluster=True`) | **Every 6–12h** (logical RPO); **0s** on node crash (HA failover) | **7 days** *(GDPR-aligned with `remove-ppi` J+7)* | `backup_same_region=True` (`fr-par`), Pulumi `protect=True` | Restore snapshot into a new isolated RDB instance (~5–15 min) and repoint secret / re-import state |
 | **Main PostgreSQL (`pg-main` — `staging` / `sandbox`)** | Scaleway RDB automated backups (1 node) | **Every 24h** | **7 days** | `backup_same_region=True` (`fr-par`) | Restore backup into a new RDB instance |
 | **Shared Analytics PostgreSQL (`pg-analytics`)** | Scaleway RDB automated snapshots / backups | **Every 24h** | **30 days** *(zero PPI; protects Metabase `public` dashboards & historical metrics)* | `backup_same_region=True` (`fr-par`), Pulumi `protect=True` | Restore snapshot into a new RDB instance on `pn-analytics` |
-| **Documents S3 Bucket (`documents-documentia-<env>`)** | Native Scaleway Object Storage replication (**Multi-AZ** in `prod`) | Continuous (platform-managed) | **7-day automatic object expiration** (GDPR) + 1-day incomplete multipart abort | `fr-par`, private ACL + S3 Bucket Policy | No backup needed (ephemeral user documents) |
+| **Documents S3 Bucket (`documents-documentia-<env>`)** | Native Scaleway Object Storage **Standard** (`fr-par`, `protect=True` in `prod`) + **SSE-S3 `AES256`** | Continuous (platform-managed) | **7-day automatic object expiration** (GDPR) + 1-day incomplete multipart abort | `fr-par`, private ACL + SSE-S3 `AES256` + S3 Bucket Policy (`protect=True` in `prod`) | No backup needed (ephemeral user documents) |
 | **Managed Redis 7+ (`redis-documentia-<env>`)** | **HA / Replica** in `prod` (ephemeral broker/queue; source of truth lives in `pg-main`) | N/A | Ephemeral (streams trimmed once processed) | Private Network only (`fr-par`) | Recreate via `make up stack=data` |
 | **Pulumi State Bucket (S3)** | **Object Versioning** enabled by `scripts/bootstrap.sh` | Every state write | Historical state versions retained | `fr-par`, IAM-gated | Restore previous `.pulumi/stacks/<stack>/<env>.json` object version |
 | **Scaleway Secret Manager** | Native secret versioning + `protected=True` | Every version update | Historical versions retained | `fr-par`, IAM-gated, Pulumi `protect=True` | Promote previous secret version |
@@ -1079,11 +1079,11 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 
 | Resource | Pulumi Class (`pulumiverse_scaleway`) | Key Configuration | Sizing (`staging` / `sandbox`) | Sizing (`prod`) |
 |---|---|---|---|---|
-| **Documents S3 Bucket** | `object.Bucket` + `object.BucketPolicy` | `acl="private"`, **7-day object expiration lifecycle rule** aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7` + 1-day `AbortIncompleteMultipartUpload`; **`scaleway.object.BucketPolicy`** granting `s3:ListBucket`/`GetObject`/`PutObject`/`DeleteObject`/`AbortMultipartUpload` exclusively to `Principal: {"SCW": ["application_id:<app_id>"]}` on `["<bucket>", "<bucket>/*"]` | Standard (`fr-par`) | Standard / Multi-AZ (`fr-par`) |
-| **Runtime S3 IAM App** | `iam.Application` + `iam.ApiKey` *(NO project-wide `iam.Policy`)* | `default_project_id` = `DocumentIA` with **zero project-wide `ObjectStorage*` IAM Policy** (access granted solely via its own `BucketPolicy`, enforcing implicit Deny on all other project buckets including `prod` and the Pulumi state bucket) | 1 IAM App per env | 1 IAM App |
-| **Main PostgreSQL RDB** | `databases.Instance` + `Database` + `User` + `Acl` | PostgreSQL 16 (`pg-main-documentia-<env>`), attached **exclusively to `PrivateNetwork`** (empty public ACL), `backup_same_region=True`, **7-day GDPR-aligned retention** (`24h` non-prod / `6h`–`12h` prod), Pulumi `protect=True` in prod | `DB-DEV-S` (1 node) | `DB-PRO2-XS` or `S` (**HA 2 nodes**, Block SSD) |
-| **Managed Redis 7+** | `redis.Cluster` | **Redis $\ge 7.0$ mandatory** (consumer-group lag in admission Lua script), **`settings={"maxmemory-policy": "noeviction"}` mandatory**, attached **exclusively to `PrivateNetwork`**, TLS enabled | `RED1-MICRO` (1 node) | `RED1-S` or `RED1-M` (**HA Cluster / Replica**, $\ge 2\text{ GiB}$) |
-| **Generated Infra Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Exports generated DB password, Redis password (+ TLS CA cert), and S3 IAM API keys in encrypted `stack_secrets` (separate from `stack_data`) for `stacks/apps` | Encrypted in Pulumi S3 state | Encrypted in Pulumi S3 state |
+| **Documents S3 Bucket** | `object.Bucket` + `object.BucketAcl` + `S3BucketServerSideEncryption` + `object.BucketPolicy` | `BucketAcl(acl="private")`, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, SigV4 `PutBucketEncryption` **`SSE-ONE` / `SSE-S3` `AES256`** default encryption at rest, bypassing the `aws-sdk-go-v2` checksum `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`), `force_destroy=False`, **7-day object expiration lifecycle rule** aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7` + 1-day `AbortIncompleteMultipartUpload`, `protect=True` in `prod`; **`scaleway.object.BucketPolicy`** granting `s3:ListBucket`/`GetObject`/`PutObject`/`DeleteObject`/`AbortMultipartUpload` exclusively to `Principal: {"SCW": ["application_id:<app_id>"]}` on `["<bucket>", "<bucket>/*"]` | Standard (`fr-par`) | Standard (`fr-par`, `protect=True`) |
+| **Runtime S3 IAM App** | *Pre-created by DINUM org admin (zero `scaleway.iam.*` in Pulumi)* | `s3-app-documentia-<env>` with a **minimal object-level IAM Policy** on project `DocumentIA` (`ObjectStorageObjectsRead`, `ObjectStorageObjectsWrite`, `ObjectStorageObjectsDelete`, plus `ObjectStorageBucketsRead` if required for `ListBucket` — **strictly NOT `ObjectStorageFullAccess`**) and Preferred Project = `DocumentIA`; evaluated in intersection (`IAM Policy ∩ BucketPolicy`) with each bucket's `BucketPolicy` for cross-env isolation; `s3_iam_application_id`, `s3_access_key`, and `s3_secret_key` stored encrypted via `pulumi config set --secret` *(pre-prod follow-up hardening: explicit `Effect: "Deny"` `BucketPolicy` on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s)* | 1 IAM App per env | 1 IAM App |
+| **Main PostgreSQL RDB** | `databases.Instance` + `Acl` + `Database` + 2x `User` + 2x `Privilege` | PostgreSQL 16 (`pg-main-documentia-<env>`), attached **exclusively to `PrivateNetwork`** (`enable_ipam=True`, empty public ACL), `sbs_5k`, `encryption_at_rest=True`, `backup_same_region=True`, **7-day GDPR-aligned retention** (`24h` non-prod / `6h` prod), `protect=True` in `prod`; `docia_<env>_admin` (state-only) + distinct `docia_<env>_api` and `docia_<env>_worker` users (`Privilege(permission="all")` on `document_ia`) | `DB-DEV-S` (1 node, `sbs_5k` 20 Go) | `RDB-DEDICATED3-2C-8G` (**HA 2 nodes**, `sbs_5k` 50 Go) |
+| **Managed Redis 8.6.6 (`>= 7.0`)** | `redis.Cluster` | **Version `8.6.6` (`>= 7.0` mandatory)**, **`settings={"maxmemory-policy": "noeviction"}` mandatory**, attached **exclusively to `PrivateNetwork`** (zero public ACL), `tls_enabled=True` (CA PEM exported in `stack_secrets`), `protect=True` in `prod`; `cluster_size` restricted to `1` (Standalone) or `2` (HA Primary+Standby — `>= 3` sharded cluster forbidden) | `RED1-micro` (2 Go, `cluster_size=1`) | `RED1-2XS` (4 Go, **`cluster_size=2` HA**) |
+| **Generated Infra Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Exports encrypted `s3_iam_application_id`, `s3_access_key`, `s3_secret_key`, `pg_main_api_password`, `pg_main_worker_password`, `redis_username`, `redis_password`, and `redis_ca_cert` in `stack_secrets` (separate from `stack_data`) for `stacks/apps` | Encrypted in Pulumi S3 state | Encrypted in Pulumi S3 state |
 
 #### Layer 3 — Stack `stacks/cluster` (Per Topology Boundary: `staging`/`sandbox`/`prod` in Option A, `non-prod`/`prod` in Option B)
 
@@ -1484,49 +1484,54 @@ class ObservabilityStackOutput(TypedDict):
 
 ---
 
-### 5.7. Layer 2 — `stacks/data` (Per-Environment S3, Main PostgreSQL, Redis 7+ & Secrets)
+### 5.7. Layer 2 — `stacks/data` (Per-Environment S3, Main PostgreSQL 16, Redis 8.6.6 & Secrets)
 
-* **Scope**: **Always** instantiated per environment (`staging`, `sandbox`, `prod`) in both Topology A and Topology B.
+* **Scope**: **Always** instantiated per environment (`staging`, `sandbox`, `prod`) in both Topology A and Topology B (`env="shared"` rejected). See [`docs/STACK_DATA.md`](./STACK_DATA.md) for the complete technical reference, security guardrails, and live smoke-test runbook.
 * **Upstream Stack Dependencies**:
   1. `stacks/network` (`get_network_stack_output(network_env)`) $\rightarrow$ `private_network_id` (where `network_env` defaults to `ctx.env` in Topology A, or `"non-prod"` for `staging`/`sandbox` in Topology B).
-  2. `stacks/postgres_analytics` (`get_postgres_analytics_stack_output("shared")`) $\rightarrow$ `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `dbt_schemas`, and `env_schemas[ctx.env]`.
+  2. `stacks/postgres_analytics` (`get_postgres_analytics_stack_output("shared")`) $\rightarrow$ `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, and `env_schemas[ctx.env]`.
 
 > [!IMPORTANT]
-> **Mandatory Scaleway S3 Per-Bucket Isolation Pattern (Single Project `DocumentIA`)**:
-> Because all environments and the Pulumi S3 state bucket coexist in a single Scaleway project (`DocumentIA`), attaching a project-wide `ObjectStorageFullAccess` / `ObjectStorageObjects*` `scaleway.iam.Policy` to `s3-app-documentia-<env>` would grant that environment access to **every bucket in the project** (including `documents-documentia-prod` and the Pulumi state bucket) unless blocked by an explicit `Deny` on every other bucket.
-> When implementing `stacks/data`, **strictly enforce both rules**:
-> 1. **Zero project-wide S3 `iam.Policy` on `s3-app-documentia-<env>`**: Create only `scaleway.iam.Application` + `scaleway.iam.ApiKey` (`default_project_id=DocumentIA`). With no project-level S3 policy, Scaleway enforces an **implicit `Deny`** on all other buckets in the project (including other envs and the Pulumi state bucket).
-> 2. **Bucket-scoped `scaleway.object.BucketPolicy`** on `documents-documentia-<env>`: Use Scaleway's native bucket policy format (`Version: "2023-04-17"`, bare bucket resource names `["<bucket_name>", "<bucket_name>/*"]`, and `Principal: {"SCW": ["application_id:<app_uuid>"]}`) to grant **only** `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:AbortMultipartUpload` to that environment's IAM application (while never adding a blanket `Deny` that would lock out human developers' `user_id`s or the CI admin key).
-> 3. **Defense-in-depth**: Never attach any `ObjectStorage*` IAM policy to `s3-app-documentia-<env>`, and optionally add an explicit `Effect: "Deny"` statement on the Pulumi state bucket targeting unauthorized `application_id`s.
+> **Mandatory Scaleway S3 Per-Bucket Isolation Pattern (`IAM Policy ∩ BucketPolicy`, Single Project `DocumentIA` & DINUM Org Governance)**:
+> All environments and the Pulumi S3 state bucket coexist in a single Scaleway project (`DocumentIA`). On Scaleway Object Storage (verified live), access authorization is evaluated as the **intersection of IAM Policy and BucketPolicy (`IAM Policy ∩ BucketPolicy`)**:
+> 1. **Zero `scaleway.iam.*` resources in Pulumi & minimal object-level IAM Policy**: Under DINUM organization governance, `s3-app-documentia-{staging,sandbox,prod}` and their API keys (`Preferred Project for Object Storage = DocumentIA`) are pre-created out-of-band by the DINUM organization administrator. Each IAM Application receives a **minimal object-level IAM Policy** on project `DocumentIA`: **`ObjectStorageObjectsRead`**, **`ObjectStorageObjectsWrite`**, **`ObjectStorageObjectsDelete`** (and **`ObjectStorageBucketsRead`** if required for `ListBucket`) — and **strictly NOT `ObjectStorageFullAccess`** (which would grant `PutBucketPolicy` / `DeleteBucketPolicy` / `CreateBucket` / `DeleteBucket`). All three identifiers (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored encrypted via `pulumi config set --secret` in `stacks/data/Pulumi.<env>.yaml`.
+> 2. **Cross-environment isolation via `scaleway.object.BucketAcl` (`acl="private"`) & `scaleway.object.BucketPolicy`** on `documents-documentia-<env>`: Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, bare bucket resource names `["<bucket_name>", "<bucket_name>/*"]`, `Principal: {"SCW": ["application_id:<app_uuid>"]}`, zero `Deny`) to grant **only** 5 S3 actions (`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`) exclusively to that environment's IAM Application. This isolates `staging` / `sandbox` / `prod` from one another and deliberately locks out bucket content reads even for operators in the Scaleway Console (PII protection), while operators retain break-glass policy management (`DeleteBucketPolicy` / `PutBucketPolicy`).
+> 3. **Follow-up hardening tracked before production go-live (`$PULUMI_STATE_BUCKET`)**: Attach an explicit **`Effect: "Deny"` `BucketPolicy`** on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s of `s3-app-documentia-{staging,sandbox,prod}` to prevent application identities from accessing Pulumi state without blocking human operators or CI.
+
+* **S3 SSE-ONE (`AES256`) Dynamic Provider & Ordering Invariant** (see [`docs/STACK_DATA.md` §2.1](./STACK_DATA.md#21-s3-per-bucket-isolation-iam-policy--bucketpolicy-dinum-governance)): Default bucket encryption is enforced via the 100% Python stdlib dynamic provider `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`) to work around the `aws-sdk-go-v2` CRC32 checksum `403 SignatureDoesNotMatch` bug affecting `scaleway.object.BucketServerSideEncryptionConfiguration` in `pulumiverse-scaleway@1.62.1`. Because applying `s3_bucket_policy` immediately restricts operator access to the bucket, it explicitly enforces `depends_on=[s3_bucket_acl, s3_bucket_sse]` so the private ACL and `AES256` encryption are always applied first.
 
 #### Intra-Stack Resource Dependency Graph (`stacks/data`)
 
 ```mermaid
 flowchart LR
     REF_NET[["StackReference: stacks/network (network_env)<br/>-> private_network_id"]]
-    REF_ANA[["StackReference: stacks/postgres_analytics (shared)<br/>-> analytics_db_private_host, env_schemas[env], dbt_schemas"]]
+    REF_ANA[["StackReference: stacks/postgres_analytics (shared)<br/>-> analytics_db_private_host, env_schemas[env]"]]
+    CFG_IAM[["Pulumi.&lt;env&gt;.yaml (Encrypted DINUM IAM Secrets)<br/>s3_iam_application_id, s3_access_key, s3_secret_key"]]
 
-    subgraph S3_BLOCK["1. Private S3, Policy-Less IAM App & Bucket Policy"]
-        BKT["scaleway.object.Bucket<br/>(documents-documentia-env, Lifecycle 7d)"]
-        IAM_APP["scaleway.iam.Application<br/>(s3-app-documentia-env — NO project-wide S3 Policy)"]
-        BKT & IAM_APP --> BKT_POL["scaleway.object.BucketPolicy<br/>(Allow ONLY application_id on this bucket; implicit Deny elsewhere)"]
-        IAM_APP --> IAM_KEY["scaleway.iam.ApiKey<br/>(default_project_id=DocumentIA)"]
+    subgraph S3_BLOCK["1. Private S3 & Bucket Policy (Zero scaleway.iam.*)"]
+        BKT["scaleway.object.Bucket<br/>(documents-documentia-env, Lifecycle 7d, protect=prod)"]
+        BKT_ACL["scaleway.object.BucketAcl<br/>(acl=private)"]
+        BKT_SSE["S3BucketServerSideEncryption<br/>(SSE-ONE / AES256)"]
+        BKT_POL["scaleway.object.BucketPolicy<br/>(IAM Policy ∩ BucketPolicy: Allow ONLY env application_id)"]
+        BKT --> BKT_ACL & BKT_SSE
+        BKT_ACL & BKT_SSE --> BKT_POL
+        CFG_IAM --> BKT_POL
     end
 
-    subgraph PG_BLOCK["2. Main PostgreSQL 16 (Private Only)"]
-        PG["scaleway.databases.Instance<br/>(pg-main-documentia-env)"]
+    subgraph PG_BLOCK["2. Main PostgreSQL 16 (Private Only, RGPD 7d)"]
+        PG["scaleway.databases.Instance<br/>(pg-main-documentia-env, enable_ipam=True, sbs_5k, docia_env_admin)"]
         PG --> PG_ACL["scaleway.databases.Acl<br/>(Empty public ACL)"]
-        PG --> PG_DB["scaleway.databases.Database<br/>(document_ia)"]
-        PG_DB --> PG_USR["scaleway.databases.User<br/>(docia_env_app)"]
+        PG --> PG_DB["scaleway.databases.Database<br/>(document_ia, protect=prod)"]
+        PG & PG_DB --> PG_USRS["2x databases.User + 2x databases.Privilege (all)<br/>(docia_env_api, docia_env_worker)"]
     end
 
-    subgraph REDIS_BLOCK["3. Managed Redis 7+ (Private Only)"]
-        REDIS["scaleway.redis.Cluster<br/>(redis-documentia-env, noeviction, TLS)"]
+    subgraph REDIS_BLOCK["3. Managed Redis 8.6.6 (Private Only, TLS, noeviction)"]
+        REDIS["scaleway.redis.Cluster<br/>(redis-documentia-env, v8.6.6, size=1 / 2 HA prod, protect=prod)"]
     end
 
     REF_NET --> PG & REDIS
-    BKT_POL & PG_ACL & REDIS & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data)"]]
-    IAM_KEY & PG_USR & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — encrypted)"]]
+    BKT_ACL & BKT_POL & PG_ACL & PG_USRS & REDIS & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
+    CFG_IAM & PG_USRS & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 8 encrypted keys)"]]
 ```
 
 #### Typed Output Contracts (`stacks/data/outputs.py`)
@@ -1538,12 +1543,12 @@ class DataStackOutput(TypedDict):
     s3_bucket_name: str
     s3_endpoint_url: str              # https://s3.fr-par.scw.cloud
     s3_region: str                    # fr-par
-    s3_iam_application_id: str
     pg_main_instance_id: str
     pg_main_private_host: str         # Private Network IP (172.16.x.x)
     pg_main_port: int                 # 5432
     pg_main_db_name: str              # document_ia
-    pg_main_db_user: str              # docia_<env>_app
+    pg_main_api_user: str             # docia_<env>_api
+    pg_main_worker_user: str          # docia_<env>_worker
     redis_cluster_id: str
     redis_private_host: str           # Private Network IP (172.16.x.x)
     redis_port: int                   # 6379
@@ -1556,9 +1561,11 @@ class DataStackOutput(TypedDict):
 
 
 class DataStackSecrets(TypedDict):    # Exported via pulumi.Output.secret(...) under stack_secrets
+    s3_iam_application_id: str        # DINUM IAM Application UUID (encrypted)
     s3_access_key: str
     s3_secret_key: str
-    pg_main_password: str
+    pg_main_api_password: str
+    pg_main_worker_password: str
     redis_username: str
     redis_password: str
     redis_ca_cert: str                # Scaleway Managed Redis TLS CA certificate (for apps + KEDA TriggerAuthentication)
@@ -1629,7 +1636,7 @@ class ClusterStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) u
   1. `stacks/base` (`env="shared"`) $\rightarrow$ `registry_endpoint`, `cockpit_loki_url`.
   2. `stacks/network` (`network_env`) $\rightarrow$ `stack_secrets.cockpit_loki_token`.
   3. `stacks/postgres_analytics` (`env="shared"`) $\rightarrow$ `stack_secrets.env_db_passwords[ctx.env]` and `stack_secrets.dbt_db_password`.
-  4. `stacks/data` (`ctx.env`) $\rightarrow$ `s3_bucket_name`, `pg_main_private_host`, `redis_private_host`, `analytics_db_*`, plus `stack_secrets` (`s3_access_key`, `s3_secret_key`, `pg_main_password`, `redis_username`, `redis_password`, `redis_ca_cert`).
+  4. `stacks/data` (`ctx.env`) $\rightarrow$ `s3_bucket_name`, `pg_main_private_host`, `pg_main_api_user`, `pg_main_worker_user`, `redis_private_host`, `analytics_db_*`, plus `stack_secrets` (`s3_access_key`, `s3_secret_key`, `pg_main_api_password`, `pg_main_worker_password`, `redis_username`, `redis_password`, `redis_ca_cert`).
   5. `stacks/cluster` (`cluster_env`) $\rightarrow$ `namespaces[ctx.env]`, `ingress_class_name`, `cert_manager_issuer_name`, plus `stack_secrets.kubeconfig`.
   6. **External App Secrets (`pulumi config set --secret`)**: Stored encrypted in `stacks/apps/Pulumi.<env>.yaml` (`OPENAI_API_KEY`, `PROCONNECT_CLIENT_SECRET`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`).
 
@@ -1723,6 +1730,7 @@ document-ia-infra/
 │   ├── ARCHITECTURE.md                  # This document (ADRs, target cloud topology & stack contracts)
 │   ├── STACK_ANALYTICS.md               # Layer 1B runbook (stacks/analytics + stacks/postgres_analytics, RBAC & smoke tests)
 │   ├── STACK_OBSERVABILITY.md           # Layer 1C runbook (stacks/observability, Grafana IAM, webhook AlertManager & Loki Ruler)
+│   ├── STACK_DATA.md                    # Layer 2 runbook (stacks/data: S3 7d + BucketPolicy, PG 16 Main, Redis 8.6.6 TLS & smoke tests)
 │   ├── SECURITY_AND_SECRETS.md          # Security model, isolation matrix & IAM guidelines
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # CI/CD security policy (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
@@ -1730,6 +1738,8 @@ document-ia-infra/
 │   ├── bootstrap.sh                     # Idempotent one-time initialization (state bucket + vault secret)
 │   ├── with_analytics_tunnel.sh         # Ephemeral SSH ControlSocket wrapper for stacks/postgres_analytics
 │   ├── dbAnalyticsConnection.sh         # Interactive local SSH tunnel helper (psql / IDE) to pg-analytics
+│   ├── dbMainConnection.sh              # Interactive local SSH tunnel helper (psql / IDE) to pg-main
+│   ├── redisConnection.sh               # Interactive local SSH TLS tunnel helper (redis-cli) to Managed Redis
 │   ├── mirror_metabase.sh               # Mirrors Metabase linux/amd64 OCI image via skopeo & pins @sha256 digest
 │   ├── check_vulnerability_policy.py    # Policy D7 validator & OSV Union-Find deduplication
 │   ├── verify_gitleaks_synthetic.sh     # Synthetic Gitleaks probes & .env.local.example check
@@ -1737,7 +1747,9 @@ document-ia-infra/
 │   └── gitleaks_pre_push.sh             # Outgoing commits Gitleaks scanner
 ├── lib/infra_lib/
 │   ├── config.py              # InfraContext, resource_name(), default_tags()
-│   └── stack_output.py        # Typed StackReference helpers for S3 self-managed backend
+│   ├── stack_output.py        # Typed StackReference helpers for S3 self-managed backend
+│   ├── cockpit_api.py         # Autonomous dynamic providers for Cockpit Alertmanager & Loki Ruler APIs
+│   └── s3_sse.py              # Autonomous SigV4 dynamic provider for S3 SSE-ONE / SSE-S3 (AES256)
 └── stacks/
     ├── test/                  # Initial validation stack (zero-cost by default)
     ├── base/                  # Layer 0 (shared): Shared VPC, Cockpit Log Source, Shared Registry
@@ -1745,7 +1757,7 @@ document-ia-infra/
     ├── analytics/             # Layer 1B-1 (shared, 0 SSH): pn-analytics-documentia-shared, Private PG 16 (enable_ipam=True, sbs_5k), VPC ACLs (IPv4 /32 + IPv6 DROP)
     ├── postgres_analytics/    # Layer 1B-2 (shared, SSH tunnel): SQL schemas (data_*, dbt_dev, dbt_prod), RBAC PG 16 (pulumi-postgresql), Metabase Serverless Container
     ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager (webhook, 0 email) & custom Loki alert rules
-    ├── data/                  # Layer 2 (per env): S3 (+ 7d Lifecycle + Bucket Policy), Main PG 16, Redis 7+, Secrets
+    ├── data/                  # Layer 2 (per env): S3 (+ 7d Lifecycle, SSE-S3 AES256 + Bucket Policy), Main PG 16, Redis 8.6.6 TLS
     ├── cluster/               # Layer 3 (per boundary): Kapsule Private Cluster (Cilium), Node Pools, Traefik + cert-manager, KEDA, Namespaces
     └── apps/                  # Layer 4 (per env): 7 v1.Secrets, NetPol, API, Worker + KEDA SO, Console/Evals, 3 CronJobs, Ingress (TLS)
 ```

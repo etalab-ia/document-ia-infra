@@ -1,0 +1,31 @@
+config:
+  data:network_env: "staging"
+  data:postgres_analytics_env: "shared"
+  data:s3_lifecycle_expiration_days: "7"
+  data:s3_abort_multipart_days: "1"
+  data:pg_engine: "PostgreSQL-16"
+  data:pg_node_type: "DB-DEV-S"
+  data:pg_is_ha_cluster: "false"
+  data:pg_volume_type: "sbs_5k"
+  data:pg_volume_size_in_gb: "20"
+  data:pg_encryption_at_rest: "true"
+  data:pg_backup_schedule_frequency: "24"
+  data:pg_backup_schedule_retention: "7"
+  data:redis_version: "8.6.6"
+  data:redis_node_type: "RED1-micro"
+  data:redis_cluster_size: "1"
+  data:redis_tls_enabled: "true"
+  data:redis_maxmemory_policy: "noeviction"
+  # Identifiants IAM S3 geres par l'organisation DINUM (zero ressource scaleway.iam.* dans Pulumi).
+  # Les 3 identifiants sont deja chiffres ci-dessous ; utiliser ces commandes pour les initialiser ou les renouveler (rotation) :
+  #   pulumi -C stacks/data config set --stack staging --secret data:s3_iam_application_id "<IAM_APPLICATION_UUID>"
+  #   pulumi -C stacks/data config set --stack staging --secret data:s3_access_key "<SCW_ACCESS_KEY>"
+  #   pulumi -C stacks/data config set --stack staging --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"
+
+  data:s3_access_key:
+    secure: v1:cJPWRnofWP8Ctq8j:UKdChTWq9+Z+YL9qS78TNdLDsG5sy3W74ZDbsTNnuohiUbsW
+  data:s3_secret_key:
+    secure: v1:86pbz//GqzMlks0R:GAw7WXBHXipT/ISRBcdJmO0hinYdj3R64Htii1/ITqsc+rxBGnINnS5hJ8ouFNqfe41AZA==
+  data:s3_iam_application_id:
+    secure: v1:ZCymD5WX0to1baom:MSwBU7sWNBQyloJweA78I2bP7yeXbPvuDnUlnOG3bpdoGNJU2wZ2QJiVIDuKU/+JUuuUYA==
+encryptionsalt: v1:QtVJmh9pKgQ=:v1:Iek62LkcSIYRuNwp:yvR38dAjg+9gSIdolu+4p2zc76c3uw==
