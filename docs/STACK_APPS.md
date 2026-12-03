@@ -15,7 +15,7 @@ It deploys the complete Document IA application runtime into the environment's i
 3. **Hardened Non-Root Workloads** (`stacks/apps/workloads.py`): UID/GID `10001:10001`, `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`:
    - **`document-ia-api`**: FastAPI (`:8000`, `api-system` pool, `1` replica at launch with `WEB_CONCURRENCY=1` and `AUTO_MIGRATE=true`, generous `startupProbe` + `/api/v1/health` probes, zero access to `pg-analytics`).
    - **`document-ia-worker`**: AI/OCR/LLM Redis Streams consumer (`workers` pool with `workload=worker:NoSchedule` toleration, `2Gi` request / `3Gi` limit, `terminationGracePeriodSeconds: 180` aligned with `WORKER_DRAIN_TIMEOUT_S=150.0` / `WORKER_SHUTDOWN_TIMEOUT_S=170.0`, `ignore_changes=["spec.replicas"]` for KEDA).
-   - **`document-ia-evals`**: Streamlit evaluation console (`:8501`, `api-system` pool, ProConnect OIDC, zero database access, toggleable via `apps:evals_enabled`).
+   - **`document-ia-evals`** (**`prod` only by default**): Streamlit evaluation console (`:8501`, `api-system` pool, ProConnect OIDC, zero database access). Enabled exclusively in `prod` (`apps:evals_enabled: "true"`) and disabled by default in `staging` and `sandbox` (`apps:evals_enabled: "false"` — zero pod, zero ProConnect secret required, zero `console.*` Ingress route).
 4. **KEDA Event-Driven Autoscaling** (`stacks/apps/keda.py`): `TriggerAuthentication` (`docia-keda-redis-auth` with TLS `ca`, `username`, `password`) and `ScaledObject` (`document-ia-worker-scaler` on `redis-streams`, `enableTLS: "true"`, `lagCount: "10"`, unified `EVENT_CONSUMER_GROUP`, HPA `scaleUp` `+1/120s` & `scaleDown` `300s` stabilization + `-1/300s`).
 5. **2 Native Kubernetes `CronJob`s** (`stacks/apps/cronjobs.py`):
    - **`remove-ppi`** (`0 3 * * *` `Etc/UTC`, lightweight `document-ia-remove-ppi` image, GDPR 7-day PII purge on `pg-main` only).
@@ -162,7 +162,7 @@ Run all `pulumi` commands from the root of **`document-ia-infra`** inside your `
   pulumi -C stacks/apps config set --stack <env> --secret apps:registry_pull_password
   ```
 
-#### 6. ProConnect OIDC Credentials (Required when `apps:evals_enabled = "true"`)
+#### 6. ProConnect OIDC Credentials (`prod` Only — Required when `apps:evals_enabled = "true"`)
 - **Used by**: `document-ia-evals` (`docia-evals-secret` + non-secret `PROCONNECT_CLIENT_ID`).
 - **Keys**:
   1. `apps:proconnect_client_id` *(non-secret)*: OIDC Client ID registered in ProConnect (`fca.integ01.dev-agentconnect.fr` for `staging`/`sandbox`, `auth.agentconnect.gouv.fr` for `prod`).
@@ -180,7 +180,7 @@ Run all `pulumi` commands from the root of **`document-ia-infra`** inside your `
   python3 -c 'import secrets; print(secrets.token_hex(32))' \
     | pulumi -C stacks/apps config set --stack <env> --secret apps:proconnect_cookie_secret
   ```
-- *Note*: If deploying before ProConnect registration is ready, set `apps:evals_enabled` to `"false"` temporarily; ProConnect credentials are then not required until `evals_enabled` is turned back on.
+- *Note*: Because `apps:evals_enabled` defaults to `"false"` in `staging` and `sandbox`, **ProConnect credentials are NOT required for non-prod deployments**. They are required only in `prod` (or if you explicitly enable `apps:evals_enabled="true"` in a non-prod environment to test an OIDC change).
 
 ### Summary Table of `stacks/apps/Pulumi.<env>.yaml` Secrets
 
@@ -192,9 +192,9 @@ Run all `pulumi` commands from the root of **`document-ia-infra`** inside your `
 | `apps:webhook_secret_encryption_key` | Yes | Always | Valid 44-char URL-safe Base64 Fernet key decoding to 32 bytes |
 | `apps:openai_api_key` | Yes | Always | Non-empty |
 | `apps:registry_pull_password` | Yes | Always | Non-empty (paired with `apps:registry_pull_username`, default `"nologin"`) |
-| `apps:proconnect_client_id` | No | `evals_enabled=true` | Non-empty |
-| `apps:proconnect_client_secret` | Yes | `evals_enabled=true` | Non-empty |
-| `apps:proconnect_cookie_secret` | Yes | `evals_enabled=true` | Non-empty, `>= 32` chars |
+| `apps:proconnect_client_id` | No | `prod` (`evals_enabled=true`) | Non-empty |
+| `apps:proconnect_client_secret` | Yes | `prod` (`evals_enabled=true`) | Non-empty |
+| `apps:proconnect_cookie_secret` | Yes | `prod` (`evals_enabled=true`) | Non-empty, `>= 32` chars |
 
 ---
 
@@ -256,6 +256,7 @@ flowchart LR
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
 | `apps:app_image_version` | `v1.0.0` | `v1.0.0` | `v1.0.0` |
+| `apps:evals_enabled` (Console `document-ia-evals`) | **`false`** *(disabled)* | **`false`** *(disabled)* | **`true`** *(prod only)* |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
 | `apps:api_replicas` / `web_concurrency` | `1` / `1` | `1` / `1` | **`1`** *(launch constraint §4.6)* / `1` |
 | `apps:rate_limit_requests_per_minute` / `_day` | `100` / `1000` | `100` / `1000` | `300` / `5000` |
@@ -277,7 +278,7 @@ class AppsStackOutput(TypedDict):
     cluster_boundary: str    # e.g. "staging" (Topology A) or "non-prod" (Topology B)
     namespace: str           # e.g. "docia-staging"
     api_url: str             # https://api.<env>.<base_domain> (prod: https://api.<base_domain>)
-    console_url: str         # https://console.<env>.<base_domain> ("" if evals_enabled=False)
+    console_url: str         # https://console.<base_domain> in prod ("" in staging/sandbox where evals_enabled=False)
 ```
 
 ---
@@ -324,9 +325,10 @@ scripts/kubeconfig.sh staging
 kubectl -n docia-staging get certificate,ingress,pods,networkpolicy,scaledobject,cronjob
 kubectl -n docia-staging describe scaledobject document-ia-worker-scaler
 
-# 3. API health & Console redirect
+# 3. API health (and Console ProConnect redirect in prod where evals_enabled=true)
 curl -fsS https://api.staging.<domain>/api/v1/health
-curl -sI https://console.staging.<domain>
+# In prod only:
+# curl -sI https://console.<domain>
 
 # 4. Manual CronJob smoke tests
 kubectl -n docia-staging create job --from=cronjob/remove-ppi smoke-remove-ppi
