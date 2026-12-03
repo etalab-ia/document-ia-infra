@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import re
+import secrets
 from dataclasses import dataclass, field
 from typing import TypeIs
 from urllib.parse import urlparse
@@ -47,14 +48,17 @@ DEFAULT_PPI_BATCH_SIZE = 1000
 DEFAULT_ANALYTICS_EVENT_BATCH_SIZE = 2000
 
 MIN_PEPPER_LENGTH = 32
+MIN_COOKIE_SECRET_LENGTH = 32
 MIN_KEDA_POLLING_INTERVAL = 5
 MIN_PPI_RETENTION_DAYS = 1
 MAX_PPI_RETENTION_DAYS = 7
 FERNET_KEY_LENGTH = 44
 FERNET_KEY_RAW_BYTES = 32
 
+# "disable" est intentionnellement exclu : laisser None pour la négociation TLS par défaut
+# d'asyncpg, ou choisir un mode SSL explicite ci-dessous.
 ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset(
-    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+    {"allow", "prefer", "require", "verify-ca", "verify-full"}
 )
 
 _DISALLOWED_PEPPER_VALUES: frozenset[str] = frozenset(
@@ -70,7 +74,7 @@ _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
 )
 
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
-_ENV_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,20}$")
+_ENV_SLUG_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,19}[a-z0-9])?$")
 _OCI_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _OCI_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _OCI_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?(?:/[a-z0-9._-]+)*$")
@@ -373,6 +377,17 @@ def validate_non_empty_secret(value: object, field_name: str) -> str:
     return value.strip()
 
 
+def validate_min_length_secret(value: object, field_name: str, min_length: int) -> str:
+    """Valide qu'un secret respecte une longueur minimale sans jamais l'exposer."""
+    stripped = validate_non_empty_secret(value, field_name)
+    if len(stripped) < min_length:
+        raise ValueError(
+            f"{field_name} invalide : longueur minimale de {min_length} caractères "
+            "requise (valeur masquée)."
+        )
+    return stripped
+
+
 def validate_pepper_secret(value: object, field_name: str) -> str:
     """Valide un pepper HMAC (`>= 32` caractères, valeurs par défaut interdites, sans écho)."""
     if not isinstance(value, str) or not value.strip():
@@ -392,6 +407,15 @@ def validate_pepper_secret(value: object, field_name: str) -> str:
             "requise (valeur masquée)."
         )
     return stripped
+
+
+def validate_distinct_peppers(pepper_hash: str, pepper_chk: str) -> None:
+    """Impose la séparation de domaine cryptographique entre hash et chk (sans écho)."""
+    if secrets.compare_digest(pepper_hash, pepper_chk):
+        raise ValueError(
+            "api_key_pepper_hash et api_key_pepper_chk doivent être strictement distincts "
+            "(valeur masquée)."
+        )
 
 
 def validate_fernet_key(value: object, field_name: str = "webhook_secret_encryption_key") -> str:
@@ -515,12 +539,17 @@ def _validate_fqdn(value: str, field_name: str) -> str:
     return cleaned
 
 
-def _validate_https_url(value: str, field_name: str) -> str:
-    """Valide une URL HTTPS publique (rejette HTTP, localhost et IPs privées)."""
+def validate_https_url(value: object, field_name: str) -> str:
+    """Valide une URL HTTPS publique (rejette HTTP, credentials embarqués et IPs non globales)."""
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} invalide : URL HTTPS non vide requise (reçu : {value!r}).")
+        raise ValueError(f"{field_name} invalide : URL HTTPS non vide requise.")
     cleaned = value.strip()
     parsed = urlparse(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"{field_name} invalide : les identifiants embarqués dans l'URL sont interdits "
+            "(valeur masquée)."
+        )
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError(
             f"{field_name} invalide : URL en 'https://' avec hôte valide requise ({value!r})."
@@ -535,9 +564,9 @@ def _validate_https_url(value: str, field_name: str) -> str:
     except ValueError:
         _validate_fqdn(host, field_name)
     else:
-        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+        if not ip_obj.is_global:
             raise ValueError(
-                f"{field_name} invalide : adresse IP privée/locale interdite ({host!r})."
+                f"{field_name} invalide : adresse IP non publique/globale interdite ({host!r})."
             )
     return cleaned
 
@@ -569,21 +598,24 @@ def _validate_image_override(image: str, field_name: str) -> str:
         raise ValueError(f"{field_name} invalide : espaces interdits dans {image!r}.")
 
     if "@" in cleaned:
-        repo_part, digest_part = cleaned.split("@", 1)
-        if not repo_part or not _OCI_DIGEST_RE.fullmatch(digest_part):
+        repo_and_opt_tag, digest_part = cleaned.split("@", 1)
+        if not repo_and_opt_tag or not _OCI_DIGEST_RE.fullmatch(digest_part):
             raise ValueError(
                 f"{field_name} invalide : digest OCI attendu au format '@sha256:<64 hex>' "
                 f"(reçu : {image!r})."
             )
-        # Si le repo porte aussi un tag avant '@', rejeter ':latest'.
-        last_slash = repo_part.rfind("/")
-        tail = repo_part[last_slash + 1 :]
+        last_slash = repo_and_opt_tag.rfind("/")
+        tail = repo_and_opt_tag[last_slash + 1 :]
         if ":" in tail:
-            _, tag = tail.rsplit(":", 1)
-            if tag.lower() == "latest":
+            repo_part, tag = repo_and_opt_tag.rsplit(":", 1)
+            if tag.lower() == "latest" or not _OCI_TAG_RE.fullmatch(tag):
                 raise ValueError(
-                    f"{field_name} invalide : le tag ':latest' est strictement interdit."
+                    f"{field_name} invalide : tag OCI invalide ou ':latest' interdit ({image!r})."
                 )
+        else:
+            repo_part = repo_and_opt_tag
+        if not repo_part or not _OCI_REPO_RE.fullmatch(repo_part):
+            raise ValueError(f"{field_name} invalide : nom de dépôt OCI invalide ({image!r}).")
         return cleaned
 
     last_slash = cleaned.rfind("/")
@@ -652,7 +684,7 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     if not _ENV_SLUG_RE.fullmatch(ctx.env):
         raise ValueError(
             f"Nom d'environnement invalide pour `stacks/apps` : {ctx.env!r} "
-            "(attendu : slug minuscule ^[a-z][a-z0-9_-]{0,20}$)."
+            "(attendu : slug DNS-1123 minuscule ^[a-z](?:[a-z0-9-]{0,19}[a-z0-9])?$)."
         )
 
     for slug_field, slug_val, allow_shared in (
@@ -756,7 +788,7 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             f"worker_db_max_connections invalide : {cfg.worker_db_max_connections!r} "
             "(attendu entier >= 1)."
         )
-    _validate_https_url(cfg.openai_base_url, "openai_base_url")
+    validate_https_url(cfg.openai_base_url, "openai_base_url")
 
     min_keda_replicas = DEFAULT_KEDA_MIN_REPLICAS_PROD if ctx.is_prod else 1
     if not _is_strict_int(cfg.keda_min_replicas) or cfg.keda_min_replicas < min_keda_replicas:
@@ -802,7 +834,7 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             raise ValueError(
                 "proconnect_client_id est requis (non vide) lorsque evals_enabled=True."
             )
-        _validate_https_url(cfg.proconnect_metadata_url, "proconnect_metadata_url")
+        validate_https_url(cfg.proconnect_metadata_url, "proconnect_metadata_url")
         if (
             not isinstance(cfg.proconnect_scopes, str)
             or "openid" not in cfg.proconnect_scopes.split()
@@ -824,10 +856,16 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     # sont validés via `.apply(...)` dans `build_apps_stack` pendant preview/up).
     if isinstance(cfg.openai_api_key, str):
         validate_non_empty_secret(cfg.openai_api_key, "openai_api_key")
+    validated_pepper_hash: str | None = None
+    validated_pepper_chk: str | None = None
     if isinstance(cfg.api_key_pepper_hash, str):
-        validate_pepper_secret(cfg.api_key_pepper_hash, "api_key_pepper_hash")
+        validated_pepper_hash = validate_pepper_secret(
+            cfg.api_key_pepper_hash, "api_key_pepper_hash"
+        )
     if isinstance(cfg.api_key_pepper_chk, str):
-        validate_pepper_secret(cfg.api_key_pepper_chk, "api_key_pepper_chk")
+        validated_pepper_chk = validate_pepper_secret(cfg.api_key_pepper_chk, "api_key_pepper_chk")
+    if validated_pepper_hash is not None and validated_pepper_chk is not None:
+        validate_distinct_peppers(validated_pepper_hash, validated_pepper_chk)
     if isinstance(cfg.webhook_secret_encryption_key, str):
         validate_fernet_key(cfg.webhook_secret_encryption_key, "webhook_secret_encryption_key")
     if isinstance(cfg.document_ia_api_key, str):
@@ -838,6 +876,10 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
         if isinstance(cfg.proconnect_client_secret, str):
             validate_non_empty_secret(cfg.proconnect_client_secret, "proconnect_client_secret")
         if isinstance(cfg.proconnect_cookie_secret, str):
-            validate_non_empty_secret(cfg.proconnect_cookie_secret, "proconnect_cookie_secret")
+            validate_min_length_secret(
+                cfg.proconnect_cookie_secret,
+                "proconnect_cookie_secret",
+                MIN_COOKIE_SECRET_LENGTH,
+            )
 
     return api_hostname, console_hostname

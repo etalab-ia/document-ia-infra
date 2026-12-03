@@ -24,6 +24,7 @@ class NetworkPoliciesBundle:
 
     default_deny_all: k8s.networking.v1.NetworkPolicy
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
+    cert_manager_http01: k8s.networking.v1.NetworkPolicy | None
     api: k8s.networking.v1.NetworkPolicy
     worker: k8s.networking.v1.NetworkPolicy
     evals: k8s.networking.v1.NetworkPolicy | None
@@ -39,6 +40,8 @@ class NetworkPoliciesBundle:
             self.cron_ppi,
             self.cron_analytics,
         ]
+        if self.cert_manager_http01 is not None:
+            policies.append(self.cert_manager_http01)
         if self.evals is not None:
             policies.append(self.evals)
         return policies
@@ -77,13 +80,16 @@ def _private_host_egress_rule(
 
 
 def _traefik_ingress_rule(target_port: int) -> k8s.networking.v1.NetworkPolicyIngressRuleArgs:
-    """Autorise le trafic entrant depuis le namespace `traefik` vers `target_port`."""
+    """Autorise le trafic entrant uniquement depuis les pods Traefik vers `target_port`."""
     return k8s.networking.v1.NetworkPolicyIngressRuleArgs(
         from_=[
             k8s.networking.v1.NetworkPolicyPeerArgs(
                 namespace_selector=k8s.meta.v1.LabelSelectorArgs(
                     match_labels={"kubernetes.io/metadata.name": "traefik"}
-                )
+                ),
+                pod_selector=k8s.meta.v1.LabelSelectorArgs(
+                    match_labels={"app.kubernetes.io/name": "traefik"}
+                ),
             )
         ],
         ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=target_port)],
@@ -101,9 +107,10 @@ def create_network_policies(
     analytics_db_host: pulumi.Output[str],
     analytics_db_port: pulumi.Output[int],
     evals_enabled: bool,
+    ingress_enabled: bool,
     k8s_provider: k8s.Provider,
 ) -> NetworkPoliciesBundle:
-    """Provisionne Default-Deny + CoreDNS + politiques par rôle (sans `dbt-transform`, #28)."""
+    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01 et politiques par rôle."""
     opts = pulumi.ResourceOptions(provider=k8s_provider)
 
     # 1. Default-Deny global (Ingress + Egress sur tous les pods du namespace)
@@ -154,7 +161,27 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 3. API : Ingress Traefik (+ evals interne si activé) :8000 ; Egress PG Main + Redis + :443
+    # 3. Autorisation du solver ACME HTTP-01 de cert-manager (:8089 depuis Traefik uniquement)
+    cert_manager_http01_policy: k8s.networking.v1.NetworkPolicy | None = None
+    if ingress_enabled:
+        cert_manager_http01_policy = k8s.networking.v1.NetworkPolicy(
+            ctx.resource_name("netpol", "cert-manager-http01"),
+            metadata=k8s.meta.v1.ObjectMetaArgs(
+                name="allow-cert-manager-http01-solver",
+                namespace=namespace,
+                labels=ctx.k8s_labels("netpol-cert-manager-http01"),
+            ),
+            spec=k8s.networking.v1.NetworkPolicySpecArgs(
+                pod_selector=k8s.meta.v1.LabelSelectorArgs(
+                    match_labels={"acme.cert-manager.io/http01-solver": "true"}
+                ),
+                policy_types=["Ingress"],
+                ingress=[_traefik_ingress_rule(8089)],
+            ),
+            opts=opts,
+        )
+
+    # 4. API : Ingress Traefik (+ evals interne si activé) :8000 ; Egress PG Main + Redis + :443
     api_ingress_rules: list[k8s.networking.v1.NetworkPolicyIngressRuleArgs] = [
         _traefik_ingress_rule(8000),
     ]
@@ -194,7 +221,7 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 4. Worker : 0 Ingress ; Egress PG Main + Redis + :443 public (anti-SSRF)
+    # 5. Worker : 0 Ingress ; Egress PG Main + Redis + :443 public (anti-SSRF)
     worker_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "worker"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -217,7 +244,7 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 5. Evals (conditionnel) : Ingress Traefik :8501 ; Egress API :8000 + :443 public (0 DB)
+    # 6. Evals (conditionnel) : Ingress Traefik :8501 ; Egress API :8000 + :443 public (0 DB)
     evals_policy: k8s.networking.v1.NetworkPolicy | None = None
     if evals_enabled:
         evals_policy = k8s.networking.v1.NetworkPolicy(
@@ -250,7 +277,7 @@ def create_network_policies(
             opts=opts,
         )
 
-    # 6. CronJob remove-ppi : 0 Ingress ; Egress PG Main + :443 public (Loki)
+    # 7. CronJob remove-ppi : 0 Ingress ; Egress PG Main + :443 public (Loki)
     cron_ppi_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-ppi"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -272,7 +299,7 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 7. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics + :443 public
+    # 8. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics + :443 public
     #    SEUL workload autorisé à joindre `pg-analytics` (/32:5432).
     cron_analytics_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-analytics"),
@@ -299,6 +326,7 @@ def create_network_policies(
     return NetworkPoliciesBundle(
         default_deny_all=default_deny_all,
         allow_coredns_egress=allow_coredns_egress,
+        cert_manager_http01=cert_manager_http01_policy,
         api=api_policy,
         worker=worker_policy,
         evals=evals_policy,
