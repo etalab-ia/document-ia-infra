@@ -34,8 +34,8 @@ _EXPECTED_PG_VERSION = "16.0.0"
 _WORKER_TABLE_PRIVILEGES: tuple[str, ...] = ("SELECT", "INSERT", "UPDATE", "DELETE")
 _WORKER_SEQUENCE_PRIVILEGES: tuple[str, ...] = ("USAGE", "SELECT", "UPDATE")
 
-_ENV_SLUG_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,19}[a-z0-9])?$")
-_SQL_SCHEMA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+_ENV_SLUG_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,17}[a-z0-9])?$")
+_SQL_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 
 _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("10.0.0.0/8"),
@@ -57,6 +57,7 @@ class PostgresMainStackResources(TypedDict):
     """Ressources Pulumi et contrat exporté par `build_postgres_main_stack`."""
 
     pg_provider: postgresql.Provider
+    grant_schema: postgresql.Grant | None
     default_privileges_tables: postgresql.DefaultPrivileges
     default_privileges_sequences: postgresql.DefaultPrivileges
     grant_tables: postgresql.Grant
@@ -85,11 +86,11 @@ def validate_postgres_main_config(
     if not _ENV_SLUG_RE.fullmatch(ctx.env):
         raise ValueError(
             f"Nom d'environnement invalide pour `postgres_main` : {ctx.env!r} "
-            "(attendu : slug minuscule [a-z][a-z0-9-]*, 1 à 21 caractères, "
+            "(attendu : slug minuscule [a-z][a-z0-9-]*, 1 à 19 caractères, "
             "ne terminant pas par '-')."
         )
 
-    if not _SQL_SCHEMA_IDENT_RE.fullmatch(cfg.schema_name):
+    if not _SQL_IDENT_RE.fullmatch(cfg.schema_name):
         raise ValueError(
             f"Nom de schéma SQL invalide pour `postgres_main` : {cfg.schema_name!r} "
             "(attendu : identifiant minuscule sûr ^[a-z][a-z0-9_]{0,62}$)."
@@ -108,7 +109,31 @@ def _resolve_required_str(
     if not isinstance(value, str) or not value.strip():
         detail = f"type={type(value).__name__}" if redact_value else f"reçu : {value!r}"
         raise ValueError(f"Champ {key!r} absent ou vide dans {source_name} ({detail}).")
-    return value.strip()
+    return value if redact_value else value.strip()
+
+
+def _resolve_required_sql_ident(
+    mapping: Mapping[str, object],
+    key: str,
+    source_name: str,
+) -> str:
+    """Résout et valide un identifiant SQL PostgreSQL sûr depuis un output amont."""
+    value = _resolve_required_str(mapping, key, source_name)
+    if not _SQL_IDENT_RE.fullmatch(value):
+        raise ValueError(
+            f"Identifiant SQL invalide pour {key!r} dans {source_name} (reçu : {value!r}, "
+            "attendu : ^[a-z][a-z0-9_]{0,62}$)."
+        )
+    return value
+
+
+def _ensure_distinct_roles(api_role: str, worker_role: str) -> str:
+    """Garantit que les rôles API (owner) et Worker (grantee) sont distincts."""
+    if api_role == worker_role:
+        raise ValueError(
+            f"pg_main_api_user et pg_main_worker_user doivent être distincts (reçu : {api_role!r})."
+        )
+    return worker_role
 
 
 def _resolve_required_private_ipv4(
@@ -178,14 +203,18 @@ def build_postgres_main_stack(
         lambda out: _resolve_required_port(out, "pg_main_port", "DataStackOutput")
     )
     pg_main_db_name = data_output.apply(
-        lambda out: _resolve_required_str(out, "pg_main_db_name", "DataStackOutput")
+        lambda out: _resolve_required_sql_ident(out, "pg_main_db_name", "DataStackOutput")
     )
     pg_main_api_user = data_output.apply(
-        lambda out: _resolve_required_str(out, "pg_main_api_user", "DataStackOutput")
+        lambda out: _resolve_required_sql_ident(out, "pg_main_api_user", "DataStackOutput")
     )
     pg_main_worker_user = data_output.apply(
-        lambda out: _resolve_required_str(out, "pg_main_worker_user", "DataStackOutput")
+        lambda out: _resolve_required_sql_ident(out, "pg_main_worker_user", "DataStackOutput")
     )
+    validated_worker_user = pulumi.Output.all(
+        pg_main_api_user,
+        pg_main_worker_user,
+    ).apply(lambda values: _ensure_distinct_roles(values[0], values[1]))
     pg_main_api_password = data_secrets.apply(
         lambda sec: _resolve_required_str(
             sec,
@@ -219,8 +248,23 @@ def build_postgres_main_stack(
         sslmode="require",
         superuser=False,
         expected_version=_EXPECTED_PG_VERSION,
+        max_connections=1,
     )
-    pg_opts = pulumi.ResourceOptions(provider=pg_provider)
+
+    # 0. (Optionnel) Pour un schéma personnalisé (!= public), accorder USAGE sur le schéma.
+    # Ne PAS exécuter sur "public" : docia_<env>_api ne possède pas `public` sur Scaleway RDB
+    # et PUBLIC dispose déjà de USAGE par défaut sur PostgreSQL 16.
+    grant_schema: postgresql.Grant | None = None
+    if cfg.schema_name != _DEFAULT_SCHEMA_NAME:
+        grant_schema = postgresql.Grant(
+            ctx.resource_name("pg-grant-worker-schema"),
+            database=validated_db_name,
+            schema=cfg.schema_name,
+            role=validated_worker_user,
+            object_type="schema",
+            privileges=["USAGE"],
+            opts=pulumi.ResourceOptions(provider=pg_provider),
+        )
 
     # 1. Privilèges par défaut sur les futures tables créées par docia_<env>_api (Alembic)
     default_privileges_tables = postgresql.DefaultPrivileges(
@@ -228,10 +272,14 @@ def build_postgres_main_stack(
         database=validated_db_name,
         schema=cfg.schema_name,
         owner=pg_main_api_user,
-        role=pg_main_worker_user,
+        role=validated_worker_user,
         object_type="table",
         privileges=list(_WORKER_TABLE_PRIVILEGES),
-        opts=pg_opts,
+        opts=(
+            pulumi.ResourceOptions(provider=pg_provider, depends_on=[grant_schema])
+            if grant_schema is not None
+            else pulumi.ResourceOptions(provider=pg_provider)
+        ),
     )
 
     # 2. Privilèges par défaut sur les futures séquences créées par docia_<env>_api (Alembic)
@@ -240,10 +288,13 @@ def build_postgres_main_stack(
         database=validated_db_name,
         schema=cfg.schema_name,
         owner=pg_main_api_user,
-        role=pg_main_worker_user,
+        role=validated_worker_user,
         object_type="sequence",
         privileges=list(_WORKER_SEQUENCE_PRIVILEGES),
-        opts=pg_opts,
+        opts=pulumi.ResourceOptions(
+            provider=pg_provider,
+            depends_on=[default_privileges_tables],
+        ),
     )
 
     # 3. Privilèges sur les tables déjà existantes dans le schéma cible
@@ -251,10 +302,13 @@ def build_postgres_main_stack(
         ctx.resource_name("pg-grant-worker-tables"),
         database=validated_db_name,
         schema=cfg.schema_name,
-        role=pg_main_worker_user,
+        role=validated_worker_user,
         object_type="table",
         privileges=list(_WORKER_TABLE_PRIVILEGES),
-        opts=pg_opts,
+        opts=pulumi.ResourceOptions(
+            provider=pg_provider,
+            depends_on=[default_privileges_sequences],
+        ),
     )
 
     # 4. Privilèges sur les séquences déjà existantes dans le schéma cible
@@ -262,10 +316,13 @@ def build_postgres_main_stack(
         ctx.resource_name("pg-grant-worker-sequences"),
         database=validated_db_name,
         schema=cfg.schema_name,
-        role=pg_main_worker_user,
+        role=validated_worker_user,
         object_type="sequence",
         privileges=list(_WORKER_SEQUENCE_PRIVILEGES),
-        opts=pg_opts,
+        opts=pulumi.ResourceOptions(
+            provider=pg_provider,
+            depends_on=[grant_tables],
+        ),
     )
 
     stack_data: dict[str, Any] = {
@@ -273,7 +330,7 @@ def build_postgres_main_stack(
         "database_name": validated_db_name,
         "schema_name": cfg.schema_name,
         "api_role": pg_main_api_user,
-        "worker_role": pg_main_worker_user,
+        "worker_role": validated_worker_user,
     }
     if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
         raise RuntimeError(
@@ -285,6 +342,7 @@ def build_postgres_main_stack(
 
     return {
         "pg_provider": pg_provider,
+        "grant_schema": grant_schema,
         "default_privileges_tables": default_privileges_tables,
         "default_privileges_sequences": default_privileges_sequences,
         "grant_tables": grant_tables,

@@ -32,7 +32,7 @@ if [ "$STACK_ENV" = "shared" ]; then
   exit 1
 fi
 
-if ! [[ "$STACK_ENV" =~ ^[a-z]([a-z0-9-]{0,19}[a-z0-9])?$ ]]; then
+if ! [[ "$STACK_ENV" =~ ^[a-z]([a-z0-9-]{0,17}[a-z0-9])?$ ]]; then
   echo "❌ Nom d'environnement invalide : '$STACK_ENV'." >&2
   exit 1
 fi
@@ -62,13 +62,15 @@ run_pulumi() {
   esac
 }
 
+require_bins pulumi
+
 if [ "${MAIN_DB_DIRECT_CONNECT:-0}" = "1" ]; then
   echo "--> Connexion directe activée (MAIN_DB_DIRECT_CONNECT=1, sans tunnel SSH)"
   run_pulumi
   exit 0
 fi
 
-require_bins ssh jq pulumi
+require_bins ssh jq
 
 BASTION_PORT="${MAIN_DB_BASTION_PORT:-61000}"
 LOCAL_PORT="${MAIN_DB_TUNNEL_PORT:-15433}"
@@ -138,9 +140,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ -n "${MAIN_DB_SSH_KNOWN_HOSTS_FILE:-}" ]; then
-  ANALYTICS_SSH_KNOWN_HOSTS_FILE="$MAIN_DB_SSH_KNOWN_HOSTS_FILE"
-fi
+ANALYTICS_SSH_KNOWN_HOSTS_FILE="${MAIN_DB_SSH_KNOWN_HOSTS_FILE:-}"
 prepare_known_hosts_file "$SOCK_DIR"
 
 echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"

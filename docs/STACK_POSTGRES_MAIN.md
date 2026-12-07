@@ -17,20 +17,20 @@ This document specifies the architecture, PostgreSQL 16 RBAC design, SSH Bastion
 flowchart LR
     DATA[["StackReference: stacks/data (&lt;env&gt;)<br/>pg_main_private_host, pg_main_port, pg_main_db_name,<br/>pg_main_api_user, pg_main_worker_user<br/>secret: pg_main_api_password"]]
     TUN["scripts/with_main_db_tunnel.sh<br/>SSH ControlSocket via Bastion<br/>127.0.0.1:15433 -> pg_main_private_host:5432<br/>(or MAIN_DB_DIRECT_CONNECT=1 in-VPC)"]
-    PROV["postgresql.Provider<br/>user=docia_&lt;env&gt;_api · sslmode=require<br/>superuser=False · PG 16"]
+    PROV["postgresql.Provider<br/>user=docia_&lt;env&gt;_api · sslmode=require<br/>superuser=False · max_connections=1 · PG 16"]
 
-    subgraph RBAC["Declarative SQL RBAC on schema 'public'"]
+    subgraph RBAC["Declarative SQL RBAC (serialized via depends_on)"]
         DP_T["DefaultPrivileges (tables)<br/>owner=api -> worker: SELECT, INSERT, UPDATE, DELETE"]
         DP_S["DefaultPrivileges (sequences)<br/>owner=api -> worker: USAGE, SELECT, UPDATE"]
         GR_T["Grant (existing tables)<br/>worker: SELECT, INSERT, UPDATE, DELETE"]
         GR_S["Grant (existing sequences)<br/>worker: USAGE, SELECT, UPDATE"]
+        DP_T --> DP_S --> GR_T --> GR_S
     end
 
     OUT[["Export stack_data: PostgresMainStackOutput<br/>(env, database_name, schema_name, api_role, worker_role)"]]
 
-    DATA --> TUN --> PROV
-    PROV --> DP_T & DP_S & GR_T & GR_S
-    DP_T & DP_S & GR_T & GR_S --> OUT
+    DATA --> TUN --> PROV --> DP_T
+    GR_S --> OUT
 ```
 
 ### Deployment Order (Updated Stack DAG)
@@ -46,18 +46,23 @@ flowchart LR
 
 > [!NOTE]
 > `stacks/postgres_main` can be executed **before** `stacks/apps` (so `DefaultPrivileges` are already active before the very first Alembic migration runs) **and** is safely re-runnable **after** `stacks/apps` (so `postgresql.Grant` also covers any pre-existing tables created earlier).
+>
+> **Initial benign diff before the first Alembic migration:** If `stacks/postgres_main` is deployed when `0` tables exist in `public`, subsequent `make refresh` / `make preview` runs may report a benign diff on `postgresql.Grant` (`[] -> [SELECT, INSERT, UPDATE, DELETE]`) until the first table is created (native `terraform-provider-postgresql` behavior when scanning an empty schema). Once Alembic creates the first tables, the stack converges permanently to `0` diff.
 
 ---
 
 ## 2. Security Invariants & Plan-Time Guardrails
 
-- **Connects as table owner (`docia_<env>_api`)**: Uses `DataStackSecrets.pg_main_api_password` over `sslmode="require"` with `superuser=False`, directly owning Alembic objects without needing `SUPERUSER` or `GrantRole`.
+- **Connects as table owner (`docia_<env>_api`)**: Uses `DataStackSecrets.pg_main_api_password` over `sslmode="require"` with `superuser=False` and `max_connections=1`, directly owning Alembic objects without needing `SUPERUSER` or `GrantRole`.
+- **Serialized DDL execution**: All SQL resources are chained sequentially via `depends_on` (`[grant_schema ->] default_privileges_tables -> default_privileges_sequences -> grant_tables -> grant_sequences`) on a single-connection provider (`max_connections=1`), eliminating PostgreSQL 16 `pq: tuple concurrently updated` catalog contention (`pg_default_acl` / `pg_class`).
 - **Fail-closed validation**:
-  - Rejects `env == "shared"` and non-DNS-1123 slugs.
-  - Validates `schema_name` as a safe SQL identifier (`^[a-z][a-z0-9_]{0,62}$`, default `"public"`).
-  - Validates `pg_main_private_host` (strict RFC 1918 IPv4), `pg_main_port` (`1..65535`, accepting Protobuf integral `float` from `StackReference`), and non-empty masked `pg_main_api_password`.
-- **Least-privilege worker grants**: Grants strictly DML (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on tables and `USAGE`, `SELECT`, `UPDATE` on sequences — zero DDL (`CREATE`, `DROP`, `TRUNCATE`, `ALTER`).
-- **Hardened SSH tunnel (`scripts/with_main_db_tunnel.sh`)**: Identical security model to `scripts/with_analytics_tunnel.sh` (`umask 077`, `chmod 700` ControlSocket dir, `trap EXIT INT TERM`, isolated `known_hosts` and `.ssh/id_ed25519_docia_bastion`, RFC 1918 validation). Supports `MAIN_DB_DIRECT_CONNECT=1` for private in-VPC CI runners.
+  - Rejects `env == "shared"` and invalid DNS-1123 slugs (max 19 characters so all resource names stay `<= 63` characters).
+  - Validates `schema_name`, `pg_main_db_name`, `pg_main_api_user`, and `pg_main_worker_user` as safe SQL identifiers (`^[a-z][a-z0-9_]{0,62}$`), and enforces `pg_main_api_user != pg_main_worker_user`.
+  - Validates `pg_main_private_host` (strict RFC 1918 IPv4), `pg_main_port` (`1..65535`, accepting Protobuf integral `float` from `StackReference`), and non-empty masked `pg_main_api_password` (preserving exact whitespace without `.strip()`).
+- **Least-privilege worker grants & custom schema `USAGE`**:
+  - Grants strictly DML (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on tables and `USAGE`, `SELECT`, `UPDATE` on sequences — zero DDL (`CREATE`, `DROP`, `TRUNCATE`, `ALTER`).
+  - When a custom schema (`postgres_main:schema_name != "public"`) is configured, the stack also creates a `postgresql.Grant(object_type="schema", privileges=["USAGE"])` for `docia_<env>_worker` at the head of the `depends_on` chain (since PostgreSQL 16 does not grant `USAGE` to `PUBLIC` on custom schemas). For `"public"`, this schema-level grant is intentionally **not** created because `docia_<env>_api` does not own `public` on Scaleway Managed RDB and `PUBLIC` already has `USAGE` by default.
+- **Hardened SSH tunnel (`scripts/with_main_db_tunnel.sh`)**: Identical security model to `scripts/with_analytics_tunnel.sh` (`umask 077`, `chmod 700` ControlSocket dir, `trap EXIT INT TERM`, isolated `known_hosts` strictly decoupled from `ANALYTICS_SSH_KNOWN_HOSTS_FILE`, `.ssh/id_ed25519_docia_bastion`, RFC 1918 validation). Supports `MAIN_DB_DIRECT_CONNECT=1` for private in-VPC CI runners.
 
 ---
 
@@ -82,7 +87,7 @@ class PostgresMainStackOutput(TypedDict):
 ```bash
 make preview stack=postgres_main env=staging
 make up stack=postgres_main env=staging
-# Idempotence check (0 diff expected):
+# Idempotence check (0 diff expected once Alembic tables exist):
 make preview stack=postgres_main env=staging
 ```
 
