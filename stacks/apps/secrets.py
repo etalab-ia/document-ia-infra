@@ -87,6 +87,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "ANALYTICS_POSTGRESQL_URL",
             "OPENAI_API_KEY",
             "redis-ca.crt",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -97,6 +98,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "DOCUMENT_IA_API_KEY",
             "ANALYTICS_POSTGRESQL_URL",
             "redis-ca.crt",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -113,6 +115,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
             "LOKI_BEARER_TOKEN",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -128,6 +131,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -142,6 +146,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -159,6 +164,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
             "LOKI_BEARER_TOKEN",
+            "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -178,6 +184,7 @@ SENSITIVE_ENV_KEY_NAMES: frozenset[str] = frozenset(
         "DOCUMENT_IA_API_KEY",
         "OPENAI_API_KEY",
         "LOKI_BEARER_TOKEN",
+        "DBT_PASSWORD",
         "DBT_PG_PASSWORD",
     }
 )
