@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import ipaddress
 import math
 import re
-import secrets
 from dataclasses import dataclass, field
 from typing import TypeIs
 from urllib.parse import urlparse
@@ -446,7 +446,7 @@ def validate_pepper_secret(value: object, field_name: str) -> str:
 
 def validate_distinct_peppers(pepper_hash: str, pepper_chk: str) -> None:
     """Impose la séparation de domaine cryptographique entre hash et chk (sans écho)."""
-    if secrets.compare_digest(pepper_hash, pepper_chk):
+    if hmac.compare_digest(pepper_hash, pepper_chk):
         raise ValueError(
             "api_key_pepper_hash et api_key_pepper_chk doivent être strictement distincts "
             "(valeur masquée)."
