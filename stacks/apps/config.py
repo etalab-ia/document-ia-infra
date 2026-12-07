@@ -549,10 +549,16 @@ def validate_rfc1918_host(raw_ip: object, label: str) -> str:
 
 
 def validate_tcp_port(raw_port: object, label: str) -> int:
-    """Valide un port TCP entier strict dans `1..65535`."""
-    if not _is_strict_int(raw_port) or not (1 <= raw_port <= 65535):
+    """Valide un port TCP dans `1..65535` (accepte les `float` entiers de `StackReference`)."""
+    if _is_strict_int(raw_port):
+        port = raw_port
+    elif isinstance(raw_port, float) and math.isfinite(raw_port) and raw_port.is_integer():
+        port = int(raw_port)
+    else:
         raise ValueError(f"Port TCP invalide pour {label} : {raw_port!r} (attendu 1..65535).")
-    return raw_port
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port TCP invalide pour {label} : {raw_port!r} (attendu 1..65535).")
+    return port
 
 
 def _validate_fqdn(value: str, field_name: str) -> str:
