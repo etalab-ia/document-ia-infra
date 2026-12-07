@@ -28,8 +28,6 @@ config:
   apps:keda_lag_count: "10"
   apps:keda_polling_interval: "30"
   apps:registry_pull_username: "nologin"
-  apps:proconnect_metadata_url: "https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"
-  apps:proconnect_scopes: "openid email profile"
   # ---------------------------------------------------------------------------
   # Parametres sensibles a initialiser/renouveler via `pulumi config set`
   # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_APPS.md) :

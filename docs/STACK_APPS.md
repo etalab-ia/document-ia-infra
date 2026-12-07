@@ -164,10 +164,12 @@ Run all `pulumi` commands from the root of **`document-ia-infra`** inside your `
 
 #### 6. ProConnect OIDC Credentials (`prod` Only — Required when `apps:evals_enabled = "true"`)
 - **Used by**: `document-ia-evals` (`docia-evals-secret` + non-secret `PROCONNECT_CLIENT_ID`).
-- **Keys**:
-  1. `apps:proconnect_client_id` *(non-secret)*: OIDC Client ID registered in ProConnect (`fca.integ01.dev-agentconnect.fr` for `staging`/`sandbox`, `auth.agentconnect.gouv.fr` for `prod`).
-  2. `apps:proconnect_client_secret` *(secret)*: OIDC Client Secret issued by ProConnect.
-  3. `apps:proconnect_cookie_secret` *(secret)*: High-entropy random key (64 hex chars / 256-bit) signing Streamlit OIDC session cookies across pod restarts.
+- **Keys (`Pulumi.prod.yaml` only — omitted from `staging`/`sandbox`)**:
+  1. `apps:proconnect_metadata_url` *(non-secret, pre-configured in `Pulumi.prod.yaml`)*: `https://auth.agentconnect.gouv.fr/api/v2/.well-known/openid-configuration`.
+  2. `apps:proconnect_scopes` *(non-secret, pre-configured in `Pulumi.prod.yaml`)*: `openid email profile`.
+  3. `apps:proconnect_client_id` *(non-secret)*: OIDC Client ID registered in ProConnect (`auth.agentconnect.gouv.fr`).
+  4. `apps:proconnect_client_secret` *(secret)*: OIDC Client Secret issued by ProConnect.
+  5. `apps:proconnect_cookie_secret` *(secret)*: High-entropy random key (64 hex chars / 256-bit) signing Streamlit OIDC session cookies across pod restarts.
 - **How to generate & configure**:
   ```bash
   # 1) Client ID (non-secret)
