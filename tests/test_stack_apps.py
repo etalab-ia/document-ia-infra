@@ -238,6 +238,10 @@ class _FakeConfig:
         val = self._values.get(key)
         return int(val) if val is not None else None
 
+    def get_float(self, key: str) -> float | None:
+        val = self._values.get(key)
+        return float(val) if val is not None else None
+
     def get_secret(self, key: str) -> str | None:
         return self._secrets.get(key)
 
@@ -336,19 +340,25 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
         env="staging",
         is_prod=False,
     )
+    assert staging_cfg.app_env == "staging"
     assert staging_cfg.base_env == "shared"
     assert staging_cfg.network_env == "staging"
     assert staging_cfg.cluster_env == "staging"
     assert staging_cfg.app_image_version == "v1.0.0"
     assert staging_cfg.base_domain == "document-ia.beta.gouv.fr"
+    assert staging_cfg.base_url is None
     assert staging_cfg.event_consumer_group == "document-ia-worker-workflow"
     assert staging_cfg.pg_ssl_mode is None
     assert staging_cfg.ingress_enabled is True
     assert staging_cfg.evals_enabled is False
     assert staging_cfg.api_replicas == 1
     assert staging_cfg.web_concurrency == 1
+    assert staging_cfg.api_key_allow_v1 is False
     assert staging_cfg.rate_limit_requests_per_minute == 100
     assert staging_cfg.rate_limit_requests_per_day == 1000
+    assert staging_cfg.qrdet_model_size == "s"
+    assert staging_cfg.worker_drain_timeout_s == 150.0
+    assert staging_cfg.worker_shutdown_timeout_s == 170.0
     assert staging_cfg.keda_min_replicas == 1
     assert staging_cfg.keda_max_replicas == 3
     assert staging_cfg.keda_lag_count == 10
@@ -367,7 +377,9 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
         env="prod",
         is_prod=True,
     )
+    assert prod_cfg.app_env == "prod"
     assert prod_cfg.evals_enabled is True
+    assert prod_cfg.api_key_allow_v1 is False
     assert prod_cfg.api_replicas == 1
     assert prod_cfg.rate_limit_requests_per_minute == 300
     assert prod_cfg.rate_limit_requests_per_day == 5000
@@ -516,6 +528,36 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
         ("staging", {"keda_polling_interval": 4}, "keda_polling_interval invalide"),
         ("staging", {"ppi_retention_days": 8}, "ppi_retention_days invalide"),
         ("staging", {"ppi_retention_days": 0}, "ppi_retention_days invalide"),
+        ("staging", {"app_env": "shared"}, "app_env invalide"),
+        ("staging", {"app_env": "Bad_App_Env"}, "app_env invalide"),
+        ("staging", {"app_env": "staging-"}, "app_env invalide"),
+        ("staging", {"base_url": "http://api.staging.document-ia.beta.gouv.fr"}, "https://"),
+        (
+            "staging",
+            {"base_url": "https://user:pass@api.staging.document-ia.beta.gouv.fr"},
+            "identifiants embarqués",
+        ),
+        ("staging", {"base_url": "https://100.64.0.1"}, "IP non publique/globale"),
+        ("staging", {"qrdet_model_size": "xl"}, "qrdet_model_size invalide"),
+        ("staging", {"qrdet_model_size": ""}, "qrdet_model_size invalide"),
+        ("staging", {"worker_drain_timeout_s": -1.0}, "worker_drain_timeout_s invalide"),
+        ("staging", {"worker_drain_timeout_s": 301.0}, "worker_drain_timeout_s invalide"),
+        ("staging", {"worker_drain_timeout_s": float("nan")}, "worker_drain_timeout_s invalide"),
+        ("staging", {"worker_drain_timeout_s": float("inf")}, "worker_drain_timeout_s invalide"),
+        ("staging", {"worker_drain_timeout_s": True}, "worker_drain_timeout_s invalide"),
+        ("staging", {"worker_shutdown_timeout_s": 0.5}, "worker_shutdown_timeout_s invalide"),
+        ("staging", {"worker_shutdown_timeout_s": 301.0}, "worker_shutdown_timeout_s invalide"),
+        (
+            "staging",
+            {"worker_shutdown_timeout_s": float("nan")},
+            "worker_shutdown_timeout_s invalide",
+        ),
+        ("staging", {"worker_shutdown_timeout_s": False}, "worker_shutdown_timeout_s invalide"),
+        (
+            "staging",
+            {"worker_drain_timeout_s": 180.0, "worker_shutdown_timeout_s": 170.0},
+            "worker_shutdown_timeout_s doit être >= worker_drain_timeout_s",
+        ),
     ],
 )
 def test_validate_apps_config_rejects_invalid_configs(
@@ -893,6 +935,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         api_env = _env_list_to_dict(api_container["env"])
         assert api_env["WEB_CONCURRENCY"] == "1"
         assert api_env["AUTO_MIGRATE"] == "true"
+        assert api_env["API_KEY_ALLOW_V1"] == "false"
         assert api_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
         assert api_env["BASE_URL"] == "https://api.staging.document-ia.beta.gouv.fr"
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "100"
@@ -938,6 +981,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert "TESSDATA_PREFIX" not in worker_env
         assert worker_env["WORKER_DRAIN_TIMEOUT_S"] == "150.0"
         assert worker_env["WORKER_SHUTDOWN_TIMEOUT_S"] == "170.0"
+        assert worker_env["QRDET_MODEL_SIZE"] == "s"
         assert worker_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
         assert worker_env["MALLOC_ARENA_MAX"] == "2"
         assert worker_env["OMP_NUM_THREADS"] == "1"
@@ -1373,6 +1417,56 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="sandbox")
 
 
+def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
+    """Vérifie la propagation de `app_env`, `base_url`, `api_key_allow_v1`, `qrdet` et timeouts."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config(
+        "staging",
+        app_env="preview",
+        document_ia_api_key=_synthetic_api_key(env="preview"),
+        base_url="https://custom.api.document-ia.numerique.gouv.fr",
+        api_key_allow_v1=True,
+        qrdet_model_size="m",
+        worker_drain_timeout_s=120.0,
+        worker_shutdown_timeout_s=140.0,
+    )
+
+    async def _check() -> None:
+        resources = _build_default_stack(ctx, cfg)
+        await _await_apps_resources(resources)
+
+        deps = {
+            r.inputs["metadata"]["name"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+        }
+        api_env = _env_list_to_dict(
+            deps["document-ia-api"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        )
+        worker_env = _env_list_to_dict(
+            deps["document-ia-worker"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        )
+        evals_env = _env_list_to_dict(
+            deps["document-ia-evals"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        )
+        assert api_env["APP_ENV"] == "preview"
+        assert api_env["BASE_URL"] == "https://custom.api.document-ia.numerique.gouv.fr"
+        assert api_env["API_KEY_ALLOW_V1"] == "true"
+        assert worker_env["APP_ENV"] == "preview"
+        assert worker_env["QRDET_MODEL_SIZE"] == "m"
+        assert worker_env["WORKER_DRAIN_TIMEOUT_S"] == "120.0"
+        assert worker_env["WORKER_SHUTDOWN_TIMEOUT_S"] == "140.0"
+        assert evals_env["APP_ENV"] == "preview"
+
+        for cj in mocks.resources_by_type("kubernetes:batch/v1:CronJob"):
+            cj_env = _env_list_to_dict(
+                cj.inputs["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
+            )
+            assert cj_env["APP_ENV"] == "preview"
+
+    run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
+
+
 # ---------------------------------------------------------------------------
 # 5. Rejets fail-closed des contrats amont & secrets Output invalides
 # ---------------------------------------------------------------------------
@@ -1555,6 +1649,17 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         env=env,
         is_prod=ctx.is_prod,
     )
+    expected_base_urls = {
+        "staging": "https://scw.staging.api.document-ia.beta.gouv.fr",
+        "sandbox": "https://api.sandbox.document-ia.beta.gouv.fr",
+        "prod": "https://api.document-ia.beta.gouv.fr",
+    }
+    assert cfg.app_env == env
+    assert cfg.base_url == expected_base_urls[env]
+    assert cfg.api_key_allow_v1 is False
+    assert cfg.qrdet_model_size == "s"
+    assert cfg.worker_drain_timeout_s == 150.0
+    assert cfg.worker_shutdown_timeout_s == 170.0
     assert cfg.evals_enabled is ctx.is_prod
     assert cfg.event_consumer_group == "document-ia-worker-workflow"
     assert cfg.web_concurrency == 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -37,6 +38,10 @@ DEFAULT_RATE_LIMIT_PER_DAY_NON_PROD = 1000
 DEFAULT_RATE_LIMIT_PER_DAY_PROD = 5000
 DEFAULT_REDIS_WORKER_NUMBER = 10
 DEFAULT_WORKER_DB_MAX_CONNECTIONS = 5
+DEFAULT_QRDET_MODEL_SIZE = "s"
+DEFAULT_WORKER_DRAIN_TIMEOUT_S = 150.0
+DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S = 170.0
+MAX_WORKER_TIMEOUT_S = 300.0
 DEFAULT_KEDA_MIN_REPLICAS_NON_PROD = 1
 DEFAULT_KEDA_MIN_REPLICAS_PROD = 2
 DEFAULT_KEDA_MAX_REPLICAS_NON_PROD = 3
@@ -60,6 +65,7 @@ FERNET_KEY_RAW_BYTES = 32
 ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset(
     {"allow", "prefer", "require", "verify-ca", "verify-full"}
 )
+ALLOWED_QRDET_MODEL_SIZES: frozenset[str] = frozenset({"n", "s", "m", "l"})
 
 _DISALLOWED_PEPPER_VALUES: frozenset[str] = frozenset(
     {"default_pepper_hash_value", "default_pepper_chk_value"}
@@ -98,7 +104,8 @@ class AppsStackConfig:
     proconnect_client_secret: str | pulumi.Output[str] | None = field(default=None, repr=False)
     proconnect_cookie_secret: str | pulumi.Output[str] | None = field(default=None, repr=False)
 
-    # Références stacks amont
+    # Références stacks amont & identifiant APP_ENV applicatif
+    app_env: str = ""
     base_env: str = DEFAULT_BASE_ENV
     network_env: str = "staging"
     cluster_env: str = "staging"
@@ -113,9 +120,10 @@ class AppsStackConfig:
     remove_ppi_image: str | None = None
     replicate_analytics_image: str | None = None
 
-    # DNS, Ingress & Console evals
+    # DNS, URL publique API, Ingress & Console evals
     base_domain: str = DEFAULT_BASE_DOMAIN
     api_hostname: str | None = None
+    base_url: str | None = None
     console_hostname: str | None = None
     ingress_enabled: bool = True
     evals_enabled: bool = True
@@ -127,7 +135,7 @@ class AppsStackConfig:
     # Dimensionnement API
     api_replicas: int = DEFAULT_API_REPLICAS_NON_PROD
     web_concurrency: int = DEFAULT_WEB_CONCURRENCY
-    api_key_allow_v1: bool = True
+    api_key_allow_v1: bool = False
     max_file_size: int = DEFAULT_MAX_FILE_SIZE
     rate_limit_requests_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE_NON_PROD
     rate_limit_requests_per_day: int = DEFAULT_RATE_LIMIT_PER_DAY_NON_PROD
@@ -135,6 +143,9 @@ class AppsStackConfig:
     # Dimensionnement Worker & KEDA
     redis_worker_number: int = DEFAULT_REDIS_WORKER_NUMBER
     worker_db_max_connections: int = DEFAULT_WORKER_DB_MAX_CONNECTIONS
+    qrdet_model_size: str = DEFAULT_QRDET_MODEL_SIZE
+    worker_drain_timeout_s: float = DEFAULT_WORKER_DRAIN_TIMEOUT_S
+    worker_shutdown_timeout_s: float = DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S
     openai_base_url: str = DEFAULT_OPENAI_BASE_URL
     keda_min_replicas: int = DEFAULT_KEDA_MIN_REPLICAS_NON_PROD
     keda_max_replicas: int = DEFAULT_KEDA_MAX_REPLICAS_NON_PROD
@@ -157,6 +168,11 @@ def _is_strict_int(value: object) -> TypeIs[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_strict_number(value: object) -> TypeIs[int | float]:
+    """Retourne True uniquement pour les vrais nombres int/float (exclut les booléens)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _get_optional_stripped(config: pulumi.Config, key: str) -> str | None:
     raw = config.get(key)
     if raw is None:
@@ -172,6 +188,9 @@ def load_apps_config(
     is_prod: bool = False,
 ) -> AppsStackConfig:
     """Charge la configuration typée de `stacks/apps` depuis `pulumi.Config`."""
+    raw_app_env = config.get("app_env")
+    app_env = env.strip() if raw_app_env is None else raw_app_env.strip()
+
     raw_base_env = config.get("base_env")
     base_env = DEFAULT_BASE_ENV if raw_base_env is None else raw_base_env.strip()
 
@@ -223,7 +242,7 @@ def load_apps_config(
     )
 
     raw_allow_v1 = config.get_bool("api_key_allow_v1")
-    api_key_allow_v1 = True if raw_allow_v1 is None else raw_allow_v1
+    api_key_allow_v1 = False if raw_allow_v1 is None else raw_allow_v1
 
     raw_max_file_size = config.get_int("max_file_size")
     max_file_size = DEFAULT_MAX_FILE_SIZE if raw_max_file_size is None else raw_max_file_size
@@ -246,6 +265,17 @@ def load_apps_config(
     raw_worker_db_conn = config.get_int("worker_db_max_connections")
     worker_db_max_connections = (
         DEFAULT_WORKER_DB_MAX_CONNECTIONS if raw_worker_db_conn is None else raw_worker_db_conn
+    )
+
+    raw_qrdet = config.get("qrdet_model_size")
+    qrdet_model_size = DEFAULT_QRDET_MODEL_SIZE if raw_qrdet is None else raw_qrdet.strip()
+
+    raw_drain = config.get_float("worker_drain_timeout_s")
+    worker_drain_timeout_s = DEFAULT_WORKER_DRAIN_TIMEOUT_S if raw_drain is None else raw_drain
+
+    raw_shutdown = config.get_float("worker_shutdown_timeout_s")
+    worker_shutdown_timeout_s = (
+        DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S if raw_shutdown is None else raw_shutdown
     )
 
     raw_openai_base = config.get("openai_base_url")
@@ -328,6 +358,7 @@ def load_apps_config(
         registry_pull_password=registry_pull_password,
         proconnect_client_secret=proconnect_client_secret,
         proconnect_cookie_secret=proconnect_cookie_secret,
+        app_env=app_env,
         base_env=base_env,
         network_env=network_env,
         cluster_env=cluster_env,
@@ -341,6 +372,7 @@ def load_apps_config(
         replicate_analytics_image=_get_optional_stripped(config, "replicate_analytics_image"),
         base_domain=base_domain,
         api_hostname=_get_optional_stripped(config, "api_hostname"),
+        base_url=_get_optional_stripped(config, "base_url"),
         console_hostname=_get_optional_stripped(config, "console_hostname"),
         ingress_enabled=ingress_enabled,
         evals_enabled=evals_enabled,
@@ -354,6 +386,9 @@ def load_apps_config(
         rate_limit_requests_per_day=rate_limit_requests_per_day,
         redis_worker_number=redis_worker_number,
         worker_db_max_connections=worker_db_max_connections,
+        qrdet_model_size=qrdet_model_size,
+        worker_drain_timeout_s=worker_drain_timeout_s,
+        worker_shutdown_timeout_s=worker_shutdown_timeout_s,
         openai_base_url=openai_base_url,
         keda_min_replicas=keda_min_replicas,
         keda_max_replicas=keda_max_replicas,
@@ -687,6 +722,15 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             "(attendu : slug DNS-1123 minuscule ^[a-z](?:[a-z0-9-]{0,19}[a-z0-9])?$)."
         )
 
+    if not isinstance(cfg.app_env, str):
+        raise ValueError(f"app_env doit être une chaîne (reçu : {cfg.app_env!r}).")
+    if cfg.app_env and (cfg.app_env == "shared" or not _ENV_SLUG_RE.fullmatch(cfg.app_env)):
+        raise ValueError(
+            f"app_env invalide : {cfg.app_env!r} "
+            "(attendu : slug DNS-1123 minuscule différent de 'shared')."
+        )
+    effective_app_env = cfg.app_env or ctx.env
+
     for slug_field, slug_val, allow_shared in (
         ("base_env", cfg.base_env, True),
         ("postgres_analytics_env", cfg.postgres_analytics_env, True),
@@ -733,12 +777,14 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             "(chaîne non vide sans espaces ni ':')."
         )
 
-    # DNS & Hostnames
+    # DNS, URL publique API & Hostnames
     api_hostname, console_hostname = resolve_hostnames(ctx.env, cfg)
     if cfg.evals_enabled and api_hostname == console_hostname:
         raise ValueError(
             f"api_hostname et console_hostname doivent être distincts ({api_hostname!r})."
         )
+    if cfg.base_url is not None:
+        validate_https_url(cfg.base_url, "base_url")
 
     # Redis Streams & PostgreSQL SSL
     if not isinstance(cfg.event_consumer_group, str) or not _CONSUMER_GROUP_RE.fullmatch(
@@ -787,6 +833,38 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
         raise ValueError(
             f"worker_db_max_connections invalide : {cfg.worker_db_max_connections!r} "
             "(attendu entier >= 1)."
+        )
+    if (
+        not isinstance(cfg.qrdet_model_size, str)
+        or cfg.qrdet_model_size not in ALLOWED_QRDET_MODEL_SIZES
+    ):
+        raise ValueError(
+            f"qrdet_model_size invalide : {cfg.qrdet_model_size!r} "
+            f"(attendu parmi {sorted(ALLOWED_QRDET_MODEL_SIZES)})."
+        )
+    if (
+        not _is_strict_number(cfg.worker_drain_timeout_s)
+        or not math.isfinite(cfg.worker_drain_timeout_s)
+        or not (0.0 <= cfg.worker_drain_timeout_s <= MAX_WORKER_TIMEOUT_S)
+    ):
+        raise ValueError(
+            f"worker_drain_timeout_s invalide : {cfg.worker_drain_timeout_s!r} "
+            f"(attendu nombre fini entre 0.0 et {MAX_WORKER_TIMEOUT_S})."
+        )
+    if (
+        not _is_strict_number(cfg.worker_shutdown_timeout_s)
+        or not math.isfinite(cfg.worker_shutdown_timeout_s)
+        or not (1.0 <= cfg.worker_shutdown_timeout_s <= MAX_WORKER_TIMEOUT_S)
+    ):
+        raise ValueError(
+            f"worker_shutdown_timeout_s invalide : {cfg.worker_shutdown_timeout_s!r} "
+            f"(attendu nombre fini entre 1.0 et {MAX_WORKER_TIMEOUT_S})."
+        )
+    if cfg.worker_shutdown_timeout_s < cfg.worker_drain_timeout_s:
+        raise ValueError(
+            "worker_shutdown_timeout_s doit être >= worker_drain_timeout_s "
+            f"(reçu shutdown={cfg.worker_shutdown_timeout_s!r} < "
+            f"drain={cfg.worker_drain_timeout_s!r})."
         )
     validate_https_url(cfg.openai_base_url, "openai_base_url")
 
@@ -869,7 +947,7 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     if isinstance(cfg.webhook_secret_encryption_key, str):
         validate_fernet_key(cfg.webhook_secret_encryption_key, "webhook_secret_encryption_key")
     if isinstance(cfg.document_ia_api_key, str):
-        validate_document_ia_api_key(cfg.document_ia_api_key, ctx.env)
+        validate_document_ia_api_key(cfg.document_ia_api_key, effective_app_env)
     if isinstance(cfg.registry_pull_password, str):
         validate_non_empty_secret(cfg.registry_pull_password, "registry_pull_password")
     if cfg.evals_enabled:

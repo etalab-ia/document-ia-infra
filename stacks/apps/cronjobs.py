@@ -45,6 +45,7 @@ def create_cronjobs(
     k8s_provider: k8s.Provider,
 ) -> CronJobsBundle:
     """Provisionne `remove-ppi` (03:00 UTC) et `replicate-analytics` (05:00 UTC)."""
+    effective_app_env = cfg.app_env or ctx.env
     pull_secrets = [k8s.core.v1.LocalObjectReferenceArgs(name=REGISTRY_PULL_SECRET_NAME)]
     base_netpols: list[pulumi.Resource] = [
         network_policies.default_deny_all,
@@ -58,7 +59,7 @@ def create_cronjobs(
     ppi_tmp_vol, ppi_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
 
     ppi_env_map: dict[str, pulumi.Input[str]] = {
-        "APP_ENV": ctx.env,
+        "APP_ENV": effective_app_env,
         "EVENT_STORE_PPI_RETENTION_DAYS": str(cfg.ppi_retention_days),
         "EVENT_STORE_PPI_BATCH_SIZE": str(cfg.ppi_batch_size),
         "LOKI_URL": loki_url,
@@ -143,7 +144,7 @@ def create_cronjobs(
     ana_tmp_vol, ana_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
 
     ana_env_map: dict[str, pulumi.Input[str]] = {
-        "APP_ENV": ctx.env,
+        "APP_ENV": effective_app_env,
         "ANALYTICS_POSTGRES_SCHEMA": analytics_db_schema,
         "ANALYTICS_EVENT_BATCH_SIZE": str(cfg.analytics_event_batch_size),
         "LOKI_URL": loki_url,

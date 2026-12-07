@@ -161,6 +161,7 @@ def build_apps_stack(
 ) -> AppsStackResources:
     """Construit la stack Layer 4 `apps` et exporte `stack_data` (zéro `stack_secrets`)."""
     api_hostname, console_hostname = validate_apps_config(ctx, cfg)
+    effective_app_env = cfg.app_env or ctx.env
 
     # 1. Validation & extraction des contrats amont (base, network, data, pg_analytics, cluster)
     registry_endpoint = base_output.apply(
@@ -298,7 +299,7 @@ def build_apps_stack(
     )
     document_ia_api_key = _validate_secret_output(
         cfg.document_ia_api_key,
-        lambda v: validate_document_ia_api_key(v, ctx.env),
+        lambda v: validate_document_ia_api_key(v, effective_app_env),
     )
     registry_pull_password = _validate_secret_output(
         cfg.registry_pull_password,

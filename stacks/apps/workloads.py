@@ -130,6 +130,8 @@ def create_workloads(
     k8s_provider: k8s.Provider,
 ) -> WorkloadsBundle:
     """Provisionne `document-ia-api`, `document-ia-worker` et (optionnel) `document-ia-evals`."""
+    effective_app_env = cfg.app_env or ctx.env
+    effective_base_url = cfg.base_url if cfg.base_url is not None else f"https://{api_hostname}"
     pull_secrets = [k8s.core.v1.LocalObjectReferenceArgs(name=REGISTRY_PULL_SECRET_NAME)]
     base_netpols: list[pulumi.Resource] = [
         network_policies.default_deny_all,
@@ -144,10 +146,10 @@ def create_workloads(
     api_ca_vol, api_ca_mount = build_redis_ca_volume(SECRET_NAMES["api"])
 
     api_env_map: dict[str, pulumi.Input[str]] = {
-        "APP_ENV": ctx.env,
+        "APP_ENV": effective_app_env,
         "HOST": "0.0.0.0",
         "PORT": "8000",
-        "BASE_URL": f"https://{api_hostname}",
+        "BASE_URL": effective_base_url,
         "WEB_CONCURRENCY": str(cfg.web_concurrency),
         "AUTO_MIGRATE": "true",
         "API_KEY_VERSION": "2",
@@ -305,11 +307,11 @@ def create_workloads(
     # Note : Ne PAS définir `TESSDATA_PREFIX` afin de conserver le chemin baked dans l'image Nix
     # (`/app/document-ia-worker/.models/tessdata`).
     worker_env_map: dict[str, pulumi.Input[str]] = {
-        "APP_ENV": ctx.env,
+        "APP_ENV": effective_app_env,
         "REDIS_WORKER_NUMBER": str(cfg.redis_worker_number),
         "WORKER_DB_MAX_CONNECTIONS": str(cfg.worker_db_max_connections),
-        "WORKER_DRAIN_TIMEOUT_S": "150.0",
-        "WORKER_SHUTDOWN_TIMEOUT_S": "170.0",
+        "WORKER_DRAIN_TIMEOUT_S": str(cfg.worker_drain_timeout_s),
+        "WORKER_SHUTDOWN_TIMEOUT_S": str(cfg.worker_shutdown_timeout_s),
         "EVENT_STREAM_NAME": "event_stream",
         "EVENT_CONSUMER_GROUP": cfg.event_consumer_group,
         "WEBHOOK_STREAM_NAME": "webhook_stream",
@@ -320,7 +322,7 @@ def create_workloads(
         "OPENAI_TIMEOUT": "30",
         "OPENAI_MAX_RETRIES": "1",
         "LIGHT_ON_OCR_PARALLEL_CALLS": "3",
-        "QRDET_MODEL_SIZE": "s",
+        "QRDET_MODEL_SIZE": cfg.qrdet_model_size,
         "YOLO_OFFLINE": "true",
         "YOLO_CONFIG_DIR": "/tmp/Ultralytics",
         "MALLOC_ARENA_MAX": "2",
@@ -442,7 +444,7 @@ def create_workloads(
         )
 
         evals_env_map: dict[str, pulumi.Input[str]] = {
-            "APP_ENV": ctx.env,
+            "APP_ENV": effective_app_env,
             "PORT": "8501",
             "CONTAINER": "true",
             "AUTH_BYPASS_LOCAL": "false",
