@@ -1,0 +1,2 @@
+config:
+  postgres_main:schema_name: "public"

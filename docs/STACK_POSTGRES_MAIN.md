@@ -1,0 +1,108 @@
+# Layer 2B — `stacks/postgres_main` (`staging`, `sandbox`, `prod`) Technical Reference
+
+This document specifies the architecture, PostgreSQL 16 RBAC design, SSH Bastion tunneling mechanics, typed cross-stack contract, and operational runbooks for **`stacks/postgres_main`**, the **Layer 2B** per-environment Main PostgreSQL RBAC Pulumi stack of **Document IA**.
+
+---
+
+## 1. Purpose & Position in the Stack DAG
+
+`stacks/postgres_main` mirrors the Layer 1B split (`stacks/analytics` + `stacks/postgres_analytics`) for the per-environment Main PostgreSQL 16 database (`document_ia`, provisioned by Layer 2 `stacks/data`):
+
+- **Why a separate Layer 2B stack?**
+  1. **Zero `--target` bootstrap**: `stacks/data` stays 100 % Scaleway API (zero SSH dependency) so `pg-main-documentia-<env>` is provisioned cleanly and exports `pg_main_private_host`.
+  2. **Production break-glass Bastion preservation**: In `prod`, `bastion_enabled=False` by default. Keeping SQL RBAC isolated in `stacks/postgres_main` means routine `stacks/data` updates (S3, Redis, RDB sizing) never require opening the `prod` Bastion. `stacks/postgres_main` only needs to run **once per environment** (plus any future schema RBAC changes).
+  3. **PostgreSQL 16 table-ownership boundary**: On Scaleway Managed PostgreSQL 16, `is_admin=True` grants the managed `rdb` role (not PostgreSQL `SUPERUSER`), and `scaleway.databases.Privilege(permission="all")` grants privileges only on objects existing at provisioning time. When `document-ia-api` creates tables via Alembic (`event_store`, `organization`, `api_key`, `webhook`) as `docia_<env>_api`, `docia_<env>_worker` (used by `document-ia-worker`, `remove-ppi`, and `replicate-analytics`) receives `permission denied for table ...` unless explicit `GRANT` and `ALTER DEFAULT PRIVILEGES FOR ROLE docia_<env>_api` are applied.
+
+```mermaid
+flowchart LR
+    DATA[["StackReference: stacks/data (&lt;env&gt;)<br/>pg_main_private_host, pg_main_port, pg_main_db_name,<br/>pg_main_api_user, pg_main_worker_user<br/>secret: pg_main_api_password"]]
+    TUN["scripts/with_main_db_tunnel.sh<br/>SSH ControlSocket via Bastion<br/>127.0.0.1:15433 -> pg_main_private_host:5432<br/>(or MAIN_DB_DIRECT_CONNECT=1 in-VPC)"]
+    PROV["postgresql.Provider<br/>user=docia_&lt;env&gt;_api · sslmode=require<br/>superuser=False · PG 16"]
+
+    subgraph RBAC["Declarative SQL RBAC on schema 'public'"]
+        DP_T["DefaultPrivileges (tables)<br/>owner=api -> worker: SELECT, INSERT, UPDATE, DELETE"]
+        DP_S["DefaultPrivileges (sequences)<br/>owner=api -> worker: USAGE, SELECT, UPDATE"]
+        GR_T["Grant (existing tables)<br/>worker: SELECT, INSERT, UPDATE, DELETE"]
+        GR_S["Grant (existing sequences)<br/>worker: USAGE, SELECT, UPDATE"]
+    end
+
+    OUT[["Export stack_data: PostgresMainStackOutput<br/>(env, database_name, schema_name, api_role, worker_role)"]]
+
+    DATA --> TUN --> PROV
+    PROV --> DP_T & DP_S & GR_T & GR_S
+    DP_T & DP_S & GR_T & GR_S --> OUT
+```
+
+### Deployment Order (Updated Stack DAG)
+1. **Layer 0** : `stacks/base` (`shared`)
+2. **Layer 1A** : `stacks/network` (`staging` | `sandbox` | `prod`)
+3. **Layer 1B-1** : `stacks/analytics` (`shared`, 0 SSH)
+4. **Layer 1B-2** : `stacks/postgres_analytics` (`shared`, SSH via Bastion)
+5. **Layer 1C** : `stacks/observability` (`shared`, 0 SSH)
+6. **Layer 2** : `stacks/data` (`staging` | `sandbox` | `prod`, 0 SSH)
+7. **Layer 2B** : **`stacks/postgres_main`** (`staging` | `sandbox` | `prod`, SSH via Bastion) ← *this stack*
+8. **Layer 3** : `stacks/cluster` (`staging` | `sandbox` | `prod`, 0 SSH)
+9. **Layer 4** : `stacks/apps` (`staging` | `sandbox` | `prod`, 0 SSH)
+
+> [!NOTE]
+> `stacks/postgres_main` can be executed **before** `stacks/apps` (so `DefaultPrivileges` are already active before the very first Alembic migration runs) **and** is safely re-runnable **after** `stacks/apps` (so `postgresql.Grant` also covers any pre-existing tables created earlier).
+
+---
+
+## 2. Security Invariants & Plan-Time Guardrails
+
+- **Connects as table owner (`docia_<env>_api`)**: Uses `DataStackSecrets.pg_main_api_password` over `sslmode="require"` with `superuser=False`, directly owning Alembic objects without needing `SUPERUSER` or `GrantRole`.
+- **Fail-closed validation**:
+  - Rejects `env == "shared"` and non-DNS-1123 slugs.
+  - Validates `schema_name` as a safe SQL identifier (`^[a-z][a-z0-9_]{0,62}$`, default `"public"`).
+  - Validates `pg_main_private_host` (strict RFC 1918 IPv4), `pg_main_port` (`1..65535`, accepting Protobuf integral `float` from `StackReference`), and non-empty masked `pg_main_api_password`.
+- **Least-privilege worker grants**: Grants strictly DML (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on tables and `USAGE`, `SELECT`, `UPDATE` on sequences — zero DDL (`CREATE`, `DROP`, `TRUNCATE`, `ALTER`).
+- **Hardened SSH tunnel (`scripts/with_main_db_tunnel.sh`)**: Identical security model to `scripts/with_analytics_tunnel.sh` (`umask 077`, `chmod 700` ControlSocket dir, `trap EXIT INT TERM`, isolated `known_hosts` and `.ssh/id_ed25519_docia_bastion`, RFC 1918 validation). Supports `MAIN_DB_DIRECT_CONNECT=1` for private in-VPC CI runners.
+
+---
+
+## 3. Typed Output Contract (`stacks/postgres_main/outputs.py`)
+
+Exports strictly non-sensitive `stack_data` (zero `stack_secrets`):
+
+```python
+class PostgresMainStackOutput(TypedDict):
+    env: str            # "staging" | "sandbox" | "prod"
+    database_name: str  # "document_ia"
+    schema_name: str    # "public"
+    api_role: str       # "docia_<env>_api"
+    worker_role: str    # "docia_<env>_worker"
+```
+
+---
+
+## 4. Operational Runbooks
+
+### 4.1 Deploying `staging` or `sandbox` (Bastion enabled by default)
+```bash
+make preview stack=postgres_main env=staging
+make up stack=postgres_main env=staging
+# Idempotence check (0 diff expected):
+make preview stack=postgres_main env=staging
+```
+
+### 4.2 Deploying `prod` (Break-Glass Bastion Procedure)
+In `prod`, the Public Gateway SSH Bastion is disabled by default (`bastion_enabled=false`). To run `stacks/postgres_main` once during initial `prod` bootstrap:
+1. Temporarily enable the `prod` Bastion restricted to your operator IP CIDR in `stacks/network`:
+   ```bash
+   pulumi -C stacks/network config set --stack prod network:bastion_enabled true
+   pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' "<YOUR_IP>/32"
+   make up stack=network env=prod
+   ```
+2. Apply `stacks/postgres_main` in `prod`:
+   ```bash
+   make up stack=postgres_main env=prod
+   ```
+3. Immediately disable the `prod` Bastion again:
+   ```bash
+   pulumi -C stacks/network config set --stack prod network:bastion_enabled false
+   pulumi -C stacks/network config rm --stack prod network:bastion_allowed_ips
+   make up stack=network env=prod
+   ```
+
+*(Inside a private in-VPC CI runner, set `MAIN_DB_DIRECT_CONNECT=1 make up stack=postgres_main env=prod` to bypass SSH completely without ever enabling the Bastion.)*

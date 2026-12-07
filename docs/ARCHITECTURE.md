@@ -1195,10 +1195,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
 
    # -> One-time OVH DNS setup: point api.*, console.* (A) -> lb_public_ip & metabase.* (CNAME) -> metabase_cname_target
 
-   # Layer 2: Per-environment S3, Main PostgreSQL, Redis 7+ & Secret Manager bundles
+   # Layer 2: Per-environment S3, Main PostgreSQL, Redis 7+ & Secret Manager bundles (0 SSH)
    make up stack=data env=staging
    make up stack=data env=sandbox
    make up stack=data env=prod
+
+   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   make up stack=postgres_main env=staging
+   make up stack=postgres_main env=sandbox
+   make up stack=postgres_main env=prod
 
    # Layer 3: Per-environment Kapsule clusters, Traefik (LB), cert-manager, KEDA & Namespaces
    make up stack=cluster env=staging
@@ -1235,10 +1240,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    # -> One-time OVH DNS setup: point staging/sandbox api.*, console.* (A) -> non-prod lb_public_ip,
    #    prod api.*, console.* (A) -> prod lb_public_ip, and metabase.* (CNAME) -> metabase_cname_target
 
-   # Layer 2: Per-environment isolated data stores (staging & sandbox attach to network=non-prod)
+   # Layer 2: Per-environment isolated data stores (staging & sandbox attach to network=non-prod, 0 SSH)
    make up stack=data env=staging
    make up stack=data env=sandbox
    make up stack=data env=prod
+
+   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   make up stack=postgres_main env=staging
+   make up stack=postgres_main env=sandbox
+   make up stack=postgres_main env=prod
 
    # Layer 3: Two Kapsule clusters (non-prod with namespaces docia-staging & docia-sandbox, prod dedicated)
    make up stack=cluster env=non-prod
@@ -1249,7 +1259,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=apps env=sandbox
    make up stack=apps env=prod
    ```
-3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `data` $\rightarrow$ `observability` & `postgres_analytics` $\rightarrow$ `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
+3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `postgres_main` $\rightarrow$ `data` $\rightarrow$ `observability` & `postgres_analytics` $\rightarrow$ `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
 
 ### 5.2. Security Rule for Cross-Stack Contracts (`stack_data` vs. `stack_secrets`)
 
