@@ -531,38 +531,53 @@ def build_observability_stack(
     )
 
     # 3b. Résolution dynamique de l'UID Grafana de la datasource Metrics (si configurée/exportée)
-    def _resolve_metrics_ds_uid_from_name(ds_name: str) -> pulumi.Output[str]:
-        metrics_ds = grafana.oss.get_data_source_output(
-            name=ds_name,
+    if cfg.grafana_metrics_datasource_name:
+        metrics_ds_name_override = cfg.grafana_metrics_datasource_name.strip()
+        metrics_datasource = grafana.oss.get_data_source_output(
+            name=metrics_ds_name_override,
             opts=pulumi.InvokeOutputOptions(provider=grafana_provider),
         )
-        return metrics_ds.uid.apply(
-            lambda uid: _resolve_grafana_datasource_uid(uid, source_name=ds_name, kind="Metrics")
-        )
-
-    def _discover_metrics_datasource_uid(push_url: str | None) -> pulumi.Output[str | None]:
-        if cfg.grafana_metrics_datasource_name:
-            return _resolve_metrics_ds_uid_from_name(cfg.grafana_metrics_datasource_name.strip())
-        if push_url is None:
-            return pulumi.Output.from_input(None)
-        metrics_sources = scaleway.observability.get_sources_output(
-            project_id=project_id,
-            region=ctx.region,
-            type="metrics",
-        )
-        resolved_metrics_source = metrics_sources.apply(
-            lambda sources: _resolve_metrics_source_from_push_url(
-                sources,
-                expected_push_url=push_url,
-                region=ctx.region,
+        metrics_datasource_uid: pulumi.Output[str | None] = metrics_datasource.uid.apply(
+            lambda uid: _resolve_grafana_datasource_uid(
+                uid,
+                source_name=metrics_ds_name_override,
+                kind="Metrics",
             )
         )
-        metrics_ds_name = resolved_metrics_source.apply(lambda pair: f"{pair[0]} - {ctx.region}")
-        return metrics_ds_name.apply(_resolve_metrics_ds_uid_from_name)
+    else:
 
-    metrics_datasource_uid: pulumi.Output[str | None] = cockpit_metrics_push_url.apply(
-        _discover_metrics_datasource_uid
-    )
+        def _resolve_metrics_ds_uid_from_name(ds_name: str) -> pulumi.Output[str]:
+            metrics_ds = grafana.oss.get_data_source_output(
+                name=ds_name,
+                opts=pulumi.InvokeOutputOptions(provider=grafana_provider),
+            )
+            return metrics_ds.uid.apply(
+                lambda uid: _resolve_grafana_datasource_uid(
+                    uid, source_name=ds_name, kind="Metrics"
+                )
+            )
+
+        def _discover_metrics_datasource_uid(push_url: str | None) -> pulumi.Output[str | None]:
+            if push_url is None:
+                return pulumi.Output.from_input(None)
+            metrics_sources = scaleway.observability.get_sources_output(
+                project_id=project_id,
+                region=ctx.region,
+                type="metrics",
+            )
+            resolved_metrics_source = metrics_sources.apply(
+                lambda sources: _resolve_metrics_source_from_push_url(
+                    sources,
+                    expected_push_url=push_url,
+                    region=ctx.region,
+                )
+            )
+            metrics_ds_name = resolved_metrics_source.apply(
+                lambda pair: f"{pair[0]} - {ctx.region}"
+            )
+            return metrics_ds_name.apply(_resolve_metrics_ds_uid_from_name)
+
+        metrics_datasource_uid = cockpit_metrics_push_url.apply(_discover_metrics_datasource_uid)
 
     # 3. Dossier Grafana & Dashboards JSON versionnés (triés alphabétiquement, protect=False)
     grafana_folder = grafana.oss.Folder(

@@ -1211,19 +1211,57 @@ def test_build_cluster_stack_metrics_enabled_invariants_and_zero_secret_in_helm_
         }
         assert dest["extraLabels"] == {"env": "staging"}
 
-        # Empreinte minimale : 0 DaemonSet sur workers, scheduling strict sur api-system
+        # Schéma Helm v4.6.2 : empreinte minimale, 0 DaemonSet sur workers, scheduling api-system
         cm = vals["clusterMetrics"]
-        assert cm["enabled"] is True
-        assert cm["node-exporter"] == {"enabled": False}
-        assert cm["windows-exporter"] == {"enabled": False}
-        assert cm["opencost"] == {"enabled": False}
-        assert cm["kepler"] == {"enabled": False}
-        assert cm["kube-state-metrics"] == {"nodeSelector": {"workload": "api-system"}}
-        assert vals["alloy-metrics"] == {
+        assert cm == {
             "enabled": True,
-            "controller": {"nodeSelector": {"workload": "api-system"}},
+            "collector": "alloy-metrics",
         }
-        assert vals["podLogs"] == {"enabled": False}
+        for forbidden_v3_key in (
+            "node-exporter",
+            "windows-exporter",
+            "opencost",
+            "kepler",
+            "kube-state-metrics",
+        ):
+            assert forbidden_v3_key not in cm
+        assert "alloy-metrics" not in vals
+        assert "podLogs" not in vals
+
+        assert vals["collectors"] == {
+            "alloy-metrics": {
+                "presets": ["clustered", "statefulset"],
+                "controller": {
+                    "nodeSelector": {"workload": "api-system"},
+                },
+            }
+        }
+        assert vals["telemetryServices"] == {
+            "kube-state-metrics": {
+                "deploy": True,
+                "nodeSelector": {"workload": "api-system"},
+            },
+            "node-exporter": {"deploy": False},
+            "windows-exporter": {"deploy": False},
+            "opencost": {"deploy": False},
+            "kepler": {"deploy": False},
+        }
+        assert vals["alloy-operator"] == {
+            "deploy": True,
+            "nodeSelector": {"workload": "api-system"},
+            "waitForAlloyRemoval": {
+                "nodeSelector": {
+                    "kubernetes.io/os": "linux",
+                    "workload": "api-system",
+                },
+            },
+        }
+        assert vals["hostMetrics"] == {"enabled": False}
+        assert vals["costMetrics"] == {"enabled": False}
+        assert vals["podLogsViaLoki"] == {"enabled": False}
+        assert vals["podLogsViaOpenTelemetry"] == {"enabled": False}
+        assert vals["podLogsViaKubernetesApi"] == {"enabled": False}
+        assert vals["podLogsObjects"] == {"enabled": False}
         assert vals["clusterEvents"] == {"enabled": False}
         assert vals["applicationObservability"] == {"enabled": False}
         assert vals["autoInstrumentation"] == {"enabled": False}
@@ -1292,16 +1330,21 @@ def test_build_cluster_stack_metrics_enabled_requires_network_secrets_fail_close
 @pytest.mark.parametrize(
     ("bad_url", "match"),
     [
-        ("http://metrics.cockpit.fr-par.scw.cloud/api/v1/push", "https://"),
+        ("http://metrics.cockpit.fr-par.scw.cloud/api/v1/push", "HTTPS strict"),
         ("https://user:pass@metrics.cockpit.fr-par.scw.cloud/api/v1/push", "identifiants"),
-        ("", "URL HTTPS non vide"),
+        ("", "URL HTTPS Cockpit non vide"),
+        ("https://evil.example.com/api/v1/push", "anti-SSRF"),
+        ("https://metrics.cockpit.nl-ams.scw.cloud/api/v1/push", "anti-SSRF"),
+        ("https://metrics.cockpit.fr-par.scw.cloud:8443/api/v1/push", "port HTTPS standard"),
+        ("https://metrics.cockpit.fr-par.scw.cloud/api/v1/push?token=abc", "query string"),
+        ("https://metrics.cockpit.fr-par.scw.cloud/%2e%2e/secret", "Chemin invalide"),
     ],
 )
 def test_build_cluster_stack_rejects_invalid_cockpit_metrics_url(
     bad_url: str,
     match: str,
 ) -> None:
-    """Rejette toute URL `cockpit_metrics_url` non HTTPS, vide ou avec credentials embarqués."""
+    """Rejette toute URL `cockpit_metrics_url` non HTTPS, vide ou hors allowlist anti-SSRF."""
     mocks = DocumentIAMocks()
     ctx = _cluster_context("staging")
     cfg = ClusterStackConfig(network_env="staging", metrics_enabled=True)

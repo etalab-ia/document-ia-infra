@@ -7,13 +7,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict, TypeIs
-from urllib.parse import urlsplit
 
 import pulumi
 import pulumi_kubernetes as k8s
 import pulumiverse_scaleway as scaleway
 
 from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib.cockpit_api import validate_cockpit_endpoint_url
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -621,24 +621,17 @@ def _build_traefik_values(
     return values
 
 
-def _validate_https_endpoint_url(raw_url: object, field_name: str) -> str:
-    """Valide une URL HTTPS non vide sans identifiants embarqués ni caractères de contrôle."""
+def _validate_cockpit_metrics_url(raw_url: object, *, region: str) -> str:
+    """Valide `cockpit_metrics_url` (HTTPS strict + allowlist régionale anti-SSRF Cockpit)."""
     if not isinstance(raw_url, str) or not raw_url.strip():
-        raise ValueError(f"{field_name} invalide : URL HTTPS non vide requise.")
-    cleaned = raw_url.strip()
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError(f"{field_name} invalide : espaces ou caractères de contrôle interdits.")
-    parsed = urlsplit(cleaned)
-    if parsed.username is not None or parsed.password is not None:
         raise ValueError(
-            f"{field_name} invalide : les identifiants embarqués dans l'URL sont interdits "
-            "(valeur masquée)."
+            "NetworkStackOutput.cockpit_metrics_url invalide : URL HTTPS Cockpit non vide requise."
         )
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError(
-            f"{field_name} invalide : URL en 'https://' avec hôte valide requise ({raw_url!r})."
-        )
-    return cleaned
+    return validate_cockpit_endpoint_url(
+        raw_url.strip(),
+        region,
+        field_name="NetworkStackOutput.cockpit_metrics_url",
+    )
 
 
 def _resolve_required_secret(mapping: Mapping[str, object], key: str, source: str) -> str:
@@ -650,7 +643,7 @@ def _resolve_required_secret(mapping: Mapping[str, object], key: str, source: st
 
 
 def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str, Any]:
-    """Construit les values Helm `grafana/k8s-monitoring` (clusterMetrics only, 0 secret)."""
+    """Construit les values Helm `grafana/k8s-monitoring` v4.x (clusterMetrics only, 0 secret)."""
     return {
         "cluster": {"name": f"docia-{env}"},
         "global": {"scrapeInterval": "60s"},
@@ -672,17 +665,42 @@ def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str
         },
         "clusterMetrics": {
             "enabled": True,
-            "node-exporter": {"enabled": False},
-            "windows-exporter": {"enabled": False},
-            "opencost": {"enabled": False},
-            "kepler": {"enabled": False},
-            "kube-state-metrics": {"nodeSelector": {"workload": "api-system"}},
+            "collector": "alloy-metrics",
         },
-        "alloy-metrics": {
-            "enabled": True,
-            "controller": {"nodeSelector": {"workload": "api-system"}},
+        "collectors": {
+            "alloy-metrics": {
+                "presets": ["clustered", "statefulset"],
+                "controller": {
+                    "nodeSelector": {"workload": "api-system"},
+                },
+            }
         },
-        "podLogs": {"enabled": False},
+        "telemetryServices": {
+            "kube-state-metrics": {
+                "deploy": True,
+                "nodeSelector": {"workload": "api-system"},
+            },
+            "node-exporter": {"deploy": False},
+            "windows-exporter": {"deploy": False},
+            "opencost": {"deploy": False},
+            "kepler": {"deploy": False},
+        },
+        "alloy-operator": {
+            "deploy": True,
+            "nodeSelector": {"workload": "api-system"},
+            "waitForAlloyRemoval": {
+                "nodeSelector": {
+                    "kubernetes.io/os": "linux",
+                    "workload": "api-system",
+                },
+            },
+        },
+        "hostMetrics": {"enabled": False},
+        "costMetrics": {"enabled": False},
+        "podLogsViaLoki": {"enabled": False},
+        "podLogsViaOpenTelemetry": {"enabled": False},
+        "podLogsViaKubernetesApi": {"enabled": False},
+        "podLogsObjects": {"enabled": False},
         "clusterEvents": {"enabled": False},
         "applicationObservability": {"enabled": False},
         "autoInstrumentation": {"enabled": False},
@@ -942,11 +960,15 @@ def build_cluster_stack(
     cockpit_metrics_secret: k8s.core.v1.Secret | None = None
     k8s_monitoring_release: k8s.helm.v3.Release | None = None
     if cfg.metrics_enabled:
-        assert network_secrets is not None
+        if network_secrets is None:
+            raise ValueError(
+                "network_secrets est requis lorsque metrics_enabled=True (fail-closed : "
+                "le token Cockpit Metrics est nécessaire pour déployer k8s-monitoring)."
+            )
         cockpit_metrics_url = network_output.apply(
-            lambda out: _validate_https_endpoint_url(
+            lambda out: _validate_cockpit_metrics_url(
                 out.get("cockpit_metrics_url"),
-                "NetworkStackOutput.cockpit_metrics_url",
+                region=ctx.region,
             )
         )
         cockpit_metrics_token = pulumi.Output.secret(
@@ -1069,5 +1091,7 @@ if __name__ == "__main__":
         _ctx,
         _cfg,
         get_network_stack_output(_cfg.network_env),
-        network_secrets=get_network_stack_secrets(_cfg.network_env),
+        network_secrets=(
+            get_network_stack_secrets(_cfg.network_env) if _cfg.metrics_enabled else None
+        ),
     )

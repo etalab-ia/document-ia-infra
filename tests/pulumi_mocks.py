@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import pulumi
+from pulumi.runtime.settings import SETTINGS
 
 from infra_lib.stack_output import STACK_DATA_KEY, STACK_SECRETS_KEY
 
@@ -632,16 +634,44 @@ def run_with_pulumi_mocks(
     stack: str = "dev",
     preview: bool = False,
 ) -> None:
-    """Exécute `fn` (sync ou async) dans un runtime Pulumi mocké compatible Python 3.14."""
+    """Exécute `fn` (sync ou async) dans un runtime Pulumi mocké isolé par boucle asyncio."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
 
-    @pulumi.runtime.test
-    async def _runner() -> None:
-        configure_pulumi_mocks(mocks, project=project, stack=stack, preview=preview)
-        result = fn()
-        if inspect.isawaitable(result):
-            await result
+    try:
 
-    _runner()
+        @pulumi.runtime.test
+        async def _runner() -> None:
+            configure_pulumi_mocks(mocks, project=project, stack=stack, preview=preview)
+            result = fn()
+            if inspect.isawaitable(result):
+                await result
+
+        _runner()
+    finally:
+        all_tasks = list(asyncio.all_tasks(loop))
+        pending = [task for task in all_tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        for task in all_tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        settings_proxy = cast(Any, SETTINGS)
+        settings_proxy.rpc_manager.clear()
+        settings_proxy.outputs.clear()
+        loop.set_exception_handler(lambda _loop, _context: None)
+        loop.close()
+        # Prépare une boucle vierge pour le test suivant (certains tests instancient
+        # `pulumi.Output.secret(...)` avant d'appeler `run_with_pulumi_mocks`).
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def get_exported_outputs() -> dict[str, Any]:
