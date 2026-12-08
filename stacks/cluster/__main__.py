@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict, TypeIs
+from urllib.parse import urlsplit
 
 import pulumi
 import pulumi_kubernetes as k8s
@@ -19,7 +20,12 @@ if _STACKS_DIR not in sys.path:
     sys.path.append(_STACKS_DIR)
 
 from cluster.outputs import ClusterStackOutput, ClusterStackSecrets  # noqa: E402
-from network import NetworkStackOutput, get_network_stack_output  # noqa: E402
+from network import (  # noqa: E402
+    NetworkStackOutput,
+    NetworkStackSecrets,
+    get_network_stack_output,
+    get_network_stack_secrets,
+)
 
 _FIXED_CNI = "cilium"
 _FIXED_DELETE_ADDITIONAL_RESOURCES = False
@@ -33,6 +39,9 @@ _ACME_SERVER_STAGING = "https://acme-staging-v02.api.letsencrypt.org/directory"
 _TRAEFIK_HELM_REPO = "https://traefik.github.io/charts"
 _CERT_MANAGER_HELM_REPO = "https://charts.jetstack.io"
 _KEDA_HELM_REPO = "https://kedacore.github.io/charts"
+_GRAFANA_HELM_REPO = "https://grafana.github.io/helm-charts"
+_MONITORING_NAMESPACE = "monitoring"
+_COCKPIT_METRICS_SECRET_NAME = "cockpit-metrics-push-secret"
 _HELM_TIMEOUT_SECONDS = 600
 
 _DEFAULT_KAPSULE_VERSION = "1.37.2"
@@ -62,6 +71,7 @@ _DEFAULT_TRAEFIK_REPLICAS_PROD = 2
 _DEFAULT_TRAEFIK_CHART_VERSION = "43.0.0"
 _DEFAULT_CERT_MANAGER_CHART_VERSION = "v1.21.3"
 _DEFAULT_KEDA_CHART_VERSION = "2.21.1"
+_DEFAULT_K8S_MONITORING_CHART_VERSION = "4.6.2"
 _DEFAULT_ACME_EMAIL = "document.ia.admin@beta.gouv.fr"
 
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
@@ -110,6 +120,8 @@ class ClusterStackConfig:
     cert_manager_enable_staging_issuer: bool = False
     acme_email: str = _DEFAULT_ACME_EMAIL
     keda_chart_version: str = _DEFAULT_KEDA_CHART_VERSION
+    metrics_enabled: bool = True
+    k8s_monitoring_chart_version: str = _DEFAULT_K8S_MONITORING_CHART_VERSION
     target_envs: Sequence[str] | None = None
 
 
@@ -126,6 +138,9 @@ class ClusterStackResources(TypedDict):
     cluster_issuer_prod: k8s.apiextensions.CustomResource
     cluster_issuer_staging: k8s.apiextensions.CustomResource | None
     keda_release: k8s.helm.v3.Release
+    monitoring_namespace: k8s.core.v1.Namespace | None
+    cockpit_metrics_secret: k8s.core.v1.Secret | None
+    k8s_monitoring_release: k8s.helm.v3.Release | None
     stack_data: dict[str, Any]
     stack_secrets: dict[str, Any]
 
@@ -221,6 +236,16 @@ def load_cluster_config(
         _DEFAULT_KEDA_CHART_VERSION if raw_keda_ver is None else raw_keda_ver.strip()
     )
 
+    raw_metrics_enabled = config.get_bool("metrics_enabled")
+    metrics_enabled = True if raw_metrics_enabled is None else raw_metrics_enabled
+
+    raw_k8s_monitoring_ver = config.get("k8s_monitoring_chart_version")
+    k8s_monitoring_chart_version = (
+        _DEFAULT_K8S_MONITORING_CHART_VERSION
+        if raw_k8s_monitoring_ver is None
+        else raw_k8s_monitoring_ver.strip()
+    )
+
     raw_target_envs = config.get_object("target_envs")
     target_envs: tuple[str, ...] | None
     if raw_target_envs is None:
@@ -257,6 +282,8 @@ def load_cluster_config(
         cert_manager_enable_staging_issuer=cert_manager_enable_staging_issuer,
         acme_email=acme_email,
         keda_chart_version=keda_chart_version,
+        metrics_enabled=metrics_enabled,
+        k8s_monitoring_chart_version=k8s_monitoring_chart_version,
         target_envs=target_envs,
     )
 
@@ -377,6 +404,10 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
     _validate_helm_version(cfg.traefik_chart_version, "traefik")
     _validate_helm_version(cfg.cert_manager_chart_version, "cert-manager")
     _validate_helm_version(cfg.keda_chart_version, "keda")
+
+    if not isinstance(cfg.metrics_enabled, bool):
+        raise ValueError(f"metrics_enabled doit être un booléen (reçu : {cfg.metrics_enabled!r}).")
+    _validate_helm_version(cfg.k8s_monitoring_chart_version, "k8s-monitoring")
 
     if not isinstance(cfg.cert_manager_enable_staging_issuer, bool):
         raise ValueError(
@@ -590,6 +621,74 @@ def _build_traefik_values(
     return values
 
 
+def _validate_https_endpoint_url(raw_url: object, field_name: str) -> str:
+    """Valide une URL HTTPS non vide sans identifiants embarqués ni caractères de contrôle."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{field_name} invalide : URL HTTPS non vide requise.")
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name} invalide : espaces ou caractères de contrôle interdits.")
+    parsed = urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"{field_name} invalide : les identifiants embarqués dans l'URL sont interdits "
+            "(valeur masquée)."
+        )
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(
+            f"{field_name} invalide : URL en 'https://' avec hôte valide requise ({raw_url!r})."
+        )
+    return cleaned
+
+
+def _resolve_required_secret(mapping: Mapping[str, object], key: str, source: str) -> str:
+    """Résout un champ secret non vide depuis un output amont sans jamais exposer sa valeur."""
+    value = mapping.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Secret {key!r} absent ou vide dans {source} (valeur masquée).")
+    return value.strip()
+
+
+def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str, Any]:
+    """Construit les values Helm `grafana/k8s-monitoring` (clusterMetrics only, 0 secret)."""
+    return {
+        "cluster": {"name": f"docia-{env}"},
+        "global": {"scrapeInterval": "60s"},
+        "destinations": {
+            "cockpitMetrics": {
+                "type": "prometheus",
+                "url": cockpit_metrics_url,
+                "auth": {
+                    "type": "bearerToken",
+                    "bearerTokenKey": "bearerToken",
+                },
+                "secret": {
+                    "create": False,
+                    "name": _COCKPIT_METRICS_SECRET_NAME,
+                    "namespace": _MONITORING_NAMESPACE,
+                },
+                "extraLabels": {"env": env},
+            }
+        },
+        "clusterMetrics": {
+            "enabled": True,
+            "node-exporter": {"enabled": False},
+            "windows-exporter": {"enabled": False},
+            "opencost": {"enabled": False},
+            "kepler": {"enabled": False},
+            "kube-state-metrics": {"nodeSelector": {"workload": "api-system"}},
+        },
+        "alloy-metrics": {
+            "enabled": True,
+            "controller": {"nodeSelector": {"workload": "api-system"}},
+        },
+        "podLogs": {"enabled": False},
+        "clusterEvents": {"enabled": False},
+        "applicationObservability": {"enabled": False},
+        "autoInstrumentation": {"enabled": False},
+    }
+
+
 def _build_cluster_issuer_spec(server: str, email: str, account_key_secret: str) -> dict[str, Any]:
     """Construit la spec ACME HTTP-01 d'un `ClusterIssuer` cert-manager via Traefik."""
     return {
@@ -614,9 +713,16 @@ def build_cluster_stack(
     ctx: InfraContext,
     cfg: ClusterStackConfig,
     network_output: pulumi.Output[NetworkStackOutput],
+    *,
+    network_secrets: pulumi.Output[NetworkStackSecrets] | None = None,
 ) -> ClusterStackResources:
     """Construit la stack Layer 3 `cluster` et exporte `stack_data` et `stack_secrets`."""
     normalized_target_envs = validate_cluster_config(ctx, cfg)
+    if cfg.metrics_enabled and network_secrets is None:
+        raise ValueError(
+            "network_secrets est requis lorsque metrics_enabled=True (fail-closed : "
+            "le token Cockpit Metrics est nécessaire pour déployer k8s-monitoring)."
+        )
     project_id = ctx.require_project_id()
 
     # 1. Consommation & validation stricte du contrat amont `stacks/network`
@@ -831,6 +937,78 @@ def build_cluster_stack(
         opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
 
+    # 8b. Collecte des métriques Kubernetes (Kapsule -> Scaleway Cockpit Metrics via Alloy)
+    monitoring_namespace: k8s.core.v1.Namespace | None = None
+    cockpit_metrics_secret: k8s.core.v1.Secret | None = None
+    k8s_monitoring_release: k8s.helm.v3.Release | None = None
+    if cfg.metrics_enabled:
+        assert network_secrets is not None
+        cockpit_metrics_url = network_output.apply(
+            lambda out: _validate_https_endpoint_url(
+                out.get("cockpit_metrics_url"),
+                "NetworkStackOutput.cockpit_metrics_url",
+            )
+        )
+        cockpit_metrics_token = pulumi.Output.secret(
+            network_secrets.apply(
+                lambda sec: _resolve_required_secret(
+                    sec,
+                    "cockpit_metrics_token",
+                    "NetworkStackSecrets",
+                )
+            )
+        )
+
+        monitoring_namespace = k8s.core.v1.Namespace(
+            ctx.resource_name("ns", _MONITORING_NAMESPACE),
+            metadata=k8s.meta.v1.ObjectMetaArgs(
+                name=_MONITORING_NAMESPACE,
+                labels=ctx.k8s_labels("monitoring"),
+            ),
+            opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
+        )
+
+        cockpit_metrics_secret = k8s.core.v1.Secret(
+            ctx.resource_name("cockpit-metrics-secret"),
+            metadata=k8s.meta.v1.ObjectMetaArgs(
+                name=_COCKPIT_METRICS_SECRET_NAME,
+                namespace=_MONITORING_NAMESPACE,
+                labels=ctx.k8s_labels("monitoring"),
+            ),
+            type="Opaque",
+            string_data=pulumi.Output.secret({"bearerToken": cockpit_metrics_token}),
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(
+                    provider=k8s_provider,
+                    depends_on=[monitoring_namespace],
+                ),
+            ),
+        )
+
+        k8s_monitoring_values = cockpit_metrics_url.apply(
+            lambda url: _build_k8s_monitoring_values(ctx.env, url)
+        )
+        k8s_monitoring_release = k8s.helm.v3.Release(
+            ctx.resource_name("k8s-monitoring"),
+            name="k8s-monitoring",
+            chart="k8s-monitoring",
+            version=cfg.k8s_monitoring_chart_version,
+            namespace=_MONITORING_NAMESPACE,
+            create_namespace=False,
+            atomic=True,
+            cleanup_on_fail=True,
+            timeout=_HELM_TIMEOUT_SECONDS,
+            repository_opts=k8s.helm.v3.RepositoryOptsArgs(repo=_GRAFANA_HELM_REPO),
+            values=k8s_monitoring_values,
+            opts=ctx.protect_options(
+                opts=pulumi.ResourceOptions(
+                    provider=k8s_provider,
+                    depends_on=[monitoring_namespace, cockpit_metrics_secret],
+                )
+            ),
+        )
+
     # 9. Contrats typés exportés (`stack_data` 100 % non sensible, `stack_secrets` chiffré)
     stack_data: dict[str, Any] = {
         "boundary": ctx.env,
@@ -876,6 +1054,9 @@ def build_cluster_stack(
         "cluster_issuer_prod": cluster_issuer_prod,
         "cluster_issuer_staging": cluster_issuer_staging,
         "keda_release": keda_release,
+        "monitoring_namespace": monitoring_namespace,
+        "cockpit_metrics_secret": cockpit_metrics_secret,
+        "k8s_monitoring_release": k8s_monitoring_release,
         "stack_data": stack_data,
         "stack_secrets": stack_secrets,
     }
@@ -888,4 +1069,5 @@ if __name__ == "__main__":
         _ctx,
         _cfg,
         get_network_stack_output(_cfg.network_env),
+        network_secrets=get_network_stack_secrets(_cfg.network_env),
     )

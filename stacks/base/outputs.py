@@ -16,6 +16,7 @@ class BaseStackOutput(TypedDict):
     boundary_subnet_cidrs: dict[str, str]
     cockpit_grafana_url: str
     cockpit_loki_url: str
+    cockpit_metrics_url: str
     registry_namespace_id: str
     registry_endpoint: str
 

@@ -50,11 +50,12 @@ Scaleway Cockpit v2 authenticates Grafana natively via Scaleway IAM. `stacks/obs
 - `auth="anonymous"` (disables legacy basic auth).
 - `http_headers=pulumi.Output.secret({"X-Auth-Token": resolved_scw_secret_key})` (uses the operator's personal `SCW_SECRET_KEY`, wrapped as a Pulumi secret so it never leaks in diffs or unencrypted state).
 - `store_dashboard_sha256=True` (prevents drift on volatile Grafana-side fields like `version` or internal numeric `id`).
+- `delete_before_replace=True` on every `grafana.oss.Dashboard` resource so replacements on fixed dashboard UIDs never delete a newly created dashboard.
 
-### 2.2 Zero Internal UUIDs in Git (`${DOCIA_LOKI_DATASOURCE_UID}`)
+### 2.2 Zero Internal UUIDs in Git (`${DOCIA_LOKI_DATASOURCE_UID}` & `${DOCIA_METRICS_DATASOURCE_UID}`)
 
 In compliance with Core Design Goal #3 (*Zero sensitive or internal identifiers in Git*), dashboard JSON files committed under `stacks/observability/dashboards/` **must never contain hardcoded Scaleway datasource UUIDs**:
-- Dashboards reference the placeholder `"uid": "${DOCIA_LOKI_DATASOURCE_UID}"`.
+- Dashboards reference `"uid": "${DOCIA_LOKI_DATASOURCE_UID}"` for Loki and `"uid": "${DOCIA_METRICS_DATASOURCE_UID}"` for Cockpit Prometheus Metrics (overridable via `observability:grafana_metrics_datasource_name`).
 - `loaders.py` actively rejects any hardcoded UUID (all versions) found under `datasource` / `datasource.uid`.
 - At deploy time, `scaleway.observability.get_sources_output(type="logs")` dynamically discovers the Cockpit Loki source whose `push_url` matches `BaseStackOutput.cockpit_loki_url` (zero hardcoded source name), derives the synchronized Grafana datasource name (`"<source.name> - <region>"`, overridable via `observability:grafana_loki_datasource_name`), resolves its live Grafana UID via `grafana.oss.get_data_source_output`, substitutes `${DOCIA_LOKI_DATASOURCE_UID}`, and serializes canonical sorted JSON (`sort_keys=True`) to guarantee **0 diff** on subsequent previews.
 

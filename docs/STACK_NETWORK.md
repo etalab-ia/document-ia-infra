@@ -147,10 +147,12 @@ class NetworkStackOutput(TypedDict):
     lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster
     lb_public_ip: str           # Static ingress IPv4 (target for OVH DNS 'A' records)
     cockpit_loki_url: str       # Forwarded from stacks/base
+    cockpit_metrics_url: str    # Forwarded from stacks/base (Prometheus remote-write)
 
 
 class NetworkStackSecrets(TypedDict):
     cockpit_loki_token: str     # Write-only Loki push token (encrypted in stack_secrets)
+    cockpit_metrics_token: str  # Write-only Metrics push token (write_metrics=True only, consumed by stacks/cluster)
 ```
 
 ---

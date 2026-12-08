@@ -12,6 +12,7 @@ import yaml
 from infra_lib.cockpit_api import CockpitRuleGroupProvider
 
 LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
+METRICS_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_METRICS_DATASOURCE_UID}"
 
 _DASHBOARD_UID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
 _RULE_GROUP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -102,6 +103,17 @@ def _replace_placeholder(node: Any, placeholder: str, replacement: str) -> Any:
     return node
 
 
+def _contains_placeholder(node: Any, placeholder: str) -> bool:
+    """Indique récursivement si `placeholder` apparaît dans une chaîne d'un objet JSON."""
+    if isinstance(node, str):
+        return placeholder in node
+    if isinstance(node, dict):
+        return any(_contains_placeholder(val, placeholder) for val in node.values())
+    if isinstance(node, list):
+        return any(_contains_placeholder(item, placeholder) for item in node)
+    return False
+
+
 def load_dashboards(dashboards_dir: Path) -> list[LoadedDashboard]:
     """Charge et valide tous les dashboards `*.json` d'un dossier, triés alphabétiquement."""
     if not dashboards_dir.is_dir():
@@ -169,8 +181,13 @@ def load_dashboards(dashboards_dir: Path) -> list[LoadedDashboard]:
     return loaded
 
 
-def render_dashboard_json(dashboard: LoadedDashboard, loki_datasource_uid: str) -> str:
-    """Injecte l'UID Grafana de la datasource Loki et sérialise en JSON canonique trié."""
+def render_dashboard_json(
+    dashboard: LoadedDashboard,
+    loki_datasource_uid: str,
+    *,
+    metrics_datasource_uid: str | None = None,
+) -> str:
+    """Injecte les UIDs Grafana des datasources Loki et Metrics et sérialise en JSON canonique."""
     clean_uid = loki_datasource_uid.strip()
     if not clean_uid:
         raise ValueError(
@@ -182,6 +199,20 @@ def render_dashboard_json(dashboard: LoadedDashboard, loki_datasource_uid: str) 
         LOKI_DATASOURCE_UID_PLACEHOLDER,
         clean_uid,
     )
+    if _contains_placeholder(rendered, METRICS_DATASOURCE_UID_PLACEHOLDER):
+        clean_metrics_uid = (
+            metrics_datasource_uid.strip() if isinstance(metrics_datasource_uid, str) else ""
+        )
+        if not clean_metrics_uid:
+            raise ValueError(
+                f"Le dashboard {dashboard.uid!r} référence {METRICS_DATASOURCE_UID_PLACEHOLDER!r}, "
+                "mais l'UID de la datasource Metrics Grafana est absent ou vide (fail-closed)."
+            )
+        rendered = _replace_placeholder(
+            rendered,
+            METRICS_DATASOURCE_UID_PLACEHOLDER,
+            clean_metrics_uid,
+        )
     return json.dumps(rendered, sort_keys=True, ensure_ascii=False)
 
 

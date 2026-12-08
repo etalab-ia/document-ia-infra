@@ -16,3 +16,5 @@ config:
   cluster:cert_manager_enable_staging_issuer: "false"
   cluster:acme_email: "document.ia.admin@beta.gouv.fr"
   cluster:keda_chart_version: "2.21.1"
+  cluster:metrics_enabled: "true"
+  cluster:k8s_monitoring_chart_version: "4.6.2"

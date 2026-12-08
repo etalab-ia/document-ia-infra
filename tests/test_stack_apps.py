@@ -145,13 +145,17 @@ def _mock_base_output() -> BaseStackOutput:
         },
         "cockpit_grafana_url": "https://mock.dashboard.obs.fr-par.scw.cloud",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
         "registry_namespace_id": "fr-par/ns-registry-id",
         "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
     }
 
 
 def _mock_network_secrets() -> NetworkStackSecrets:
-    return {"cockpit_loki_token": "mock-cockpit-loki-token"}
+    return {
+        "cockpit_loki_token": "mock-cockpit-loki-token",
+        "cockpit_metrics_token": "mock-cockpit-metrics-token",
+    }
 
 
 def _mock_data_output(env: str = "staging", **overrides: Any) -> DataStackOutput:
