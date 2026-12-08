@@ -45,6 +45,17 @@ from pulumi_mocks import (
 
 _PROJECT_ID = "11111111-2222-4333-8444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_SAMPLE_BASTION_HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBastionHostKeyForUnitTestsOnly012345678"
+)
+_SAMPLE_NETWORK_JSON = json.dumps(
+    {
+        "stack_data": {
+            "pgw_public_ip": "198.51.100.10",
+            "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+        }
+    }
+)
 
 # Identifiants synthétiques construits dynamiquement (zéro motif littéral Gitleaks dans le dépôt)
 _TEST_APP_ID = "11111111-2222-4333-8444-555555555551"
@@ -99,6 +110,7 @@ def _mock_network_output(*, boundary: str = "staging") -> NetworkStackOutput:
         "pgw_id": f"fr-par-1/pgw-documentia-{boundary}-id",
         "pgw_network_id": f"fr-par-1/pgw-net-documentia-{boundary}-id",
         "pgw_public_ip": "198.51.100.10",
+        "pgw_bastion_host_key": None,
         "lb_reserved_ip_id": f"fr-par-1/lb-ip-documentia-{boundary}-id",
         "lb_public_ip": "203.0.113.20",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
@@ -1088,7 +1100,7 @@ def test_db_main_connection_opens_tunnel_and_copies_password_without_leaking(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/data"* ]]; then
   if [[ "$*" == *"--show-secrets"* ]]; then
     echo '{data_secret}'
@@ -1115,6 +1127,8 @@ fi
     env.pop("DATA_BASTION_ENV", None)
     env.pop("DATA_BASTION_PORT", None)
     env.pop("DATA_PG_TUNNEL_PORT", None)
+    env.pop("DATA_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("DATA_BASTION_HOST_KEY", None)
     env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
     env.pop("NO_CLIPBOARD", None)
     env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
@@ -1130,17 +1144,16 @@ fi
     assert res.returncode == 0, res.stderr
 
     ssh_calls = ssh_log.read_text(encoding="utf-8")
-    expected_known_hosts = runtime_dir / "ssh_known_hosts"
     assert ssh_calls.startswith("-N ")
     assert "-L 127.0.0.1:15433:172.16.4.10:5432" in ssh_calls
     assert f"-i {key_file}" in ssh_calls
     assert "-o IdentitiesOnly=yes" in ssh_calls
-    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "accept-new" not in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-pg-main." in ssh_calls
     assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
     assert "ExitOnForwardFailure=yes" in ssh_calls
     assert "BatchMode=yes" in ssh_calls
-    assert expected_known_hosts.is_file()
-    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
 
     assert clipboard_file.read_text(encoding="utf-8") == expected_secret
     assert expected_secret not in res.stdout
@@ -1198,7 +1211,7 @@ def test_db_main_connection_rejects_non_rfc1918_host(tmp_path: Path) -> None:
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
   echo '{bad_pg_payload}'
 fi
@@ -1289,7 +1302,7 @@ def test_redis_connection_opens_tunnel_writes_0600_ca_and_cleans_up(tmp_path: Pa
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/data"* ]]; then
   if [[ "$*" == *"--show-secrets"* ]]; then
     cat <<'JSON'
@@ -1331,6 +1344,8 @@ exit 0
     env.pop("DATA_BASTION_ENV", None)
     env.pop("DATA_BASTION_PORT", None)
     env.pop("DATA_REDIS_TUNNEL_PORT", None)
+    env.pop("DATA_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("DATA_BASTION_HOST_KEY", None)
     env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
     env.pop("NO_CLIPBOARD", None)
     env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
@@ -1346,17 +1361,16 @@ exit 0
     assert res.returncode == 0, res.stderr
 
     ssh_calls = ssh_log.read_text(encoding="utf-8")
-    expected_known_hosts = runtime_dir / "ssh_known_hosts"
     assert ssh_calls.startswith("-N ")
     assert "-L 127.0.0.1:16379:172.16.4.20:6379" in ssh_calls
     assert f"-i {key_file}" in ssh_calls
     assert "-o IdentitiesOnly=yes" in ssh_calls
-    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "accept-new" not in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-redis." in ssh_calls
     assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
     assert "ExitOnForwardFailure=yes" in ssh_calls
     assert "BatchMode=yes" in ssh_calls
-    assert expected_known_hosts.is_file()
-    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
 
     # Certificat CA écrit en 0600 pendant l'exécution puis nettoyé par trap EXIT
     ca_info = json.loads(ca_check_log.read_text(encoding="utf-8"))
@@ -1424,7 +1438,7 @@ def test_redis_connection_rejects_non_rfc1918_host(tmp_path: Path) -> None:
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
   echo '{bad_redis_payload}'
 fi
@@ -1477,7 +1491,7 @@ def test_redis_connection_rejects_invalid_ca_cert(tmp_path: Path) -> None:
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
   echo '{payload}'
 fi
@@ -1503,4 +1517,88 @@ fi
     )
     assert res.returncode != 0
     assert "Certificat CA TLS Redis absent ou invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("script_name", "cli_args"),
+    [
+        ("dbMainConnection.sh", ["staging", "api"]),
+        ("redisConnection.sh", ["staging"]),
+    ],
+)
+def test_data_connection_scripts_fail_closed_without_pinned_host_key(
+    tmp_path: Path,
+    script_name: str,
+    cli_args: list[str],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_public = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+                "pg_main_db_name": MAIN_DB_NAME,
+                "pg_main_api_user": "docia_staging_api",
+                "redis_private_host": "172.16.4.20",
+                "redis_port": 6379,
+                "redis_tls_enabled": True,
+            },
+            "stack_secrets": "[secret]",
+        }
+    )
+    data_secret = json.dumps(
+        {
+            "stack_data": {},
+            "stack_secrets": {
+                "pg_main_api_password": _dummy_data_sentinel("pg-api"),
+                "redis_username": "docia_staging_redis",
+                "redis_password": _dummy_data_sentinel("redis"),
+                "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
+            },
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10", "pgw_bastion_host_key": null}}}}'
+elif [[ "$*" == *"--show-secrets"* ]]; then
+  cat <<'JSON'
+{data_secret}
+JSON
+else
+  echo '{data_public}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("DATA_SSH_KEY_FILE", None)
+    env.pop("DATA_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("DATA_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["NO_CLIPBOARD"] = "1"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / script_name), *cli_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "non pinnée (mode fail-closed : StrictHostKeyChecking=yes)" in res.stderr
+    assert "DATA_SSH_KNOWN_HOSTS_FILE" in res.stderr
     assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr

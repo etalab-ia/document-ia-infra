@@ -87,6 +87,9 @@ if [ -z "$BASTION_IP" ]; then
 fi
 validate_ipv4 "$BASTION_IP" "pgw_public_ip"
 
+BASTION_HOST_KEY="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_bastion_host_key // empty')"
+BASTION_HOST_KEY="${DATA_BASTION_HOST_KEY:-$BASTION_HOST_KEY}"
+
 DATA_SECRETS_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/data" stack output --stack "$ENV" --json --show-secrets)"
 REDIS_USER="$(printf '%s' "$DATA_SECRETS_JSON" | jq -r '.stack_secrets.redis_username // empty')"
 REDIS_PASS="$(printf '%s' "$DATA_SECRETS_JSON" | jq -r '.stack_secrets.redis_password // empty')"
@@ -147,7 +150,14 @@ printf '%s\n' "$REDIS_CA_CERT" > "$REDIS_CA_FILE"
 chmod 600 "$REDIS_CA_FILE"
 unset REDIS_CA_CERT
 
-prepare_known_hosts_file "$TMP_DIR"
+prepare_pinned_known_hosts_file \
+  "$TMP_DIR" \
+  "$BASTION_IP" \
+  "$BASTION_PORT" \
+  "$BASTION_HOST_KEY" \
+  "${DATA_SSH_KNOWN_HOSTS_FILE:-}" \
+  "DATA_SSH_KNOWN_HOSTS_FILE" \
+  "$BASTION_ENV"
 
 cat <<EOF
 ================================================================================
@@ -171,7 +181,7 @@ ssh -N \
   -o ServerAliveInterval=15 \
   -o ServerAliveCountMax=3 \
   -o ConnectTimeout=10 \
-  -o StrictHostKeyChecking=accept-new \
+  -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
   ${SSH_IDENTITY_ARGS[@]+"${SSH_IDENTITY_ARGS[@]}"} \
   -L "127.0.0.1:${LOCAL_PORT}:${REDIS_HOST}:${REDIS_PORT}" \

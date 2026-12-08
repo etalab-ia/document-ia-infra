@@ -67,6 +67,8 @@ require_bins ssh jq pulumi
 resolve_analytics_ssh_env
 fetch_analytics_tunnel_endpoints
 
+BASTION_HOST_KEY="${ANALYTICS_BASTION_HOST_KEY:-${BASTION_HOST_KEY:-}}"
+
 umask 077
 SOCK_DIR="$(mktemp -d /tmp/docia-tun.XXXXXX)"
 chmod 700 "$SOCK_DIR"
@@ -82,7 +84,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-prepare_known_hosts_file "$SOCK_DIR"
+prepare_pinned_known_hosts_file \
+  "$SOCK_DIR" \
+  "$BASTION_IP" \
+  "$BASTION_PORT" \
+  "$BASTION_HOST_KEY" \
+  "${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-}" \
+  "ANALYTICS_SSH_KNOWN_HOSTS_FILE" \
+  "$BASTION_ENV"
 
 echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"
 if ! ssh -M -S "$CTL_SOCK" -f -N \
@@ -92,7 +101,7 @@ if ! ssh -M -S "$CTL_SOCK" -f -N \
   -o ServerAliveInterval=15 \
   -o ServerAliveCountMax=3 \
   -o ConnectTimeout=10 \
-  -o StrictHostKeyChecking=accept-new \
+  -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
   ${SSH_IDENTITY_ARGS[@]+"${SSH_IDENTITY_ARGS[@]}"} \
   -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \

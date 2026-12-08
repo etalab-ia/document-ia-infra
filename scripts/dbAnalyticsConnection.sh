@@ -30,6 +30,8 @@ require_bins ssh jq pulumi
 resolve_analytics_ssh_env
 fetch_analytics_tunnel_endpoints
 
+BASTION_HOST_KEY="${ANALYTICS_BASTION_HOST_KEY:-${BASTION_HOST_KEY:-}}"
+
 DB_USER=""
 DB_PASS=""
 
@@ -105,7 +107,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-prepare_known_hosts_file "$TMP_DIR"
+prepare_pinned_known_hosts_file \
+  "$TMP_DIR" \
+  "$BASTION_IP" \
+  "$BASTION_PORT" \
+  "$BASTION_HOST_KEY" \
+  "${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-}" \
+  "ANALYTICS_SSH_KNOWN_HOSTS_FILE" \
+  "$BASTION_ENV"
 
 cat <<EOF
 ================================================================================
@@ -128,7 +137,7 @@ ssh -N \
   -o ServerAliveInterval=15 \
   -o ServerAliveCountMax=3 \
   -o ConnectTimeout=10 \
-  -o StrictHostKeyChecking=accept-new \
+  -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="${KNOWN_HOSTS_FILE}" \
   ${SSH_IDENTITY_ARGS[@]+"${SSH_IDENTITY_ARGS[@]}"} \
   -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \

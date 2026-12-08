@@ -230,8 +230,10 @@ def build_postgres_main_stack(
     )
     provider_port: pulumi.Input[int] = pg_main_port if direct_connect else _resolve_tunnel_port()
 
-    # Lier la validation de pg_main_private_host et pg_main_port aux ressources/outputs
-    # afin qu'un output amont invalide échoue au plan même en mode tunnel SSH.
+    # Intentionally discard values[1] (pg_main_private_host) and values[2] (pg_main_port)
+    # when returning values[0] (pg_main_db_name). This forces Pulumi to evaluate and validate
+    # both upstream DataStackOutput fields at plan time even in SSH tunnel mode (where
+    # provider_host/provider_port point to 127.0.0.1:<tunnel_port>) — do not simplify away.
     validated_db_name = pulumi.Output.all(
         pg_main_db_name,
         pg_main_private_host,

@@ -37,6 +37,9 @@ from pulumi_mocks import (
 
 _PROJECT_ID = "11111111-2222-3333-4444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_SAMPLE_BASTION_HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBastionHostKeyForUnitTestsOnly012345678"
+)
 _EXPECTED_TABLE_PRIVS = ["SELECT", "INSERT", "UPDATE", "DELETE"]
 _EXPECTED_SEQUENCE_PRIVS = ["USAGE", "SELECT", "UPDATE"]
 
@@ -783,7 +786,14 @@ def test_with_main_db_tunnel_opens_ssh_tunnel_and_exports_port(tmp_path: Path) -
             }
         }
     )
-    network_payload = json.dumps({"stack_data": {"pgw_public_ip": "198.51.100.10"}})
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
     _write_executable(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
@@ -825,6 +835,9 @@ fi
     assert "-L 127.0.0.1:15433:172.16.4.10:5432" in ssh_calls
     assert f"-i {key_file}" in ssh_calls
     assert "-o IdentitiesOnly=yes" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "accept-new" not in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-main-tun." in ssh_calls
     assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
 
     pulumi_calls = pulumi_log.read_text(encoding="utf-8").splitlines()
@@ -854,6 +867,22 @@ def test_with_main_db_tunnel_topology_b_network_boundary_and_bastion_override(
             }
         }
     )
+    sandbox_net = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.30",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
+    non_prod_net = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.20",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
     _write_executable(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
@@ -862,9 +891,9 @@ if [[ "$*" == *"stacks/data"* ]]; then
 elif [[ "$*" == *"stacks/network"* ]]; then
   echo "$*" >> "{network_queries_log}"
   if [[ "$*" == *"--stack sandbox"* ]]; then
-    echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.30"}}}}'
+    echo '{sandbox_net}'
   else
-    echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.20"}}}}'
+    echo '{non_prod_net}'
   fi
 else
   exit 0
@@ -930,7 +959,14 @@ def test_with_main_db_tunnel_ignores_analytics_known_hosts_env_var(tmp_path: Pat
             }
         }
     )
-    network_payload = json.dumps({"stack_data": {"pgw_public_ip": "198.51.100.10"}})
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
     _write_executable(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
@@ -966,8 +1002,8 @@ fi
     )
     assert res.returncode == 0, res.stderr
     ssh_calls = ssh_log.read_text(encoding="utf-8")
-    expected_known_hosts = runtime_dir / "ssh_known_hosts"
-    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-main-tun." in ssh_calls
     assert str(analytics_known_hosts) not in ssh_calls
     assert not analytics_known_hosts.exists()
 
@@ -995,7 +1031,14 @@ def test_with_main_db_tunnel_cleans_up_control_socket_on_exit(
             }
         }
     )
-    network_payload = json.dumps({"stack_data": {"pgw_public_ip": "198.51.100.10"}})
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
     _write_executable(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
@@ -1075,7 +1118,14 @@ def test_with_main_db_tunnel_rejects_symlink_ssh_key_and_known_hosts(tmp_path: P
             }
         }
     )
-    network_payload = json.dumps({"stack_data": {"pgw_public_ip": "198.51.100.10"}})
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
     _write_executable(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
@@ -1222,3 +1272,336 @@ def test_makefile_routes_postgres_main_to_tunnel_script() -> None:
     for cmd in ("preview", "up", "refresh", "destroy"):
         assert f'@bash scripts/with_main_db_tunnel.sh {cmd} "$(env)"' in makefile_content
     assert "Layer 2B (par env, SSH via Bastion) : stacks/postgres_main" in makefile_content
+
+
+def test_with_main_db_tunnel_writes_ephemeral_pinned_known_hosts_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    kh_check_log = tmp_path / "kh_check.json"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+elif [[ "$*" == *"stacks/network"* ]]; then
+  echo '{network_payload}'
+else
+  exit 0
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f"""#!/usr/bin/env bash
+"{sys.executable}" - "$@" <<'PY'
+import json, os, stat, sys
+kh_path = ""
+for arg in sys.argv[1:]:
+    if arg.startswith("UserKnownHostsFile="):
+        kh_path = arg.split("=", 1)[1]
+assert kh_path, f"UserKnownHostsFile missing in {{sys.argv}}"
+mode = stat.S_IMODE(os.stat(kh_path).st_mode)
+content = open(kh_path, encoding="utf-8").read()
+with open("{kh_check_log}", "w", encoding="utf-8") as f:
+    json.dump({{"path": kh_path, "mode": mode, "content": content}}, f)
+PY
+exit 0
+""",
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env.pop("MAIN_DB_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("MAIN_DB_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    info = json.loads(kh_check_log.read_text(encoding="utf-8"))
+    assert info["mode"] == 0o600
+    assert info["content"] == f"[198.51.100.10]:61000 {_SAMPLE_BASTION_HOST_KEY}\n"
+    assert not Path(info["path"]).exists()
+
+
+def test_with_main_db_tunnel_uses_existing_non_empty_known_hosts_override(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_log = tmp_path / "ssh.log"
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+    custom_kh = tmp_path / "custom_known_hosts"
+    custom_kh.write_text(f"[198.51.100.10]:61000 {_SAMPLE_BASTION_HOST_KEY}\n", encoding="utf-8")
+    custom_kh.chmod(0o600)
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    # pgw_bastion_host_key absent dans network : le fichier pré-rempli prend le relais
+    network_payload = json.dumps({"stack_data": {"pgw_public_ip": "198.51.100.10"}})
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+elif [[ "$*" == *"stacks/network"* ]]; then
+  echo '{network_payload}'
+else
+  exit 0
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        f'#!/usr/bin/env bash\necho "$*" >> "{ssh_log}"\nexit 0\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env.pop("MAIN_DB_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["MAIN_DB_SSH_KNOWN_HOSTS_FILE"] = str(custom_kh)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    ssh_calls = ssh_log.read_text(encoding="utf-8")
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert f"-o UserKnownHostsFile={custom_kh}" in ssh_calls
+
+
+def test_with_main_db_tunnel_fails_closed_without_pinned_key_or_known_hosts(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    network_payload = json.dumps(
+        {"stack_data": {"pgw_public_ip": "198.51.100.10", "pgw_bastion_host_key": None}}
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+else
+  echo '{network_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env.pop("MAIN_DB_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("MAIN_DB_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "non pinnée (mode fail-closed : StrictHostKeyChecking=yes)" in res.stderr
+    assert "make up stack=network env=staging" in res.stderr
+    assert "stack_data.pgw_bastion_host_key" in res.stderr
+    assert "MAIN_DB_SSH_KNOWN_HOSTS_FILE" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize("case", ["missing", "empty"])
+def test_with_main_db_tunnel_rejects_missing_or_empty_known_hosts_override(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    kh_file = tmp_path / f"{case}_known_hosts"
+    if case == "empty":
+        kh_file.write_text("", encoding="utf-8")
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+            }
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+else
+  echo '{network_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["MAIN_DB_SSH_KNOWN_HOSTS_FILE"] = str(kh_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Fichier known_hosts introuvable ou vide (MAIN_DB_SSH_KNOWN_HOSTS_FILE)" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+    if case == "missing":
+        assert not kh_file.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_host_key",
+    [
+        "ssh-dss AAAAB3NzaC1kc3MAAACBAMockWeakDsaHostKey0123456789==",
+        f"[198.51.100.10]:61000 {_SAMPLE_BASTION_HOST_KEY}",
+        f"{_SAMPLE_BASTION_HOST_KEY} trailing-comment",
+        f"{_SAMPLE_BASTION_HOST_KEY}\n* {_SAMPLE_BASTION_HOST_KEY}",
+    ],
+)
+def test_with_main_db_tunnel_rejects_malformed_bastion_host_key(
+    tmp_path: Path,
+    bad_host_key: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    network_payload = json.dumps(
+        {"stack_data": {"pgw_public_ip": "198.51.100.10", "pgw_bastion_host_key": bad_host_key}}
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+else
+  echo '{network_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env.pop("MAIN_DB_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("MAIN_DB_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "Clé d'hôte SSH invalide" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr

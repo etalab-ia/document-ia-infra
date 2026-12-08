@@ -18,6 +18,7 @@ All Scaleway and Pulumi resources follow the canonical naming convention generat
 | `scaleway.network.PublicGatewayIp` | `scaleway:network/publicGatewayIp:PublicGatewayIp` | `pgw-ip-documentia-prod` | `True` / `False` |
 | `scaleway.network.PublicGateway` | `scaleway:network/publicGateway:PublicGateway` | `pgw-documentia-prod` | `True` / `False` |
 | `scaleway.network.GatewayNetwork` | `scaleway:network/gatewayNetwork:GatewayNetwork` | `pgw-net-documentia-prod` | `True` / `False` |
+| `BastionHostKey` *(when `bastion_enabled=True`)* | `pulumi-python:dynamic:Resource` | `pgw-bastion-host-key-documentia-prod` | `False` / `False` |
 | `scaleway.loadbalancers.Ip` | `scaleway:loadbalancers/ip:Ip` | `lb-ip-documentia-prod` | `True` / `False` |
 | `scaleway.observability.Token` | `scaleway:observability/token:Token` | `loki-push-documentia-prod` | `False` / `False` |
 
@@ -54,7 +55,7 @@ flowchart LR
     LB_IP["scaleway.loadbalancers.Ip<br/>lb-ip-documentia-env (IPv4)"]
     TOK["scaleway.observability.Token<br/>loki-push-documentia-env (write_logs=True only)"]
 
-    GW_NET --> OUT[["Export: stack_data<br/>NetworkStackOutput (12 non-sensitive keys)"]]
+    GW_NET --> OUT[["Export: stack_data<br/>NetworkStackOutput (13 non-sensitive keys)"]]
     LB_IP --> OUT
     BASE --> OUT
     TOK --> SEC[["Export: stack_secrets (encrypted)<br/>NetworkStackSecrets (cockpit_loki_token)"]]
@@ -89,6 +90,10 @@ Scaleway's Public Gateway SSH Bastion is a TCP port-forwarding relay (no interac
   - `bastion_enabled=False` by default in `stacks/network/Pulumi.prod.yaml` and `load_network_config(..., is_prod=True)`, providing zero SSH attack surface 99.9% of the time (ADR-008 & Issue #8 AC-2) while allowing clean `make preview stack=network env=prod` from Git.
   - When temporarily enabled in break-glass mode (`network:bastion_enabled: "true"`), `validate_network_config()` fails closed during `pulumi preview` unless `bastion_allowed_ips` is provided, non-empty, and every entry is a strict public routable IPv4 CIDR with prefix length `>= /16` (blocking `/0`, `/1`+`/1`, `/8`, `/15`, RFC 1918, loopback, link-local, CGNAT, multicast, reserved, and IPv6).
   - `stacks/network/Pulumi.prod.yaml` intentionally omits `network:bastion_allowed_ips` in Git so personal/operator IPs are never committed to this public repository.
+- **Automatic Stateless SSH Host Key Pinning (`BastionHostKey` → `stack_data.pgw_bastion_host_key`)**:
+  - Whenever `bastion_enabled=True` (always-on in `staging`/`sandbox`, or during temporary break-glass activation in `prod`), `stacks/network` provisions a native Python `pulumi.dynamic.Resource` (`BastionHostKey`, `protect=False`) that captures the Public Gateway Ed25519 SSH host key once via `ssh-keyscan` (with retry/backoff and strict `<key_type> <base64_blob>` validation) and pins it in the encrypted Pulumi S3 state under `stack_data.pgw_bastion_host_key`.
+  - `BastionHostKeyProvider.diff()` only triggers replacement if `pgw_id`, `pgw_public_ip`, or `bastion_port` changes — the pinned key is never re-scanned on routine updates, eliminating manual config loops and TOFU drift. When `bastion_enabled=False` (default in `prod`), `BastionHostKey` is not created and `pgw_bastion_host_key` is `None`.
+  - All tunnel scripts (`scripts/with_*_tunnel.sh`, `scripts/db*Connection.sh`, `scripts/redisConnection.sh`) read `stack_data.pgw_bastion_host_key`, materialize an ephemeral `0600` `known_hosts` file, and enforce fail-closed **`StrictHostKeyChecking=yes`** (zero `accept-new` / zero TOFU).
 
 ### 3.2 Pulumi Destruction Protection (`protect=True`) in Production
 
@@ -138,6 +143,7 @@ class NetworkStackOutput(TypedDict):
     pgw_id: str
     pgw_network_id: str
     pgw_public_ip: str          # Static NAT egress IPv4 & SSH Bastion host
+    pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
     lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster
     lb_public_ip: str           # Static ingress IPv4 (target for OVH DNS 'A' records)
     cockpit_loki_url: str       # Forwarded from stacks/base
@@ -197,11 +203,16 @@ Verify each Stage Gate criterion:
    scw lb ip list zone=fr-par-1
    ```
    Confirm exact CIDRs (`172.16.4.0/22`, `172.16.8.0/22`, `172.16.12.0/22`) inside `vpc-documentia-shared`.
-2. **SSH Bastion Connectivity**:
+2. **SSH Bastion Host Key Pinning (Automatic via `BastionHostKey`)**:
+   ```bash
+   # Confirm BastionHostKey captured and exported the Ed25519 host key (non-null when bastion_enabled=true)
+   pulumi -C stacks/network stack output stack_data --stack staging --json | jq -r ".pgw_bastion_host_key"
+   ```
+3. **SSH Bastion Connectivity**:
    - `staging` / `sandbox`: `nc -zv <pgw_public_ip> 61000` succeeds.
    - `prod` (default break-glass disabled): `nc -zv <prod_pgw_public_ip> 61000` fails / times out (zero SSH surface).
    - `prod` (when break-glass is temporarily enabled): succeeds from an **allowlisted** IP and times out / is dropped from a **non-allowlisted** IP.
-3. **Cockpit Write-Only Token Verification (Positive `204` & Negative `403`)**:
+4. **Cockpit Write-Only Token Verification (Positive `204` & Negative `403`)**:
    ```bash
    LOKI_URL=$(pulumi -C stacks/network stack output stack_data --stack staging --json | jq -r '.cockpit_loki_url')
    LOKI_TOKEN=$(pulumi -C stacks/network stack output stack_secrets --stack staging --show-secrets --json | jq -r '.cockpit_loki_token')
@@ -225,7 +236,7 @@ Verify each Stage Gate criterion:
    curl -sS -o /dev/null -w "%{http_code}\n" "${QUERY_URL}" \
      -K "${CURL_AUTH_CFG}"
    ```
-4. **Idempotence (0 diff)**:
+5. **Idempotence (0 diff)**:
    Re-run `make preview stack=network env=<env>` on `staging`, `sandbox`, and `prod` and confirm **0 resources to create/update/replace/delete**.
 
 ### 5.4 Cockpit Push Token Rotation Procedure

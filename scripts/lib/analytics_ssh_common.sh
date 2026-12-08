@@ -1,7 +1,8 @@
 # =============================================================================
-# Helpers SSH / validation partagés pour le tunnel PostgreSQL Analytics
+# Helpers SSH / validation partagés pour les tunnels Bastion Scaleway
 # =============================================================================
-# Sourcé par `scripts/with_analytics_tunnel.sh` et `scripts/dbAnalyticsConnection.sh`.
+# Sourcé par `scripts/with_analytics_tunnel.sh`, `scripts/with_main_db_tunnel.sh`,
+# `scripts/dbAnalyticsConnection.sh`, `scripts/dbMainConnection.sh` et `scripts/redisConnection.sh`.
 
 require_bins() {
   local required_bin
@@ -67,6 +68,25 @@ validate_port() {
   fi
 }
 
+validate_ssh_host_key() {
+  local key="$1"
+  local label="$2"
+  if [ -z "$key" ] || [[ "$key" == *$'\n'* ]] || [[ "$key" == *$'\r'* ]] || [[ "$key" == *$'\t'* ]]; then
+    echo "❌ Clé d'hôte SSH invalide pour ${label} (format strict attendu : '<algo> <base64>' sans saut de ligne)." >&2
+    return 1
+  fi
+  local host_key_re='^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa) [A-Za-z0-9+/]{16,}={0,2}$'
+  if ! [[ "$key" =~ $host_key_re ]]; then
+    echo "❌ Clé d'hôte SSH invalide pour ${label} (format strict attendu : '<algo> <base64>' sans IP, directive ni commentaire)." >&2
+    return 1
+  fi
+  local blob="${key#* }"
+  if (( ${#blob} % 4 != 0 )); then
+    echo "❌ Clé d'hôte SSH invalide pour ${label} (longueur base64 invalide)." >&2
+    return 1
+  fi
+}
+
 resolve_analytics_ssh_env() {
   BASTION_ENV="${ANALYTICS_BASTION_ENV:-staging}"
   if ! [[ "$BASTION_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
@@ -112,6 +132,7 @@ fetch_analytics_tunnel_endpoints() {
     exit 1
   fi
   validate_ipv4 "$BASTION_IP" "pgw_public_ip"
+  BASTION_HOST_KEY="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_bastion_host_key // empty')"
 
   ANALYTICS_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/analytics" stack output --stack "$ANALYTICS_STACK_ENV" --json)"
   DB_HOST="$(printf '%s' "$ANALYTICS_OUTPUT_JSON" | jq -r '.stack_data.analytics_db_private_host // empty')"
@@ -125,16 +146,47 @@ fetch_analytics_tunnel_endpoints() {
   validate_port "$DB_PORT" "analytics_db_port"
 }
 
-prepare_known_hosts_file() {
-  local fallback_dir="$1"
-  KNOWN_HOSTS_FILE="${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-${DOCIA_INFRA_RUNTIME_DIR:-$fallback_dir}/ssh_known_hosts}"
-  if [ -L "$KNOWN_HOSTS_FILE" ]; then
-    echo "❌ Fichier known_hosts invalide (lien symbolique refusé) : '${KNOWN_HOSTS_FILE}'." >&2
-    exit 1
+prepare_pinned_known_hosts_file() {
+  local work_dir="$1"
+  local bastion_ip="$2"
+  local bastion_port="$3"
+  local bastion_host_key="$4"
+  local override_known_hosts_file="$5"
+  local env_var_name="$6"
+  local bastion_env="$7"
+
+  if [ -n "$override_known_hosts_file" ]; then
+    if [ -L "$override_known_hosts_file" ]; then
+      echo "❌ Fichier known_hosts invalide (lien symbolique refusé) : '${override_known_hosts_file}'." >&2
+      exit 1
+    fi
+    if [ ! -f "$override_known_hosts_file" ] || [ ! -s "$override_known_hosts_file" ]; then
+      echo "❌ Fichier known_hosts introuvable ou vide (${env_var_name}) : '${override_known_hosts_file}' (mode fail-closed : un fichier pré-rempli est requis)." >&2
+      exit 1
+    fi
+    KNOWN_HOSTS_FILE="$override_known_hosts_file"
+    return 0
   fi
-  mkdir -p "$(dirname "$KNOWN_HOSTS_FILE")"
-  touch "$KNOWN_HOSTS_FILE"
-  chmod 600 "$KNOWN_HOSTS_FILE"
+
+  if [ -n "$bastion_host_key" ]; then
+    validate_ssh_host_key "$bastion_host_key" "pgw_bastion_host_key"
+    local pinned_file="${work_dir}/ssh_known_hosts"
+    if [ -L "$work_dir" ] || [ -L "$pinned_file" ]; then
+      echo "❌ Fichier known_hosts invalide (lien symbolique refusé) : '${pinned_file}'." >&2
+      exit 1
+    fi
+    printf '[%s]:%s %s\n' "$bastion_ip" "$bastion_port" "$bastion_host_key" > "$pinned_file"
+    chmod 600 "$pinned_file"
+    KNOWN_HOSTS_FILE="$pinned_file"
+    return 0
+  fi
+
+  echo "❌ Clé d'hôte SSH du Bastion non pinnée (mode fail-closed : StrictHostKeyChecking=yes)." >&2
+  echo "   1. Déployez stacks/network (${bastion_env}) avec le Bastion activé pour que Pulumi capture" >&2
+  echo "      et fige automatiquement stack_data.pgw_bastion_host_key dans le state S3 :" >&2
+  echo "      make up stack=network env=${bastion_env}" >&2
+  echo "   2. Ou fournissez un fichier known_hosts pré-rempli via ${env_var_name}=/chemin/vers/known_hosts." >&2
+  exit 1
 }
 
 print_bastion_ssh_help() {

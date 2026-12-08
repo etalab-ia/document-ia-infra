@@ -54,6 +54,17 @@ from pulumi_mocks import (
 
 _PROJECT_ID = "11111111-2222-3333-4444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_SAMPLE_BASTION_HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBastionHostKeyForUnitTestsOnly012345678"
+)
+_SAMPLE_NETWORK_JSON = json.dumps(
+    {
+        "stack_data": {
+            "pgw_public_ip": "198.51.100.10",
+            "pgw_bastion_host_key": _SAMPLE_BASTION_HOST_KEY,
+        }
+    }
+)
 _VALID_DIGEST = DEFAULT_MOCK_REGISTRY_DIGEST
 _PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
 _OTHER_DIGEST = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
@@ -1173,7 +1184,7 @@ def test_with_analytics_tunnel_rejects_malicious_ipv4(tmp_path: Path) -> None:
 if [[ "$*" == *"stacks/network"* ]]; then
   echo '{"stack_data": {"pgw_public_ip": "-oProxyCommand=evil"}}'
 else
-  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+  echo '{{"stack_data": {{"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}}}'
 fi
 """,
     )
@@ -1203,11 +1214,11 @@ def test_with_analytics_tunnel_rejects_non_rfc1918_db_host(tmp_path: Path) -> No
 
     _write_executable(
         bin_dir / "pulumi",
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
-  echo '{"stack_data": {"analytics_db_private_host": "203.0.113.42", "analytics_db_port": 5432}}'
+  echo '{{"stack_data":{{"analytics_db_private_host":"203.0.113.42","analytics_db_port":5432}}}}'
 fi
 """,
     )
@@ -1240,11 +1251,11 @@ def test_with_analytics_tunnel_opens_and_cleans_up_control_socket(tmp_path: Path
 
     _write_executable(
         bin_dir / "pulumi",
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/analytics"* ]]; then
-  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+  echo '{{"stack_data": {{"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}}}'
 else
   exit 0
 fi
@@ -1279,16 +1290,15 @@ exit 0
     )
     assert res.returncode == 0, res.stderr
     ssh_calls = ssh_log.read_text(encoding="utf-8")
-    expected_known_hosts = runtime_dir / "ssh_known_hosts"
     assert "-M -S /tmp/docia-tun." in ssh_calls
     assert "-L 127.0.0.1:15432:172.16.0.10:5432" in ssh_calls
-    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "accept-new" not in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-tun." in ssh_calls
     assert str(Path.home() / ".ssh" / "known_hosts") not in ssh_calls
     assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
     assert "ExitOnForwardFailure=yes" in ssh_calls
     assert "BatchMode=yes" in ssh_calls
-    assert expected_known_hosts.is_file()
-    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
 
     sock_path = Path(sock_record.read_text(encoding="utf-8").strip())
     assert len(str(sock_path)) < 104
@@ -1487,11 +1497,11 @@ def test_with_analytics_tunnel_uses_docia_bastion_ssh_key(tmp_path: Path) -> Non
 
     _write_executable(
         bin_dir / "pulumi",
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/analytics"* ]]; then
-  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+  echo '{{"stack_data": {{"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}}}'
 else
   exit 0
 fi
@@ -1565,11 +1575,11 @@ def test_with_analytics_tunnel_prints_ssh_help_on_failure(tmp_path: Path) -> Non
 
     _write_executable(
         bin_dir / "pulumi",
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/analytics"* ]]; then
-  echo '{"stack_data": {"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}'
+  echo '{{"stack_data": {{"analytics_db_private_host": "172.16.0.10", "analytics_db_port": 5432}}}}'
 else
   exit 0
 fi
@@ -1667,7 +1677,7 @@ def test_db_analytics_connection_opens_tunnel_and_copies_password_without_leakin
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/analytics"* ]]; then
   if [[ "$*" == *"--show-secrets"* ]]; then
     echo '{analytics_secret}'
@@ -1712,17 +1722,16 @@ fi
     assert res.returncode == 0, res.stderr
 
     ssh_calls = ssh_log.read_text(encoding="utf-8")
-    expected_known_hosts = runtime_dir / "ssh_known_hosts"
     assert ssh_calls.startswith("-N ")
     assert "-L 127.0.0.1:15432:172.16.0.10:5432" in ssh_calls
     assert f"-i {key_file}" in ssh_calls
     assert "-o IdentitiesOnly=yes" in ssh_calls
-    assert f"-o UserKnownHostsFile={expected_known_hosts}" in ssh_calls
+    assert "-o StrictHostKeyChecking=yes" in ssh_calls
+    assert "accept-new" not in ssh_calls
+    assert "-o UserKnownHostsFile=/tmp/docia-db-conn." in ssh_calls
     assert "-p 61000 -- bastion@198.51.100.10" in ssh_calls
     assert "ExitOnForwardFailure=yes" in ssh_calls
     assert "BatchMode=yes" in ssh_calls
-    assert expected_known_hosts.is_file()
-    assert (expected_known_hosts.stat().st_mode & 0o777) == 0o600
 
     assert clipboard_file.read_text(encoding="utf-8") == expected_secret
     assert expected_secret not in res.stdout
@@ -1743,11 +1752,11 @@ def test_db_analytics_connection_rejects_non_rfc1918_db_host(tmp_path: Path) -> 
 
     _write_executable(
         bin_dir / "pulumi",
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{"stack_data": {"pgw_public_ip": "198.51.100.10"}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
-  echo '{"stack_data": {"analytics_db_private_host": "203.0.113.42", "analytics_db_port": 5432}}'
+  echo '{{"stack_data":{{"analytics_db_private_host":"203.0.113.42","analytics_db_port":5432}}}}'
 fi
 """,
     )
@@ -1838,7 +1847,7 @@ def test_db_analytics_connection_metabase_role_and_no_clipboard(tmp_path: Path) 
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 elif [[ "$*" == *"stacks/analytics"* ]]; then
   echo '{analytics_public}'
 elif [[ "$*" == *"stacks/postgres_analytics"* ]]; then
@@ -1913,7 +1922,7 @@ def test_db_analytics_connection_rejects_empty_or_unrevealed_secret(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
   echo '{analytics_payload}'
 fi
@@ -2013,7 +2022,7 @@ def test_analytics_tunnel_scripts_reject_symlink_known_hosts_file(
         bin_dir / "pulumi",
         f"""#!/usr/bin/env bash
 if [[ "$*" == *"stacks/network"* ]]; then
-  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10"}}}}'
+  echo '{_SAMPLE_NETWORK_JSON}'
 else
   echo '{analytics_payload}'
 fi
@@ -2069,3 +2078,69 @@ def test_resolve_required_str_redacts_secret_value_on_error(bad_value: object) -
     assert "reçu :" not in message
     if bad_value not in (None, ""):
         assert str(bad_value) not in message
+
+
+@pytest.mark.parametrize(
+    ("script_name", "script_args"),
+    [
+        ("with_analytics_tunnel.sh", ["preview", "shared"]),
+        ("dbAnalyticsConnection.sh", ["admin"]),
+    ],
+)
+def test_analytics_ssh_scripts_fail_closed_without_pinned_host_key(
+    tmp_path: Path,
+    script_name: str,
+    script_args: list[str],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    analytics_payload = json.dumps(
+        {
+            "stack_data": {
+                "analytics_db_private_host": "172.16.0.10",
+                "analytics_db_port": 5432,
+                "analytics_db_name": "docia_analytics",
+                "analytics_db_admin_user": "docia_analytics_admin",
+            },
+            "stack_secrets": {"analytics_db_admin_password": _dummy_test_sentinel("admin")},
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{{"stack_data": {{"pgw_public_ip": "198.51.100.10", "pgw_bastion_host_key": null}}}}'
+else
+  echo '{analytics_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("ANALYTICS_DIRECT_CONNECT", None)
+    env.pop("ANALYTICS_SSH_KEY_FILE", None)
+    env.pop("ANALYTICS_SSH_KNOWN_HOSTS_FILE", None)
+    env.pop("ANALYTICS_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["NO_CLIPBOARD"] = "1"
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / script_name), *script_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "non pinnée (mode fail-closed : StrictHostKeyChecking=yes)" in res.stderr
+    assert "ANALYTICS_SSH_KNOWN_HOSTS_FILE" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
