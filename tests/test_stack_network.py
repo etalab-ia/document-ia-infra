@@ -72,6 +72,7 @@ def _mock_base_output(
         ),
         "cockpit_grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
         "registry_namespace_id": "fr-par/registry-documentia-shared-id",
         "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
     }
@@ -610,14 +611,20 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         assert lb_ips[0].inputs["tags"] == ctx.default_tags()
         assert getattr(resources["lb_ip"], "_protect", None) is False
 
-        # 6. Cockpit Token strictement write-only (9 scopes explicites) et non protégé
+        # 6. Cockpit Tokens strictement séparés et write-only (9 scopes explicites) et non protégés
         tokens = mocks.resources_by_type("scaleway:observability/token:Token")
-        assert len(tokens) == 1
-        assert tokens[0].name == f"loki-push-documentia-{env}"
-        assert tokens[0].inputs["name"] == f"loki-push-documentia-{env}"
-        assert tokens[0].inputs["projectId"] == _PROJECT_ID
-        assert tokens[0].inputs["region"] == "fr-par"
-        assert tokens[0].inputs["scopes"] == {
+        assert len(tokens) == 2
+        tokens_by_name = {tok.name: tok for tok in tokens}
+        assert set(tokens_by_name) == {
+            f"loki-push-documentia-{env}",
+            f"metrics-push-documentia-{env}",
+        }
+
+        loki_tok = tokens_by_name[f"loki-push-documentia-{env}"]
+        assert loki_tok.inputs["name"] == f"loki-push-documentia-{env}"
+        assert loki_tok.inputs["projectId"] == _PROJECT_ID
+        assert loki_tok.inputs["region"] == "fr-par"
+        assert loki_tok.inputs["scopes"] == {
             "writeLogs": True,
             "queryLogs": False,
             "writeMetrics": False,
@@ -629,12 +636,30 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
             "setupAlerts": False,
         }
         assert getattr(resources["cockpit_token"], "_protect", None) is False
+        assert getattr(resources["cockpit_metrics_token"], "_protect", None) is False
 
-        # 7. Contrat NetworkStackOutput (13 clés) & NetworkStackSecrets (1 clé) sans fuite
+        metrics_tok = tokens_by_name[f"metrics-push-documentia-{env}"]
+        assert metrics_tok.inputs["name"] == f"metrics-push-documentia-{env}"
+        assert metrics_tok.inputs["projectId"] == _PROJECT_ID
+        assert metrics_tok.inputs["region"] == "fr-par"
+        assert metrics_tok.inputs["scopes"] == {
+            "writeLogs": False,
+            "queryLogs": False,
+            "writeMetrics": True,
+            "queryMetrics": False,
+            "writeTraces": False,
+            "queryTraces": False,
+            "setupLogsRules": False,
+            "setupMetricsRules": False,
+            "setupAlerts": False,
+        }
+        assert getattr(resources["cockpit_metrics_token"], "_protect", None) is False
+
+        # 7. Contrat NetworkStackOutput (14 clés) & NetworkStackSecrets (2 clés) sans fuite
         expected_data_keys = set(NetworkStackOutput.__annotations__)
         expected_secret_keys = set(NetworkStackSecrets.__annotations__)
-        assert len(expected_data_keys) == 13
-        assert expected_secret_keys == {"cockpit_loki_token"}
+        assert len(expected_data_keys) == 14
+        assert expected_secret_keys == {"cockpit_loki_token", "cockpit_metrics_token"}
         assert set(resolved_data.keys()) == expected_data_keys
         assert set(resolved_secrets.keys()) == expected_secret_keys
 
@@ -663,11 +688,21 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
             resolved_data["cockpit_loki_url"]
             == "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
         )
+        assert (
+            resolved_data["cockpit_metrics_url"]
+            == "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push"
+        )
 
         token_value = resolved_secrets["cockpit_loki_token"]
+        metrics_token_value = resolved_secrets["cockpit_metrics_token"]
         assert token_value == f"mock-cockpit-token-loki-push-documentia-{env}"
+        assert metrics_token_value == f"mock-cockpit-token-metrics-push-documentia-{env}"
+        assert token_value != metrics_token_value
         assert "cockpit_loki_token" not in resolved_data
-        assert token_value not in json.dumps(resolved_data)
+        assert "cockpit_metrics_token" not in resolved_data
+        serialized_data = json.dumps(resolved_data)
+        assert token_value not in serialized_data
+        assert metrics_token_value not in serialized_data
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack=env)
 
@@ -786,6 +821,8 @@ def test_build_network_stack_fails_explicitly_when_boundary_missing_from_base() 
         ("vpc_id", None),
         ("cockpit_loki_url", ""),
         ("cockpit_loki_url", None),
+        ("cockpit_metrics_url", ""),
+        ("cockpit_metrics_url", None),
     ],
 )
 def test_build_network_stack_fails_explicitly_when_base_required_str_missing(
@@ -846,9 +883,11 @@ def test_get_network_stack_output_and_secrets_share_single_stack_reference() -> 
         "lb_reserved_ip_id": "fr-par-1/lb-ip-123",
         "lb_public_ip": "203.0.113.20",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
     }
     expected_secrets: NetworkStackSecrets = {
         "cockpit_loki_token": "mock-cockpit-token-loki-push-documentia-staging",
+        "cockpit_metrics_token": "mock-cockpit-token-metrics-push-documentia-staging",
     }
     mocks = DocumentIAMocks(
         stack_outputs={"organization/network/staging": expected_data},
