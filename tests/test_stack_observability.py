@@ -830,14 +830,38 @@ def test_build_observability_stack_fails_fast_on_unknown_preconfigured_product()
 
 def test_build_observability_stack_fails_fast_when_loki_source_missing() -> None:
     """Lève `ValueError` explicite si `logs-documentia-shared` est absent de `getSources`."""
-    mocks = DocumentIAMocks(
-        call_handlers={
-            "scaleway:observability/getSources:getSources": lambda args: {
+
+    def _missing_loki_sources(args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        if args.args.get("type") == "metrics":
+            return {
                 "id": "fr-par/sources",
                 "region": "fr-par",
-                "sources": [],
+                "sources": [
+                    {
+                        "id": "fr-par/src-metrics-documentia-shared-id",
+                        "name": "metrics-documentia-shared",
+                        "type": "metrics",
+                        "origin": "custom",
+                        "projectId": _PROJECT_ID,
+                        "region": "fr-par",
+                        "retentionDays": 30,
+                        "synchronizedWithGrafana": True,
+                        "url": "https://metrics.cockpit.fr-par.scw.cloud",
+                        "pushUrl": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
+                        "srn": f"scw:cockpit:fr-par:project:{_PROJECT_ID}:source:metrics",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "updatedAt": "2026-01-01T00:00:00Z",
+                    }
+                ],
             }
+        return {
+            "id": "fr-par/sources",
+            "region": "fr-par",
+            "sources": [],
         }
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getSources:getSources": _missing_loki_sources}
     )
     ctx = _shared_context()
     cfg = ObservabilityStackConfig()
@@ -2400,3 +2424,94 @@ def test_validate_observability_config_rejects_empty_metrics_datasource_name() -
     cfg = ObservabilityStackConfig(grafana_metrics_datasource_name="   ")
     with pytest.raises(ValueError, match="grafana_metrics_datasource_name"):
         validate_observability_config(ctx, cfg)
+
+
+def test_build_observability_stack_supports_custom_grafana_metrics_datasource_name(
+    tmp_path: Path,
+) -> None:
+    """Résout `grafana_metrics_datasource_name` sans appeler `getSources(type="metrics")`."""
+    dash_dir = tmp_path / "dashboards"
+    dash_dir.mkdir()
+    (dash_dir / "metrics.json").write_text(
+        json.dumps(
+            {
+                "uid": "docia-k8s-custom-ds",
+                "title": "Document IA — Custom Metrics DS",
+                "schemaVersion": 39,
+                "panels": [
+                    {
+                        "id": 1,
+                        "type": "timeseries",
+                        "title": "CPU",
+                        "datasource": {
+                            "type": "prometheus",
+                            "uid": METRICS_DATASOURCE_UID_PLACEHOLDER,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig(grafana_metrics_datasource_name="Custom Metrics DS")
+
+    async def _scenario() -> None:
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+            dashboards_dir=dash_dir,
+            alerts_dir=alerts_dir,
+        )
+        for dash in resources["dashboards"]:
+            await resolve_output(dash.id)
+
+        dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
+        assert len(dashboards) == 1
+        config_json = json.loads(dashboards[0].inputs["configJson"])
+        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-Custom Metrics DS"
+
+        metrics_source_calls = [
+            call
+            for call in mocks.calls_by_token("scaleway:observability/getSources:getSources")
+            if call.args.get("type") == "metrics"
+        ]
+        assert metrics_source_calls == []
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+@pytest.mark.parametrize(
+    ("metrics_url", "error_fragment"),
+    [
+        ("", "cockpit_metrics_url"),
+        ("http://metrics.cockpit.fr-par.scw.cloud/api/v1/push", "HTTPS strict"),
+        ("https://evil.example.com/api/v1/push", "anti-SSRF"),
+        ("https://metrics.cockpit.nl-ams.scw.cloud/api/v1/push", "anti-SSRF"),
+    ],
+)
+def test_build_observability_stack_rejects_invalid_cockpit_metrics_url(
+    metrics_url: str,
+    error_fragment: str,
+) -> None:
+    """Rejette toute URL `cockpit_metrics_url` invalide ou hors allowlist anti-SSRF."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    def _scenario() -> None:
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output(metrics_url=metrics_url)),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match=error_fragment):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")

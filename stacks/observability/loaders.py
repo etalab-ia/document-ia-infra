@@ -76,12 +76,14 @@ def _validate_no_hardcoded_datasource_uids(node: Any, *, source: str) -> None:
             if isinstance(ds_uid, str) and _UUID_RE.fullmatch(ds_uid.strip()):
                 raise ValueError(
                     f"UUID hardcodé détecté dans datasource.uid de {source}. "
-                    f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r}."
+                    f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r} "
+                    f"ou {METRICS_DATASOURCE_UID_PLACEHOLDER!r}."
                 )
         elif isinstance(datasource, str) and _UUID_RE.fullmatch(datasource.strip()):
             raise ValueError(
                 f"UUID hardcodé détecté dans datasource de {source}. "
-                f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r}."
+                f"Utilisez le placeholder {LOKI_DATASOURCE_UID_PLACEHOLDER!r} "
+                f"ou {METRICS_DATASOURCE_UID_PLACEHOLDER!r}."
             )
         for value in node.values():
             _validate_no_hardcoded_datasource_uids(value, source=source)
