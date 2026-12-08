@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 import pulumi
+import pulumi.dynamic
 import pulumiverse_scaleway as scaleway
 
 from infra_lib import InfraContext, export_stack_data, export_stack_secrets
@@ -48,6 +49,235 @@ _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(NetworkStackOutput.__annotatio
 _EXPECTED_SECRET_KEYS: frozenset[str] = frozenset(NetworkStackSecrets.__annotations__)
 
 
+class BastionHostKeyProvider(pulumi.dynamic.ResourceProvider):
+    """Provider dynamique Pulumi capturant et figeant la clé hôte SSH Ed25519 du Bastion.
+
+    Les méthodes `create`, `diff` et `delete` sont 100 % auto-contenues (imports stdlib locaux,
+    aucune référence à des globals du module) pour garantir la sérialisation `cloudpickle` Pulumi.
+    """
+
+    max_attempts: int = 12
+    retry_delay_seconds: float = 5.0
+    scan_timeout_seconds: int = 5
+
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 12,
+        retry_delay_seconds: float = 5.0,
+        scan_timeout_seconds: int = 5,
+    ) -> None:
+        super().__init__()
+        self.max_attempts = max_attempts
+        self.retry_delay_seconds = retry_delay_seconds
+        self.scan_timeout_seconds = scan_timeout_seconds
+
+    def create(self, props: dict[str, Any]) -> pulumi.dynamic.CreateResult:
+        import base64
+        import ipaddress
+        import re
+        import subprocess
+        import time
+
+        raw_pgw_id = props.get("pgw_id")
+        if not isinstance(raw_pgw_id, str) or not raw_pgw_id.strip():
+            raise ValueError(
+                "pgw_id invalide pour BastionHostKey "
+                f"(str non vide attendu, reçu : {raw_pgw_id!r})."
+            )
+        pgw_id = raw_pgw_id.strip()
+
+        raw_ip = props.get("pgw_public_ip")
+        if not isinstance(raw_ip, str) or not raw_ip or raw_ip != raw_ip.strip():
+            raise ValueError(
+                f"pgw_public_ip invalide pour BastionHostKey (IPv4 stricte attendue, "
+                f"reçu : {raw_ip!r})."
+            )
+        try:
+            ip = str(ipaddress.IPv4Address(raw_ip))
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(
+                f"pgw_public_ip invalide pour BastionHostKey (reçu : {raw_ip!r})."
+            ) from exc
+
+        raw_port = props.get("bastion_port")
+        if isinstance(raw_port, bool):
+            raise ValueError(
+                f"bastion_port invalide pour BastionHostKey (entier 1..65535 attendu, "
+                f"reçu : {raw_port!r})."
+            )
+        if isinstance(raw_port, int):
+            port = raw_port
+        elif isinstance(raw_port, float) and raw_port.is_integer():
+            port = int(raw_port)
+        else:
+            raise ValueError(
+                f"bastion_port invalide pour BastionHostKey (entier 1..65535 attendu, "
+                f"reçu : {raw_port!r})."
+            )
+        if port < 1 or port > 65535:
+            raise ValueError(
+                f"bastion_port hors plage pour BastionHostKey (1..65535 attendu, reçu : {port!r})."
+            )
+
+        allowed_key_types = frozenset(
+            {
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "ssh-rsa",
+            }
+        )
+        base64_re = re.compile(r"^[A-Za-z0-9+/]{16,}={0,2}$")
+        max_attempts = max(1, int(self.max_attempts))
+        retry_delay = max(0.0, float(self.retry_delay_seconds))
+        scan_timeout = max(1, int(self.scan_timeout_seconds))
+        subprocess_timeout = max(scan_timeout + 5, 10)
+
+        last_error = "aucune clé SSH valide retournée par ssh-keyscan"
+        for attempt in range(1, max_attempts + 1):
+            try:
+                proc = subprocess.run(
+                    [
+                        "ssh-keyscan",
+                        "-T",
+                        str(scan_timeout),
+                        "-p",
+                        str(port),
+                        "-t",
+                        "ed25519",
+                        ip,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=subprocess_timeout,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                proc = None
+
+            if proc is not None:
+                found_candidate = False
+                for line in proc.stdout.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    found_candidate = True
+                    if any(ch in stripped for ch in ("\r", "\t", "#")):
+                        last_error = "sortie ssh-keyscan contenant des caractères interdits"
+                        continue
+                    tokens = stripped.split(" ")
+                    if len(tokens) != 3:
+                        last_error = (
+                            "format de sortie ssh-keyscan invalide "
+                            "(attendu : '<host> <key_type> <base64_blob>')"
+                        )
+                        continue
+                    _host_token, key_type, key_blob = tokens
+                    if key_type not in allowed_key_types:
+                        last_error = f"type de clé SSH non autorisé : {key_type!r}"
+                        continue
+                    if not base64_re.fullmatch(key_blob):
+                        last_error = "bloc base64 de clé SSH malformé"
+                        continue
+                    try:
+                        decoded = base64.b64decode(key_blob, validate=True)
+                    except ValueError, TypeError:
+                        last_error = "bloc base64 de clé SSH non décodable"
+                        continue
+                    if not decoded:
+                        last_error = "bloc base64 de clé SSH vide après décodage"
+                        continue
+
+                    host_key = f"{key_type} {key_blob}"
+                    return pulumi.dynamic.CreateResult(
+                        id_=f"{pgw_id}:{port}",
+                        outs={
+                            "host_key": host_key,
+                            "pgw_id": pgw_id,
+                            "pgw_public_ip": ip,
+                            "bastion_port": port,
+                        },
+                    )
+
+                if not found_candidate:
+                    last_error = (
+                        f"ssh-keyscan a retourné le code {proc.returncode} "
+                        "sans aucune clé d'hôte exploitable"
+                    )
+
+            if attempt < max_attempts and retry_delay > 0:
+                time.sleep(retry_delay)
+
+        raise RuntimeError(
+            f"Échec de la capture de la clé d'hôte SSH du Bastion ({ip}:{port}) "
+            f"après {max_attempts} tentative(s) : {last_error}."
+        )
+
+    def diff(
+        self,
+        _id: str,
+        _olds: dict[str, Any],
+        _news: dict[str, Any],
+    ) -> pulumi.dynamic.DiffResult:
+        unknown = "04da6b54-80e4-46f7-96ec-b56ff0331ba9"
+
+        replaces: list[str] = []
+        for field in ("pgw_id", "pgw_public_ip"):
+            new_val = _news.get(field)
+            if new_val == unknown or _olds.get(field) != new_val:
+                replaces.append(field)
+
+        old_port = _olds.get("bastion_port")
+        new_port = _news.get("bastion_port")
+        if new_port == unknown:
+            replaces.append("bastion_port")
+        else:
+            old_port_norm = (
+                int(old_port) if isinstance(old_port, float) and old_port.is_integer() else old_port
+            )
+            new_port_norm = (
+                int(new_port) if isinstance(new_port, float) and new_port.is_integer() else new_port
+            )
+            if old_port_norm != new_port_norm:
+                replaces.append("bastion_port")
+
+        if replaces:
+            return pulumi.dynamic.DiffResult(changes=True, replaces=replaces)
+        return pulumi.dynamic.DiffResult(changes=False)
+
+    def delete(self, _id: str, _props: dict[str, Any]) -> None:
+        return None
+
+
+class BastionHostKey(pulumi.dynamic.Resource):
+    """Ressource dynamique Pulumi capturant et figeant la clé hôte SSH Ed25519 du Bastion."""
+
+    host_key: pulumi.Output[str]
+    pgw_id: pulumi.Output[str]
+    pgw_public_ip: pulumi.Output[str]
+    bastion_port: pulumi.Output[int]
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        pgw_id: pulumi.Input[str],
+        pgw_public_ip: pulumi.Input[str],
+        bastion_port: pulumi.Input[int],
+        opts: pulumi.ResourceOptions | None = None,
+    ) -> None:
+        props: dict[str, Any] = {
+            "pgw_id": pgw_id,
+            "pgw_public_ip": pgw_public_ip,
+            "bastion_port": bastion_port,
+            "host_key": None,
+        }
+        super().__init__(BastionHostKeyProvider(), name, props, opts)
+
+
 @dataclass(frozen=True, slots=True)
 class NetworkStackConfig:
     """Configuration réseau et Bastion SSH de la stack Layer 1A `network`."""
@@ -66,6 +296,7 @@ class NetworkStackResources(TypedDict):
     pgw_ip: scaleway.network.PublicGatewayIp
     pgw: scaleway.network.PublicGateway
     pgw_network: scaleway.network.GatewayNetwork
+    bastion_host_key: BastionHostKey | None
     lb_ip: scaleway.loadbalancers.Ip
     cockpit_token: scaleway.observability.Token
     stack_data: dict[str, Any]
@@ -301,6 +532,19 @@ def build_network_stack(
         opts=ctx.protect_options(),
     )
 
+    bastion_host_key_res: BastionHostKey | None = None
+    if cfg.bastion_enabled:
+        bastion_host_key_res = BastionHostKey(
+            ctx.resource_name("pgw-bastion-host-key"),
+            pgw_id=pgw.id,
+            pgw_public_ip=pgw_ip.address,
+            bastion_port=cfg.bastion_port,
+            opts=ctx.protect_options(
+                protect=False,
+                opts=pulumi.ResourceOptions(depends_on=[pgw, pgw_network]),
+            ),
+        )
+
     lb_ip = scaleway.loadbalancers.Ip(
         ctx.resource_name("lb-ip"),
         is_ipv6=False,
@@ -339,6 +583,9 @@ def build_network_stack(
         "pgw_id": pgw.id,
         "pgw_network_id": pgw_network.id,
         "pgw_public_ip": pgw_ip.address,
+        "pgw_bastion_host_key": (
+            bastion_host_key_res.host_key if bastion_host_key_res is not None else None
+        ),
         "lb_reserved_ip_id": lb_ip.id,
         "lb_public_ip": lb_ip.ip_address,
         "cockpit_loki_url": cockpit_loki_url,
@@ -366,6 +613,7 @@ def build_network_stack(
         "pgw_ip": pgw_ip,
         "pgw": pgw,
         "pgw_network": pgw_network,
+        "bastion_host_key": bastion_host_key_res,
         "lb_ip": lb_ip,
         "cockpit_token": cockpit_token,
         "stack_data": stack_data,

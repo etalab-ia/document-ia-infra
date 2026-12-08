@@ -19,6 +19,7 @@ class NetworkStackOutput(TypedDict):
     pgw_id: str
     pgw_network_id: str
     pgw_public_ip: str
+    pgw_bastion_host_key: str | None
     lb_reserved_ip_id: str
     lb_public_ip: str
     cockpit_loki_url: str

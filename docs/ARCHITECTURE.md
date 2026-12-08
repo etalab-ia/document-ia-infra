@@ -1195,10 +1195,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
 
    # -> One-time OVH DNS setup: point api.*, console.* (A) -> lb_public_ip & metabase.* (CNAME) -> metabase_cname_target
 
-   # Layer 2: Per-environment S3, Main PostgreSQL, Redis 7+ & Secret Manager bundles
+   # Layer 2: Per-environment S3, Main PostgreSQL, Redis 7+ & Secret Manager bundles (0 SSH)
    make up stack=data env=staging
    make up stack=data env=sandbox
    make up stack=data env=prod
+
+   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   make up stack=postgres_main env=staging
+   make up stack=postgres_main env=sandbox
+   make up stack=postgres_main env=prod
 
    # Layer 3: Per-environment Kapsule clusters, Traefik (LB), cert-manager, KEDA & Namespaces
    make up stack=cluster env=staging
@@ -1210,6 +1215,8 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=apps env=sandbox
    make up stack=apps env=prod
    ```
+
+   > **Break-glass in `prod` (Layer 2B `postgres_main`)**: `prod` runs with `network:bastion_enabled=false` by default (zero permanent SSH surface). To run `make up stack=postgres_main env=prod` from an operator workstation, temporarily enable the `prod` Bastion with a strict public IPv4 CIDR (`/32` or `>= /16`), apply `postgres_main`, and immediately disable the Bastion again — or run `MAIN_DB_DIRECT_CONNECT=1 make up stack=postgres_main env=prod` from an in-VPC CI runner. See [`docs/STACK_NETWORK.md#52-break-glass-bastion-activation-in-prod-adr-008`](STACK_NETWORK.md#52-break-glass-bastion-activation-in-prod-adr-008) and [`docs/STACK_POSTGRES_MAIN.md#42-deploying-prod-break-glass-bastion-procedure`](STACK_POSTGRES_MAIN.md#42-deploying-prod-break-glass-bastion-procedure).
 2. **Provisioning (`make up`) — Topology B (2 Clusters: `non-prod` + `prod`)**:
    ```bash
    # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry
@@ -1235,10 +1242,15 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    # -> One-time OVH DNS setup: point staging/sandbox api.*, console.* (A) -> non-prod lb_public_ip,
    #    prod api.*, console.* (A) -> prod lb_public_ip, and metabase.* (CNAME) -> metabase_cname_target
 
-   # Layer 2: Per-environment isolated data stores (staging & sandbox attach to network=non-prod)
+   # Layer 2: Per-environment isolated data stores (staging & sandbox attach to network=non-prod, 0 SSH)
    make up stack=data env=staging
    make up stack=data env=sandbox
    make up stack=data env=prod
+
+   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   make up stack=postgres_main env=staging
+   make up stack=postgres_main env=sandbox
+   make up stack=postgres_main env=prod
 
    # Layer 3: Two Kapsule clusters (non-prod with namespaces docia-staging & docia-sandbox, prod dedicated)
    make up stack=cluster env=non-prod
@@ -1249,7 +1261,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=apps env=sandbox
    make up stack=apps env=prod
    ```
-3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `data` $\rightarrow$ `observability` & `postgres_analytics` $\rightarrow$ `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
+3. **Teardown (`make destroy`)**: Always execute in the exact **reverse topological order** (`apps` $\rightarrow$ `cluster` $\rightarrow$ `postgres_main` $\rightarrow$ `data` $\rightarrow$ `observability` & `postgres_analytics` $\rightarrow$ `analytics` & `network` $\rightarrow$ `base`) so Kubernetes and managed services release all `PrivateNetwork` DHCP leases before the `PrivateNetwork`s and shared `VPC` are deleted.
 
 ### 5.2. Security Rule for Cross-Stack Contracts (`stack_data` vs. `stack_secrets`)
 
@@ -1329,6 +1341,7 @@ class NetworkStackOutput(TypedDict):
     pgw_id: str
     pgw_network_id: str
     pgw_public_ip: str                # Static egress IPv4 & SSH Bastion endpoint
+    pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
     lb_reserved_ip_id: str            # Bound to Traefik Load Balancer in stacks/cluster
     lb_public_ip: str                 # Static public ingress IPv4 (target for OVH DNS 'A' records)
     cockpit_loki_url: str

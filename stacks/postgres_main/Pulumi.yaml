@@ -1,0 +1,8 @@
+name: postgres_main
+description: "Layer 2B Document IA — RBAC PostgreSQL 16 Main (document_ia : droits worker sur objets api)"
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

@@ -70,6 +70,7 @@ def _mock_network_output(
         "pgw_id": f"{zone}/pgw-documentia-{env}-id",
         "pgw_network_id": f"{zone}/pgw-net-documentia-{env}-id",
         "pgw_public_ip": "198.51.100.10",
+        "pgw_bastion_host_key": None,
         "lb_reserved_ip_id": lb_reserved_ip_id or f"{zone}/{_LB_IP_UUID}",
         "lb_public_ip": lb_public_ip,
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",

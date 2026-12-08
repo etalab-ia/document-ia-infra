@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pulumi
 import pytest
@@ -20,12 +21,14 @@ from network import (
     get_network_stack_secrets,
 )
 from network.__main__ import (
+    BastionHostKeyProvider,
     NetworkStackConfig,
     build_network_stack,
     load_network_config,
     validate_network_config,
 )
 from pulumi_mocks import (
+    DEFAULT_MOCK_BASTION_HOST_KEY,
     DocumentIAMocks,
     get_exported_outputs,
     is_output_secret,
@@ -35,6 +38,9 @@ from pulumi_mocks import (
 
 _PROJECT_ID = "11111111-2222-3333-4444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_SAMPLE_ED25519_HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBastionHostKeyForUnitTestsOnly012345678"
+)
 
 
 def _network_context(env: str, *, project_id: str = _PROJECT_ID) -> InfraContext:
@@ -624,10 +630,10 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         }
         assert getattr(resources["cockpit_token"], "_protect", None) is False
 
-        # 7. Contrat NetworkStackOutput (12 clés) & NetworkStackSecrets (1 clé) sans fuite
+        # 7. Contrat NetworkStackOutput (13 clés) & NetworkStackSecrets (1 clé) sans fuite
         expected_data_keys = set(NetworkStackOutput.__annotations__)
         expected_secret_keys = set(NetworkStackSecrets.__annotations__)
-        assert len(expected_data_keys) == 12
+        assert len(expected_data_keys) == 13
         assert expected_secret_keys == {"cockpit_loki_token"}
         assert set(resolved_data.keys()) == expected_data_keys
         assert set(resolved_secrets.keys()) == expected_secret_keys
@@ -641,6 +647,16 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         assert resolved_data["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
         assert resolved_data["pgw_network_id"] == f"fr-par-1/pgw-net-documentia-{env}-id"
         assert resolved_data["pgw_public_ip"] == "198.51.100.10"
+        assert resolved_data["pgw_bastion_host_key"] == DEFAULT_MOCK_BASTION_HOST_KEY
+
+        dyn_keys = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert len(dyn_keys) == 1
+        assert dyn_keys[0].name == f"pgw-bastion-host-key-documentia-{env}"
+        assert dyn_keys[0].inputs["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
+        assert dyn_keys[0].inputs["pgw_public_ip"] == "198.51.100.10"
+        assert dyn_keys[0].inputs["bastion_port"] == 61000
+        assert resources["bastion_host_key"] is not None
+        assert getattr(resources["bastion_host_key"], "_protect", None) is False
         assert resolved_data["lb_reserved_ip_id"] == f"fr-par-1/lb-ip-documentia-{env}-id"
         assert resolved_data["lb_public_ip"] == "203.0.113.20"
         assert (
@@ -689,6 +705,9 @@ def test_build_network_stack_prod_enforces_sizing_allowlist_and_protection() -> 
         assert getattr(resources["pgw_network"], "_protect", None) is True
         assert getattr(resources["lb_ip"], "_protect", None) is True
         assert getattr(resources["cockpit_token"], "_protect", None) is False
+        assert resources["bastion_host_key"] is not None
+        assert getattr(resources["bastion_host_key"], "_protect", None) is False
+        assert resolved_data["pgw_bastion_host_key"] == DEFAULT_MOCK_BASTION_HOST_KEY
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
 
@@ -730,15 +749,18 @@ def test_build_network_stack_prod_allows_explicit_bastion_disabled() -> None:
 
     async def _scenario() -> None:
         base_out = pulumi.Output.from_input(_mock_base_output())
-        build_network_stack(ctx, cfg, base_out)
+        resources = build_network_stack(ctx, cfg, base_out)
 
         exported = get_exported_outputs()
-        await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+        resolved_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
 
         pgws = mocks.resources_by_type("scaleway:network/publicGateway:PublicGateway")
         assert len(pgws) == 1
         assert pgws[0].inputs["bastionEnabled"] is False
         assert pgws[0].inputs.get("allowedIpRanges") is None
+        assert resources["bastion_host_key"] is None
+        assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+        assert resolved_data["pgw_bastion_host_key"] is None
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
 
@@ -820,6 +842,7 @@ def test_get_network_stack_output_and_secrets_share_single_stack_reference() -> 
         "pgw_id": "fr-par-1/pgw-123",
         "pgw_network_id": "fr-par-1/pgw-net-123",
         "pgw_public_ip": "198.51.100.10",
+        "pgw_bastion_host_key": _SAMPLE_ED25519_HOST_KEY,
         "lb_reserved_ip_id": "fr-par-1/lb-ip-123",
         "lb_public_ip": "203.0.113.20",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
@@ -877,3 +900,228 @@ def test_network_main_imports_cleanly_from_stack_dir_without_pythonpath() -> Non
         f"Import standalone échoué (rc={completed.returncode}) :\n"
         f"STDOUT: {completed.stdout}\nSTDERR: {completed.stderr}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Capture automatique & pinning S3 de la clé hôte SSH (`BastionHostKeyProvider`)
+# ---------------------------------------------------------------------------
+
+
+def test_bastion_host_key_provider_create_parses_ed25519_key_and_skips_comments() -> None:
+    """`create()` capture la clé Ed25519 via `ssh-keyscan`, ignore les `#` et retourne l'état."""
+    provider = BastionHostKeyProvider(max_attempts=3, retry_delay_seconds=0.0)
+    stdout = (
+        "# 198.51.100.10:61000 SSH-2.0-ScalewayBastion\n"
+        f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY}\n"
+    )
+    completed = subprocess.CompletedProcess(
+        args=["ssh-keyscan"], returncode=0, stdout=stdout, stderr=""
+    )
+
+    with patch("subprocess.run", return_value=completed) as mock_run:
+        result = provider.create(
+            {
+                "pgw_id": "fr-par-1/pgw-1",
+                "pgw_public_ip": "198.51.100.10",
+                "bastion_port": 61000,
+            }
+        )
+
+    assert result.id == "fr-par-1/pgw-1:61000"
+    assert result.outs == {
+        "host_key": _SAMPLE_ED25519_HOST_KEY,
+        "pgw_id": "fr-par-1/pgw-1",
+        "pgw_public_ip": "198.51.100.10",
+        "bastion_port": 61000,
+    }
+    mock_run.assert_called_once()
+    called_cmd = mock_run.call_args.args[0]
+    assert called_cmd == ["ssh-keyscan", "-T", "5", "-p", "61000", "-t", "ed25519", "198.51.100.10"]
+
+
+def test_bastion_host_key_provider_create_accepts_protobuf_float_port() -> None:
+    """`create()` tolère un port entier encodé en `float` par Protobuf (`61000.0`)."""
+    provider = BastionHostKeyProvider(max_attempts=1, retry_delay_seconds=0.0)
+    completed = subprocess.CompletedProcess(
+        args=["ssh-keyscan"],
+        returncode=0,
+        stdout=f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY}\n",
+        stderr="",
+    )
+    with patch("subprocess.run", return_value=completed):
+        result = provider.create(
+            {
+                "pgw_id": "fr-par-1/pgw-1",
+                "pgw_public_ip": "198.51.100.10",
+                "bastion_port": 61000.0,
+            }
+        )
+    assert result.id == "fr-par-1/pgw-1:61000"
+    assert result.outs is not None
+    assert result.outs["bastion_port"] == 61000
+
+
+def test_bastion_host_key_provider_create_retries_then_succeeds() -> None:
+    """`create()` réessaie après erreurs transitoires puis réussit dès que le Bastion répond."""
+    provider = BastionHostKeyProvider(max_attempts=4, retry_delay_seconds=0.0)
+    empty = subprocess.CompletedProcess(args=["ssh-keyscan"], returncode=1, stdout="", stderr="")
+    ok = subprocess.CompletedProcess(
+        args=["ssh-keyscan"],
+        returncode=0,
+        stdout=f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY}\n",
+        stderr="",
+    )
+    side_effects: list[Any] = [
+        subprocess.TimeoutExpired(cmd="ssh-keyscan", timeout=10),
+        empty,
+        ok,
+    ]
+
+    with patch("subprocess.run", side_effect=side_effects) as mock_run:
+        result = provider.create(
+            {
+                "pgw_id": "fr-par-1/pgw-1",
+                "pgw_public_ip": "198.51.100.10",
+                "bastion_port": 61000,
+            }
+        )
+
+    assert mock_run.call_count == 3
+    assert result.outs is not None
+    assert result.outs["host_key"] == _SAMPLE_ED25519_HOST_KEY
+
+
+def test_bastion_host_key_provider_create_raises_after_exhausting_retries() -> None:
+    """`create()` lève `RuntimeError` si le Bastion reste injoignable après tous les essais."""
+    provider = BastionHostKeyProvider(max_attempts=2, retry_delay_seconds=0.0)
+    empty = subprocess.CompletedProcess(args=["ssh-keyscan"], returncode=1, stdout="", stderr="")
+
+    with (
+        patch("subprocess.run", return_value=empty) as mock_run,
+        pytest.raises(RuntimeError, match="après 2 tentative"),
+    ):
+        provider.create(
+            {
+                "pgw_id": "fr-par-1/pgw-1",
+                "pgw_public_ip": "198.51.100.10",
+                "bastion_port": 61000,
+            }
+        )
+    assert mock_run.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "bad_stdout",
+    [
+        "[198.51.100.10]:61000 ssh-dss AAAAB3NzaC1kc3MAAACBAMockWeakDsaHostKey0123456789==\n",
+        f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY} trailing-comment\n",
+        f"[198.51.100.10]:61000\t{_SAMPLE_ED25519_HOST_KEY}\n",
+        "[198.51.100.10]:61000 ssh-ed25519 short\n",
+        "[198.51.100.10]:61000 ssh-ed25519 not!valid@base64#chars!!\n",
+        "[198.51.100.10]:61000 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5A\n",
+        f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY} # comment\n",
+    ],
+)
+def test_bastion_host_key_provider_create_rejects_malformed_keyscan_output(
+    bad_stdout: str,
+) -> None:
+    """`create()` rejette toute sortie `ssh-keyscan` faible, malformée ou injectée."""
+    provider = BastionHostKeyProvider(max_attempts=1, retry_delay_seconds=0.0)
+    completed = subprocess.CompletedProcess(
+        args=["ssh-keyscan"], returncode=0, stdout=bad_stdout, stderr=""
+    )
+    with (
+        patch("subprocess.run", return_value=completed),
+        pytest.raises(RuntimeError, match="Échec de la capture"),
+    ):
+        provider.create(
+            {
+                "pgw_id": "fr-par-1/pgw-1",
+                "pgw_public_ip": "198.51.100.10",
+                "bastion_port": 61000,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("props", "error_fragment"),
+    [
+        ({"pgw_id": "", "pgw_public_ip": "198.51.100.10", "bastion_port": 61000}, "pgw_id"),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": "-oProxyCommand=evil", "bastion_port": 61000},
+            "pgw_public_ip",
+        ),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": " 198.51.100.10 ", "bastion_port": 61000},
+            "pgw_public_ip",
+        ),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": "2001:db8::1", "bastion_port": 61000},
+            "pgw_public_ip",
+        ),
+        ({"pgw_id": "pgw-1", "pgw_public_ip": "198.51.100.10", "bastion_port": 0}, "bastion_port"),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": "198.51.100.10", "bastion_port": 70000},
+            "bastion_port",
+        ),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": "198.51.100.10", "bastion_port": True},
+            "bastion_port",
+        ),
+        (
+            {"pgw_id": "pgw-1", "pgw_public_ip": "198.51.100.10", "bastion_port": "61000"},
+            "bastion_port",
+        ),
+    ],
+)
+def test_bastion_host_key_provider_create_rejects_invalid_inputs(
+    props: dict[str, Any],
+    error_fragment: str,
+) -> None:
+    """`create()` rejette tout input invalide avant d'invoquer `ssh-keyscan`."""
+    provider = BastionHostKeyProvider(max_attempts=1, retry_delay_seconds=0.0)
+    with (
+        patch("subprocess.run") as mock_run,
+        pytest.raises(ValueError, match=error_fragment),
+    ):
+        provider.create(props)
+    mock_run.assert_not_called()
+
+
+def test_bastion_host_key_provider_diff_and_delete() -> None:
+    """`diff()` reste stable sans changement et déclenche un replace sur pgw/ip/port."""
+    provider = BastionHostKeyProvider()
+    olds = {
+        "pgw_id": "fr-par-1/pgw-1",
+        "pgw_public_ip": "198.51.100.10",
+        "bastion_port": 61000.0,
+        "host_key": _SAMPLE_ED25519_HOST_KEY,
+    }
+
+    # Aucun changement -> la clé figée dans le state S3 n'est jamais re-scannée
+    same = provider.diff(
+        "fr-par-1/pgw-1:61000",
+        olds,
+        {"pgw_id": "fr-par-1/pgw-1", "pgw_public_ip": "198.51.100.10", "bastion_port": 61000},
+    )
+    assert same.changes is False
+
+    # Changement de PGW, IP ou port -> replace
+    for field, new_value in (
+        ("pgw_id", "fr-par-1/pgw-2"),
+        ("pgw_public_ip", "198.51.100.99"),
+        ("bastion_port", 2222),
+        ("pgw_id", "04da6b54-80e4-46f7-96ec-b56ff0331ba9"),
+    ):
+        news = {
+            "pgw_id": "fr-par-1/pgw-1",
+            "pgw_public_ip": "198.51.100.10",
+            "bastion_port": 61000,
+            field: new_value,
+        }
+        diff_res = provider.diff("fr-par-1/pgw-1:61000", olds, news)
+        assert diff_res.changes is True
+        assert diff_res.replaces == [field]
+
+    # delete() est un no-op propre
+    assert provider.delete("fr-par-1/pgw-1:61000", olds) is None

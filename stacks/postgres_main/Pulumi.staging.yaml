@@ -1,0 +1,3 @@
+config:
+  postgres_main:schema_name: "public"
+encryptionsalt: v1:+67gd0QO8pI=:v1:w0ivz0rPv1llMlK7:D3J4UWmPY+icMs/bOsKZFdpGaoOftA==

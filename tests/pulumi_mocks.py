@@ -17,6 +17,9 @@ CallHandler = Callable[[pulumi.runtime.MockCallArgs], dict[str, Any]]
 DEFAULT_MOCK_REGISTRY_DIGEST = (
     "sha256:a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
 )
+DEFAULT_MOCK_BASTION_HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockBastionHostKeyForUnitTestsOnly012345678"
+)
 DEFAULT_MOCK_REDIS_CA_CERT = (
     "-----BEGIN CERTIFICATE-----\n"
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0mockdocumentiaredis\n"
@@ -587,6 +590,11 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             elif "sse_algorithm" in state:
                 bucket_name = str(state.get("bucket_name") or args.name)
                 resource_id = f"s3-sse:{region}/{bucket_name}"
+            elif "pgw_id" in state and "bastion_port" in state:
+                pgw_id = str(state.get("pgw_id") or args.name)
+                port = int(state.get("bastion_port") or 61000)
+                state["host_key"] = DEFAULT_MOCK_BASTION_HOST_KEY
+                resource_id = f"{pgw_id}:{port}"
 
         return resource_id, state
 

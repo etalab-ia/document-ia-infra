@@ -65,6 +65,15 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "                 make up stack=data env=sandbox"
 	@echo "                 make up stack=data env=prod        # HA PG + Redis HA + protect=True"
 	@echo ""
+	@echo "  Layer 2B (par env, SSH via Bastion) : stacks/postgres_main (env=staging | sandbox | prod)"
+	@echo "           ├── Dépend de : stacks/data (<env>), stacks/network (network_boundary)"
+	@echo "           ├── RBAC déclaratif PG 16 Main (document_ia) : droits docia_<env>_worker"
+	@echo "           │   sur les tables/séquences existantes et futures (Alembic) de docia_<env>_api"
+	@echo "           └── Commandes :"
+	@echo "                 make up stack=postgres_main env=staging"
+	@echo "                 make up stack=postgres_main env=sandbox"
+	@echo "                 make up stack=postgres_main env=prod  # Bastion prod break-glass requis"
+	@echo ""
 	@echo "  Layer 3  (par boundary, 0 SSH) : stacks/cluster (env=staging | sandbox | prod)"
 	@echo "           ├── Dépend de : stacks/network (network_env)"
 	@echo "           ├── Kapsule 1.37.2 (Cilium, 100% privé), pools api-system + workers (autoscaling),"
@@ -82,6 +91,8 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh preview "$(env)"
+else ifeq ($(stack),postgres_main)
+	@bash scripts/with_main_db_tunnel.sh preview "$(env)"
 else
 	@echo "--> Preview stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -91,6 +102,8 @@ endif
 up: ## Déploie stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh up "$(env)"
+else ifeq ($(stack),postgres_main)
+	@bash scripts/with_main_db_tunnel.sh up "$(env)"
 else
 	@echo "--> Deploy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -100,6 +113,8 @@ endif
 refresh: ## Synchronise l'état Pulumi avec les ressources réelles (contrôle de drift)
 ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh refresh "$(env)"
+else ifeq ($(stack),postgres_main)
+	@bash scripts/with_main_db_tunnel.sh refresh "$(env)"
 else
 	@echo "--> Refresh stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env)
@@ -109,6 +124,8 @@ endif
 destroy: ## Détruit les ressources de stacks/$(stack) pour $(env)
 ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh destroy "$(env)"
+else ifeq ($(stack),postgres_main)
+	@bash scripts/with_main_db_tunnel.sh destroy "$(env)"
 else
 	@echo "--> Destroy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) destroy --stack $(env)
