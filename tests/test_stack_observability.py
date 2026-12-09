@@ -567,7 +567,7 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
 
     # 3. Groupe Redis Pipeline (`redis-pipeline-alerts.yaml`)
     redis_group = by_name["document-ia-redis-pipeline-alerts"]
-    assert redis_group.rule_count == 1
+    assert redis_group.rule_count == 2
     assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER in redis_group.canonical_yaml
 
     rendered_150, sha_150 = render_alert_rule_group_yaml(
@@ -585,9 +585,12 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
     redis_parsed = yaml.safe_load(rendered_150)
     assert redis_parsed["name"] == "document-ia-redis-pipeline-alerts"
     assert redis_parsed["interval"] == "1m"
-    assert len(redis_parsed["rules"]) == 1
-    redis_rule = redis_parsed["rules"][0]
-    assert redis_rule["alert"] == "DocumentIARedisStreamHighLag"
+    redis_rules_by_name = {rule["alert"]: rule for rule in redis_parsed["rules"]}
+    assert list(redis_rules_by_name.keys()) == [
+        "DocumentIARedisStreamHighLag",
+        "DocumentIARedisDlqGrowth",
+    ]
+    redis_rule = redis_rules_by_name["DocumentIARedisStreamHighLag"]
     expected_redis_expr = (
         "max by (env) (last_over_time("
         '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} '
@@ -609,6 +612,23 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
         in redis_rule["annotations"]["description"]
     )
     assert "> 300" in rendered_300
+
+    dlq_rule = redis_rules_by_name["DocumentIARedisDlqGrowth"]
+    expected_dlq_expr = (
+        "sum by (env) (count_over_time("
+        '{app="document-ia-worker", logger!="aggregator", level="WARNING"} '
+        '|= "moved to DLQ" [10m])) >= 3'
+    )
+    assert dlq_rule["expr"] == expected_dlq_expr
+    assert dlq_rule["for"] == "0s"
+    assert dlq_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
+    assert (
+        dlq_rule["annotations"]["summary"]
+        == "Messages envoyés en DLQ Redis sur document-ia-worker ({{ $labels.env }})"
+    )
+    assert "{{ $value }}" in dlq_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in dlq_rule["annotations"]["description"]
+    assert "moved to DLQ" in dlq_rule["annotations"]["description"]
 
     # 4. Groupe Worker (`worker-alerts.yaml`)
     worker_group = by_name["document-ia-worker-alerts"]
