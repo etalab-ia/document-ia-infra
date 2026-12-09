@@ -217,41 +217,64 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
     """Tous les dashboards réels de `stacks/observability/dashboards/` passent la validation."""
     dashboards = load_dashboards(_OBS_STACK_DIR / "dashboards")
     assert [d.uid for d in dashboards] == [
+        "docia-api-monitoring",
         "docia-cockpit-logs-overview",
+        "docia-k8s-resources-autoscaling",
         "docia-worker-monitoring",
     ]
     by_uid = {d.uid: d for d in dashboards}
+    assert by_uid["docia-api-monitoring"].title == "Document IA — API Monitoring"
     assert by_uid["docia-cockpit-logs-overview"].title == "Document IA — Cockpit Logs Overview"
+    assert (
+        by_uid["docia-k8s-resources-autoscaling"].title
+        == "Document IA — K8s Resources & Worker Autoscaling"
+    )
     assert by_uid["docia-worker-monitoring"].title == "Document IA — Worker Monitoring"
 
     expected_panel_counts = {
+        "docia-api-monitoring": 16,
         "docia-cockpit-logs-overview": 9,
-        "docia-worker-monitoring": 14,
+        "docia-k8s-resources-autoscaling": 11,
+        "docia-worker-monitoring": 15,
     }
     expected_vars = {
-        "docia-cockpit-logs-overview": ({"env", "app", "level", "search"}, ("env", "app", "level")),
-        "docia-worker-monitoring": ({"env", "interval", "workflow_id"}, ("env", "workflow_id")),
+        "docia-api-monitoring": {"interval", "env", "normalized_path", "status_code"},
+        "docia-cockpit-logs-overview": {"env", "app", "level", "search"},
+        "docia-k8s-resources-autoscaling": {"env", "namespace"},
+        "docia-worker-monitoring": {"env", "interval", "workflow_id"},
+    }
+    allowed_datasources = {
+        ("loki", "resolved-loki-uid-123"),
+        ("prometheus", "resolved-metrics-uid-456"),
+        ("datasource", "-- Mixed --"),
     }
     for uid, dashboard in by_uid.items():
-        rendered = render_dashboard_json(dashboard, "resolved-loki-uid-123")
+        rendered = render_dashboard_json(
+            dashboard,
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
         assert LOKI_DATASOURCE_UID_PLACEHOLDER not in rendered
+        assert METRICS_DATASOURCE_UID_PLACEHOLDER not in rendered
         assert "{job=" not in rendered
         assert "P8E80F9AEF21F6940" not in rendered
+        assert 'method="POST|PUT|PATCH|DELETE"' not in rendered
         parsed = json.loads(rendered)
         assert parsed["uid"] == uid
         assert len(parsed["panels"]) == expected_panel_counts[uid]
         templating_vars = {var["name"]: var for var in parsed["templating"]["list"]}
-        all_var_names, query_var_names = expected_vars[uid]
-        assert set(templating_vars.keys()) == all_var_names
-        for query_var_name in query_var_names:
-            assert templating_vars[query_var_name]["datasource"] == {
-                "type": "loki",
-                "uid": "resolved-loki-uid-123",
-            }
+        assert set(templating_vars.keys()) == expected_vars[uid]
         for panel in parsed["panels"]:
-            assert panel["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
+            if panel.get("type") == "row":
+                continue
+            p_ds = panel["datasource"]
+            assert (p_ds["type"], p_ds["uid"]) in allowed_datasources
             for target in panel["targets"]:
-                assert target["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
+                t_ds = target["datasource"]
+                assert (t_ds["type"], t_ds["uid"]) in {
+                    ("loki", "resolved-loki-uid-123"),
+                    ("prometheus", "resolved-metrics-uid-456"),
+                }
 
 
 def test_load_dashboards_sorts_alphabetically_and_rejects_duplicates(tmp_path: Path) -> None:
@@ -683,8 +706,10 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert getattr(resources["grafana_folder"], "_protect", None) is False
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        assert [d.name for d in dashboards] == [
+        assert sorted(d.name for d in dashboards) == [
+            "dashboard-docia-api-monitoring",
             "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-k8s-resources-autoscaling",
             "dashboard-docia-worker-monitoring",
         ]
         for idx, dash in enumerate(dashboards):
@@ -692,10 +717,14 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
             assert dash.inputs["overwrite"] is True
             config_json = json.loads(dash.inputs["configJson"])
             assert LOKI_DATASOURCE_UID_PLACEHOLDER not in dash.inputs["configJson"]
-            assert (
-                config_json["panels"][0]["datasource"]["uid"]
-                == "mock-ds-uid-logs-documentia-shared - fr-par"
+            assert METRICS_DATASOURCE_UID_PLACEHOLDER not in dash.inputs["configJson"]
+            first_data_panel = next(
+                panel for panel in config_json["panels"] if panel.get("type") != "row"
             )
+            assert first_data_panel["datasource"]["uid"] in {
+                "mock-ds-uid-logs-documentia-shared - fr-par",
+                "mock-ds-uid-metrics-documentia-shared - fr-par",
+            }
             assert getattr(resources["dashboards"][idx], "_protect", None) is False
 
         # 4. AlertManager Scaleway : 0 email (`contactPoints=[]`), 4 produits filtrés & triés
@@ -742,7 +771,12 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert resolved_data == {
             "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
             "grafana_folder_uid": "document-ia",
-            "dashboard_uids": ["docia-cockpit-logs-overview", "docia-worker-monitoring"],
+            "dashboard_uids": [
+                "docia-api-monitoring",
+                "docia-cockpit-logs-overview",
+                "docia-k8s-resources-autoscaling",
+                "docia-worker-monitoring",
+            ],
             "alert_manager_enabled": True,
             "alert_manager_webhook_configured": False,
         }
@@ -965,7 +999,12 @@ def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
     expected: ObservabilityStackOutput = {
         "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
         "grafana_folder_uid": "document-ia",
-        "dashboard_uids": ["docia-cockpit-logs-overview", "docia-worker-monitoring"],
+        "dashboard_uids": [
+            "docia-api-monitoring",
+            "docia-cockpit-logs-overview",
+            "docia-k8s-resources-autoscaling",
+            "docia-worker-monitoring",
+        ],
         "alert_manager_enabled": True,
         "alert_manager_webhook_configured": False,
     }
@@ -1727,7 +1766,10 @@ def test_build_observability_stack_supports_custom_grafana_loki_datasource_name(
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
         config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-Custom Loki DS"
+        assert (
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
+            == "mock-ds-uid-Custom Loki DS"
+        )
 
     run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
 
@@ -1829,7 +1871,7 @@ def test_build_observability_stack_discovers_arbitrary_loki_source_by_push_url(
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
         config_json = json.loads(dashboards[0].inputs["configJson"])
         assert (
-            config_json["panels"][0]["datasource"]["uid"]
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
             == "mock-ds-uid-custom-loki-source - fr-par"
         )
 
@@ -2384,7 +2426,7 @@ def test_build_observability_stack_resolves_metrics_ds_and_sets_delete_before_re
         assert len(dashboards) == 1
         config_json = json.loads(dashboards[0].inputs["configJson"])
         assert (
-            config_json["panels"][0]["datasource"]["uid"]
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
             == "mock-ds-uid-metrics-documentia-shared - fr-par"
         )
 
@@ -2501,7 +2543,10 @@ def test_build_observability_stack_supports_custom_grafana_metrics_datasource_na
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
         assert len(dashboards) == 1
         config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-Custom Metrics DS"
+        assert (
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
+            == "mock-ds-uid-Custom Metrics DS"
+        )
 
         metrics_source_calls = [
             call
@@ -2570,7 +2615,9 @@ def test_dashboard_resources_set_delete_before_replace() -> None:
         assert len(resources["dashboards"]) >= 1
         await resolve_output(resources["dashboards"][0].id)
         for dash_name in (
+            "dashboard-docia-api-monitoring",
             "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-k8s-resources-autoscaling",
             "dashboard-docia-worker-monitoring",
         ):
             dash_opts = captured_opts.get(dash_name)
