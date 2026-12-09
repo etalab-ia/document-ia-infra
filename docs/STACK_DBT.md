@@ -12,7 +12,7 @@ This document specifies the architecture, security invariants, least-privilege K
 1. **Cross-Environment Consolidation**: The `etalab-ia/document-ia-data` dbt project reads all three landing schemas (`data_staging`, `data_sandbox`, `data_prod`) in a single `dbt build` run and materializes consolidated BI models into `dbt_prod` (consumed read-only by Metabase). Running `dbt-transform` per environment would either duplicate work or risk concurrent write collisions across clusters.
 2. **Strict `dbt_prod`-Only Enforcement on Scaleway**: `stacks/dbt` enforces `DBT_TARGET=prod` and `DBT_SCHEMA=dbt_prod` fail-closed at plan-time. The `dbt_dev` schema is strictly reserved for local developer execution over SSH tunnel (`scripts/dbAnalyticsConnection.sh`) and is **never** targeted by any scheduled workload on Scaleway.
 3. **Minimal Blast Radius & Secret Isolation**: `stacks/dbt` has **zero dependency** on `stacks/data` (`PG_MAIN`, `Redis`, `S3`) and zero access to application secrets (`OPENAI_API_KEY`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `PROCONNECT_*`). It deploys into its own isolated Kubernetes namespace (`docia-dbt`) on a host Kapsule cluster selected via `dbt:cluster_env` (default: `prod`), because Scaleway Serverless Jobs do not yet support Private Network attachments in `pulumiverse-scaleway`.
-4. **Independent Image Release Lifecycle**: `docia-dbt` is built and published from `etalab-ia/document-ia-data` with its own version (`dbt:image_version` in `stacks/dbt/Pulumi.shared.yaml`, or immutable `@sha256:` override via `dbt:image`), independent of `apps:app_image_version`.
+4. **Independent Image Release Lifecycle**: `docia-dbt` is built and published from `etalab-ia/document-ia-data` with its own version and immutable digest (`dbt:image_version` + `dbt:image_digest` in `stacks/dbt/Pulumi.shared.yaml`, or full OCI override via `dbt:image`), independent of `apps:app_image_version`.
 
 ### Upstream Stack Dependencies & Intra-Stack DAG
 
@@ -23,7 +23,7 @@ flowchart TB
         PG_ANA["stacks/postgres_analytics (shared)<br/>analytics_db_private_host/port/name,<br/>dbt_db_user, dbt_schemas['prod']<br/>secret: dbt_db_password"]
         NET["stacks/network (network_env)<br/>secret: cockpit_loki_token"]
         CLU["stacks/cluster (cluster_env)<br/>secret: kubeconfig"]
-        CFG["stacks/dbt/Pulumi.shared.yaml<br/>cluster_env, image_version, dbt_threads<br/>secret: registry_pull_password"]
+        CFG["stacks/dbt/Pulumi.shared.yaml<br/>cluster_env, image_version, image_digest, dbt_threads<br/>secret: registry_pull_password"]
     end
 
     KPROV["k8s.Provider<br/>(secret kubeconfig from host cluster)"]
@@ -71,8 +71,9 @@ pulumi -C stacks/dbt config set --stack shared --secret dbt:registry_pull_passwo
 | `dbt:base_env` | No | `"shared"` | Upstream `stacks/base` env slug |
 | `dbt:postgres_analytics_env` | No | `"shared"` | Upstream `stacks/postgres_analytics` env slug |
 | `dbt:namespace_name` | No | `"docia-dbt"` | Strict DNS-1123 label (`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`) |
-| `dbt:image_version` | No | `"v0.1.0"` | Explicit OCI tag (`:latest` strictly forbidden) |
-| `dbt:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`) |
+| `dbt:image_version` | No | `"v1.0.1"` | Explicit OCI tag (`:latest` strictly forbidden) |
+| `dbt:image_digest` | No | *(pinned in `Pulumi.shared.yaml`)* | Optional immutable SHA-256 digest (`^sha256:[0-9a-f]{64}$`); all-zeros placeholder rejected. Appended as `<registry>/docia-dbt:<image_version>@<image_digest>` |
+| `dbt:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`); takes precedence over `image_version` and `image_digest` |
 | `dbt:registry_pull_username` | No | `"nologin"` | Non-empty, no whitespace, no `:` |
 | `dbt:registry_pull_password` | **Yes** | *(required)* | Non-empty secret (never echoed in errors) |
 | `dbt:dbt_ssl_mode` | No | `"require"` | Must be in `{"allow", "prefer", "require", "verify-ca", "verify-full"}` (`disable` forbidden) |
@@ -157,7 +158,7 @@ class DbtStackOutput(TypedDict):
     cronjob_name: str        # "dbt-transform"
     dbt_target: str          # "prod"
     dbt_schema: str          # "dbt_prod"
-    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.1.0"
+    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.1@sha256:6d3ce68345ce8f45f47fe78afbb43ec4beb4cae160904a510a89891f716799ee"
 ```
 
 ---
@@ -166,7 +167,7 @@ class DbtStackOutput(TypedDict):
 
 ### 6.1 Initial Deployment (`env=shared`)
 1. Ensure upstream stacks are deployed: `stacks/base (shared)`, `stacks/analytics (shared)`, `stacks/postgres_analytics (shared)`, plus `stacks/network` and `stacks/cluster` for the target `dbt:cluster_env` (default `prod`; can temporarily point to `staging` before `prod` is provisioned).
-2. Publish the `docia-dbt` image from `etalab-ia/document-ia-data` to `rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:<image_version>`.
+2. Publish the `docia-dbt` image from `etalab-ia/document-ia-data` to `rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:<image_version>` and pin its immutable `@<image_digest>` from the GitHub Release table.
 3. Encrypt the read-only registry pull secret:
    ```bash
    pulumi -C stacks/dbt config set --stack shared --secret dbt:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
@@ -179,15 +180,22 @@ class DbtStackOutput(TypedDict):
    ```
 
 ### 6.2 Upgrading the `docia-dbt` Image
+
+Update **both** `dbt:image_version` and `dbt:image_digest` together using the tag and SHA-256 digest published in the release notes table of [`etalab-ia/document-ia-data` GitHub Releases](https://github.com/etalab-ia/document-ia-data/releases):
+
 ```bash
-# Tag bump (recommended):
-pulumi -C stacks/dbt config set --stack shared dbt:image_version "v0.2.0"
+# Recommended — joint version + immutable SHA-256 digest bump (from etalab-ia/document-ia-data GitHub Release table):
+pulumi -C stacks/dbt config set --stack shared dbt:image_version "v1.0.2"
+pulumi -C stacks/dbt config set --stack shared dbt:image_digest "sha256:<64-lowercase-hex-from-release>"
+make preview stack=dbt env=shared
 make up stack=dbt env=shared
 
-# Or immutable digest pinning:
-pulumi -C stacks/dbt config set --stack shared dbt:image "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt@sha256:<64-hex>"
+# Alternative — full OCI reference override (takes precedence over image_version & image_digest):
+pulumi -C stacks/dbt config set --stack shared dbt:image "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.2@sha256:<64-hex>"
 make up stack=dbt env=shared
 ```
+
+Commit the updated `stacks/dbt/Pulumi.shared.yaml` to Git so the pinned digest stays tracked in source control.
 
 ### 6.3 Switching Host Kapsule Cluster (e.g. `staging` -> `prod`)
 Because `stacks/dbt` is 100% stateless in Kubernetes, moving `dbt-transform` from `staging` to `prod` requires only updating `cluster_env` and `network_env`:

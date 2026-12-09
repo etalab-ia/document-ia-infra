@@ -205,7 +205,9 @@ def build_dbt_stack(
 
     # 4. Résolution de l'image OCI `docia-dbt`
     dbt_image = registry_endpoint.apply(
-        lambda ep: resolve_dbt_image(ep, cfg.image_version, cfg.image)
+        lambda ep: resolve_dbt_image(
+            ep, cfg.image_version, cfg.image, image_digest=cfg.image_digest
+        )
     )
 
     # 5. Secrets K8s dans `docia-dbt` (`docia-cron-dbt-secret` + `docia-registry-pull-secret`)
