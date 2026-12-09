@@ -46,8 +46,10 @@ from observability.cockpit_api import (
 from observability.loaders import (
     LOKI_DATASOURCE_UID_PLACEHOLDER,
     METRICS_DATASOURCE_UID_PLACEHOLDER,
+    REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
     load_alert_rule_groups,
     load_dashboards,
+    render_alert_rule_group_yaml,
     render_dashboard_json,
 )
 from pulumi_mocks import (
@@ -130,6 +132,16 @@ class _FakeConfig:
         if isinstance(val, bool):
             return val
         return str(val).lower() == "true"
+
+    def get_int(self, key: str) -> int | None:
+        val = self._values.get(key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"Configuration {key!r} must be an integer, not bool.")
+        if isinstance(val, int):
+            return val
+        return int(str(val))
 
     def get_object(self, key: str) -> Any:
         return self._values.get(key)
@@ -456,6 +468,7 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
     assert [g.name for g in groups] == [
         "document-ia-api-alerts",
         "document-ia-cronjobs-alerts",
+        "document-ia-redis-pipeline-alerts",
         "document-ia-worker-alerts",
     ]
     by_name = {g.name: g for g in groups}
@@ -552,7 +565,52 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
         in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["description"]
     )
 
-    # 3. Groupe Worker (`worker-alerts.yaml`)
+    # 3. Groupe Redis Pipeline (`redis-pipeline-alerts.yaml`)
+    redis_group = by_name["document-ia-redis-pipeline-alerts"]
+    assert redis_group.rule_count == 1
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER in redis_group.canonical_yaml
+
+    rendered_150, sha_150 = render_alert_rule_group_yaml(
+        redis_group,
+        redis_lag_alert_threshold=150,
+    )
+    rendered_300, sha_300 = render_alert_rule_group_yaml(
+        redis_group,
+        redis_lag_alert_threshold=300,
+    )
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered_150
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered_300
+    assert sha_150 != sha_300
+
+    redis_parsed = yaml.safe_load(rendered_150)
+    assert redis_parsed["name"] == "document-ia-redis-pipeline-alerts"
+    assert redis_parsed["interval"] == "1m"
+    assert len(redis_parsed["rules"]) == 1
+    redis_rule = redis_parsed["rules"][0]
+    assert redis_rule["alert"] == "DocumentIARedisStreamHighLag"
+    expected_redis_expr = (
+        "max by (env) (last_over_time("
+        '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} '
+        '| json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" '
+        "| unwrap metrics_nb_execution_undelivered [5m])) > 150"
+    )
+    assert redis_rule["expr"] == expected_redis_expr
+    assert redis_rule["for"] == "5m"
+    assert redis_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
+    assert (
+        redis_rule["annotations"]["summary"]
+        == "Lag Redis Streams élevé sur document-ia ({{ $labels.env }})"
+    )
+    assert "> 150" in redis_rule["annotations"]["description"]
+    assert "{{ $value }}" in redis_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in redis_rule["annotations"]["description"]
+    assert (
+        "Document IA — K8s Resources & Worker Autoscaling"
+        in redis_rule["annotations"]["description"]
+    )
+    assert "> 300" in rendered_300
+
+    # 4. Groupe Worker (`worker-alerts.yaml`)
     worker_group = by_name["document-ia-worker-alerts"]
     assert worker_group.rule_count == 1
     worker_parsed = yaml.safe_load(worker_group.canonical_yaml)
@@ -655,6 +713,40 @@ def test_load_alert_rule_groups_rejects_duplicates_empty_rules_and_secrets(tmp_p
 
 
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("bad_threshold", [0, -1, True, False, "150"])
+def test_render_alert_rule_group_yaml_rejects_invalid_threshold(
+    tmp_path: Path,
+    bad_threshold: Any,
+) -> None:
+    """`render_alert_rule_group_yaml` rejette tout seuil non-entier, booléen ou < 1."""
+    (tmp_path / "redis.yaml").write_text(
+        _valid_rule_group_yaml(
+            name="docia-redis",
+            expr=f'count_over_time({{app="api"}}[5m]) > {REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER}',
+        ),
+        encoding="utf-8",
+    )
+    group = load_alert_rule_groups(tmp_path)[0]
+    with pytest.raises(ValueError, match="redis_lag_alert_threshold"):
+        render_alert_rule_group_yaml(group, redis_lag_alert_threshold=bad_threshold)
+
+
+def test_render_alert_rule_group_yaml_fails_closed_on_unresolved_placeholder(
+    tmp_path: Path,
+) -> None:
+    """`render_alert_rule_group_yaml` échoue si un placeholder `${DOCIA_...}` reste non résolu."""
+    (tmp_path / "bad-ph.yaml").write_text(
+        _valid_rule_group_yaml(
+            name="docia-unknown-ph",
+            expr='count_over_time({app="api"}[5m]) > ${DOCIA_UNKNOWN_THRESHOLD}',
+        ),
+        encoding="utf-8",
+    )
+    group = load_alert_rule_groups(tmp_path)[0]
+    with pytest.raises(ValueError, match=r"Placeholder\(s\) non résolu\(s\)"):
+        render_alert_rule_group_yaml(group, redis_lag_alert_threshold=150)
+
+
 # 3. Configuration, `Pulumi.shared.yaml`, Guards & Validation URL/SSRF
 # ---------------------------------------------------------------------------
 
@@ -694,6 +786,7 @@ def test_pulumi_shared_yaml_loads_and_validates_without_secrets_or_emails() -> N
     assert cfg.webhook_type == "slack"
     assert cfg.webhook_send_resolved is True
     assert cfg.webhook_url is None
+    assert cfg.redis_lag_alert_threshold == 150
 
     validate_observability_config(_shared_context(), cfg)
 
@@ -705,6 +798,12 @@ def test_load_observability_config_defaults_and_type_checks() -> None:
     assert cfg.webhook_type == "slack"
     assert cfg.webhook_send_resolved is True
     assert cfg.webhook_url is None
+    assert cfg.redis_lag_alert_threshold == 150
+
+    cfg_override = load_observability_config(
+        cast(pulumi.Config, _FakeConfig({"redis_lag_alert_threshold": 300}))
+    )
+    assert cfg_override.redis_lag_alert_threshold == 300
 
     with pytest.raises(ValueError, match="liste de chaînes"):
         load_observability_config(
@@ -742,6 +841,26 @@ def test_load_observability_config_defaults_and_type_checks() -> None:
             "shared",
             ObservabilityStackConfig(preconfigured_alert_products=cast(Any, "Redis")),
             "pas une chaîne brute",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=0),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=-1),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=True),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=cast(Any, "150")),
+            "redis_lag_alert_threshold",
         ),
     ],
 )
@@ -968,9 +1087,10 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         expected_rule_group_names = [
             "loki-rule-group-document-ia-api-alerts",
             "loki-rule-group-document-ia-cronjobs-alerts",
+            "loki-rule-group-document-ia-redis-pipeline-alerts",
             "loki-rule-group-document-ia-worker-alerts",
         ]
-        assert len(resources["rule_groups"]) == 3
+        assert len(resources["rule_groups"]) == 4
         for rg in resources["rule_groups"]:
             await resolve_output(rg.id)
             assert getattr(rg, "_protect", None) is False
@@ -979,6 +1099,13 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         )
         dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
         assert sorted(r.name for r in dynamic_resources) == expected_rule_group_names
+        redis_rg = next(
+            r
+            for r in dynamic_resources
+            if r.name == "loki-rule-group-document-ia-redis-pipeline-alerts"
+        )
+        assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in redis_rg.inputs["canonical_yaml"]
+        assert "> 150" in redis_rg.inputs["canonical_yaml"]
 
         # 7. Contrat ObservabilityStackOutput exact (5 clés, 100 % non sensible)
         expected_keys = set(ObservabilityStackOutput.__annotations__)

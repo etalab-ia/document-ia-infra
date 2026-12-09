@@ -1,0 +1,12 @@
+name: document-ia-redis-pipeline-alerts
+interval: 1m
+rules:
+  - alert: DocumentIARedisStreamHighLag
+    expr: 'max by (env) (last_over_time({app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} | json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" | unwrap metrics_nb_execution_undelivered [5m])) > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}'
+    for: 5m
+    labels:
+      severity: warning
+      component: redis-pipeline
+    annotations:
+      summary: "Lag Redis Streams élevé sur document-ia ({{ $labels.env }})"
+      description: "Le nombre d'exécutions en attente dans Redis Streams (nb_execution_undelivered) est actuellement de {{ $value }} (seuil configuré : > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}) depuis plus de 5 minutes dans l'environnement {{ $labels.env }}. Vérifier l'autoscaling KEDA et les pods worker dans le dashboard Grafana « Document IA — K8s Resources & Worker Autoscaling »."
