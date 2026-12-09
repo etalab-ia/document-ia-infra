@@ -133,14 +133,31 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 ### 6.1 Adding a Grafana Dashboard (`stacks/observability/dashboards/*.json`)
 1. Drop a valid JSON file into `stacks/observability/dashboards/` (files are loaded in deterministic alphabetical order).
 2. Required fields: unique `uid` (`[a-z0-9_-]{1,40}`), non-empty `title`, non-empty `panels`, positive integer `schemaVersion`.
-3. Reference the Loki datasource exclusively with:
+3. Reference Grafana datasources exclusively via placeholders (never hardcoded UUIDs):
    ```json
    "datasource": {
      "type": "loki",
      "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
    }
    ```
+   and for Cockpit Prometheus Metrics (`k8s-monitoring` / `kube-state-metrics`):
+   ```json
+   "datasource": {
+     "type": "prometheus",
+     "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+   }
+   ```
 4. Run `make check && make gitleaks` (automatically validates JSON structure, UID uniqueness, and absence of secrets/hardcoded UUIDs).
+
+#### Versioned Dashboards Catalog (`stacks/observability/dashboards/`)
+
+| File | Grafana UID | Datasources | Scope |
+|---|---|---|---|
+| `api-monitoring.json` | `docia-api-monitoring` | Loki | HTTP request volume, status codes (2xx/4xx/5xx), latencies, error paths for `document-ia-api` |
+| `cockpit-logs-overview.json` | `docia-cockpit-logs-overview` | Loki | Cross-service log volume, severity breakdown, scheduled tasks summary (`document-ia-task-scheduler` & `service="dbt-transform"`), live log stream |
+| `cronjobs-monitoring.json` | `docia-cronjobs-monitoring` | Loki + Prometheus | Scheduled jobs monitoring (`remove-ppi` / `RemovePPI`, `replicate-analytics` / `ReplicateAnalytics`, `dbt-transform`): executions, success/failure/freshness-warning breakdown, execution durations (`elapsed_time_ms` / `duration_s`), K8s `kube-state-metrics` health (`kube_job_status_failed`, `kube_cronjob_status_last_successful_time`, `kube_cronjob_spec_suspend`), dbt model counts, and dedicated error log panels |
+| `k8s-resources-autoscaling.json` | `docia-k8s-resources-autoscaling` | Prometheus + Loki | Cluster pod CPU/memory, container restarts, KEDA worker HPA scaling & Redis lag |
+| `worker-monitoring.json` | `docia-worker-monitoring` | Loki + Prometheus | Workflow executions, success/error rates, processing latencies, and KEDA worker activity |
 
 ### 6.2 Adding a Loki Alert Rule Group (`stacks/observability/alerts/*.yaml`)
 1. Drop a `.yaml` file into `stacks/observability/alerts/` (loaded in deterministic alphabetical order; `.yml` files are explicitly rejected to prevent silent skips):
@@ -159,6 +176,12 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
    ```
 2. Required fields: unique `name`, valid positive Prometheus `interval`, non-empty `rules` where each rule defines `alert`, delimiter-balanced `expr`, valid `for` duration, `labels.severity` in `{"info", "warning", "critical"}`, and non-empty `annotations.summary` & `annotations.description`.
 3. Run `make check && make gitleaks`.
+
+#### Versioned Loki Alert Rule Groups Catalog (`stacks/observability/alerts/`)
+
+| File | Rule Group (`name`) | Rules | Severity | Scope |
+|---|---|---|---|---|
+| `cronjobs-alerts.yaml` | `document-ia-cronjobs-alerts` | `DocumentIACronJobTaskFailed`, `DocumentIADbtTransformFailed`, `DocumentIADbtFreshnessWarning` | `critical` / `warning` | Immediate AlertManager/Tchap notification (`for: 0s`, `[5m]` lookback, `1m` eval, routed to `document-ia-webhook-no-resolved` with `send_resolved: false` via `component="cronjobs"` sub-route) on `RemovePPI` & `ReplicateAnalytics` failures (`app="document-ia-task-scheduler", logger="aggregator", status="failed"`), `dbt-transform` errors (`service="dbt-transform", level="error"`), and `dbt-transform` freshness guard warnings (`event="freshness_guard_failed"`) |
 
 ---
 

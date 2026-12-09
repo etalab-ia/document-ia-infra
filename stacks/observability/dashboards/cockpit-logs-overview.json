@@ -563,8 +563,8 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "sum by (app, level, env) (count_over_time({env=~\"$env\", app=\"dbt-transform\"} [$__auto]))",
-          "legendFormat": "{{app}} — {{level}} ({{env}})",
+          "expr": "sum by (service, level, env) (count_over_time({env=~\"$env\", service=\"dbt-transform\"} [$__auto]))",
+          "legendFormat": "{{service}} — {{level}} ({{env}})",
           "refId": "B"
         }
       ],

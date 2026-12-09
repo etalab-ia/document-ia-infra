@@ -1,0 +1,937 @@
+{
+  "editable": false,
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre total d'exécutions terminées sur la période sélectionnée (RemovePPI, ReplicateAnalytics et dbt-transform).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "(sum(count_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\"}[$__range])) or vector(0)) + (sum(count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed|freshness_guard_failed|freshness_check_error|connection_check_failed\" [$__range])) or vector(0))",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Total exécutions",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre d'exécutions réussies (`status=succeeded` pour task-scheduler, `event=build_succeeded` pour dbt-transform).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 5,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "(sum(count_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\", status=\"succeeded\"}[$__range])) or vector(0)) + (sum(count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"info\"} | json | event=\"build_succeeded\" [$__range])) or vector(0))",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Réussites",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre d'exécutions en échec (`status=failed` pour task-scheduler, `level=error` pour dbt-transform).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 10,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "(sum(count_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\", status=\"failed\"}[$__range])) or vector(0)) + (sum(count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"error\"}[$__range])) or vector(0))",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Erreurs applicatives",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre d'alertes `freshness_guard_failed` émises par `dbt-transform` (sources analytics périmées).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 15,
+        "y": 0
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"warning\"} | json | event=\"freshness_guard_failed\" [$__range]))",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Warnings Freshness dbt",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Nombre de Jobs Kubernetes en échec (`kube_job_status_failed`) et CronJobs suspendus (`kube_cronjob_spec_suspend`) via kube-state-metrics.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 19,
+        "y": 0
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(kube_job_status_failed{namespace=~\"docia-.*\"})",
+          "instant": true,
+          "legendFormat": "Jobs K8s échoués",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(kube_cronjob_spec_suspend{cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"})",
+          "instant": true,
+          "legendFormat": "CronJobs suspendus",
+          "refId": "B"
+        }
+      ],
+      "title": "Santé K8s (Échecs & Suspendus)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Historique des réussites, erreurs applicatives et warnings de fraîcheur dbt par tâche planifiée et environnement.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*succeeded.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*failed.*|.*error.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*freshness_guard_failed.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 14,
+        "x": 0,
+        "y": 4
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (task_name, env) (count_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\", status=\"succeeded\"}[$__auto]))",
+          "legendFormat": "{{task_name}} — succeeded ({{env}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (task_name, env) (count_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\", status=\"failed\"}[$__auto]))",
+          "legendFormat": "{{task_name}} — failed ({{env}})",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (env) (count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"info\"} | json | event=\"build_succeeded\" [$__auto]))",
+          "legendFormat": "dbt-transform — build_succeeded ({{env}})",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (event, env) (count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"error\"} | json [$__auto]))",
+          "legendFormat": "dbt-transform — {{event}} ({{env}})",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (env) (count_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=\"warning\"} | json | event=\"freshness_guard_failed\" [$__auto]))",
+          "legendFormat": "dbt-transform — freshness_guard_failed ({{env}})",
+          "refId": "E"
+        }
+      ],
+      "title": "Historique des exécutions par job & statut",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Durée écoulée depuis le dernier succès Kubernetes par CronJob (`kube_cronjob_status_last_successful_time`). Seuil warning : 26h, critique : 48h.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "N/A",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 93600
+              },
+              {
+                "color": "red",
+                "value": 172800
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 14,
+        "y": 4
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "time() - kube_cronjob_status_last_successful_time{cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"}",
+          "instant": true,
+          "legendFormat": "{{cronjob}} ({{namespace}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Temps depuis dernier succès K8s par CronJob",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Durée d'exécution par job en secondes (`elapsed_time_ms / 1000` pour task-scheduler, `duration_s` pour dbt-transform).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "pointSize": 6,
+            "showPoints": "always",
+            "spanNulls": false
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 14,
+        "x": 0,
+        "y": 12
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "avg by (task_name, env) (avg_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\"} | json | unwrap elapsed_time_ms [$__auto])) / 1000",
+          "legendFormat": "{{task_name}} ({{env}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "avg by (event, env) (avg_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed|freshness_guard_failed|freshness_check_error|connection_check_failed\" | unwrap duration_s [$__auto]))",
+          "legendFormat": "dbt-transform — {{event}} ({{env}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Durée d'exécution par job (secondes)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Compteurs de modèles et tests dbt par résultat (`pass_count`, `warn_count`, `error_count`, `skip_count`).",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^pass.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^warn.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^error.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^skip.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "blue",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 14,
+        "y": 12
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap pass_count [$__auto]))",
+          "legendFormat": "pass ({{env}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap warn_count [$__auto]))",
+          "legendFormat": "warn ({{env}})",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap error_count [$__auto]))",
+          "legendFormat": "error ({{env}})",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap skip_count [$__auto]))",
+          "legendFormat": "skip ({{env}})",
+          "refId": "D"
+        }
+      ],
+      "title": "Synthèse modèles dbt : pass / warn / error / skip",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Logs d'erreurs détaillés de `RemovePPI` & `ReplicateAnalytics` : entrées agrégées en échec (`error_type`, `error_message`, `elapsed_time_ms`, `logs[]`) et erreurs brutes `ERROR|CRITICAL` du root logger.",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "id": 10,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": true,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-task-scheduler\", logger=\"aggregator\", status=\"failed\", env=~\"$env\", task_name=~\"$job\"}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-task-scheduler\", env=~\"$env\", level=~\"ERROR|CRITICAL\"}",
+          "refId": "B"
+        }
+      ],
+      "title": "Logs d'erreurs — RemovePPI & ReplicateAnalytics",
+      "type": "logs"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Logs d'erreurs et warnings de `dbt-transform` (`event`, `exit_code`, `duration_s`, `failed_nodes`, `stale_sources`, `runtime_error_sources`).",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "id": 11,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": true,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{service=\"dbt-transform\", service=~\"$job\", env=~\"$env\", level=~\"error|warning\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Logs d'erreurs & warnings — dbt-transform",
+      "type": "logs"
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 39,
+  "tags": [
+    "document-ia",
+    "cronjobs",
+    "loki",
+    "prometheus",
+    "dbt"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".+",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "hide": 0,
+        "includeAll": true,
+        "label": "Environnement",
+        "multi": true,
+        "name": "env",
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "staging",
+            "value": "staging"
+          },
+          {
+            "selected": false,
+            "text": "sandbox",
+            "value": "sandbox"
+          },
+          {
+            "selected": false,
+            "text": "prod",
+            "value": "prod"
+          },
+          {
+            "selected": false,
+            "text": "shared",
+            "value": "shared"
+          }
+        ],
+        "query": "staging,sandbox,prod,shared",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "allValue": "RemovePPI|ReplicateAnalytics|dbt-transform",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "hide": 0,
+        "includeAll": true,
+        "label": "CronJob",
+        "multi": true,
+        "name": "job",
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "RemovePPI",
+            "value": "RemovePPI"
+          },
+          {
+            "selected": false,
+            "text": "ReplicateAnalytics",
+            "value": "ReplicateAnalytics"
+          },
+          {
+            "selected": false,
+            "text": "dbt-transform",
+            "value": "dbt-transform"
+          }
+        ],
+        "query": "RemovePPI,ReplicateAnalytics,dbt-transform",
+        "skipUrlSync": false,
+        "type": "custom"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "timezone": "utc",
+  "title": "Document IA — CronJobs Monitoring",
+  "uid": "docia-cronjobs-monitoring"
+}
