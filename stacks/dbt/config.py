@@ -15,7 +15,7 @@ DEFAULT_BASE_ENV = "shared"
 DEFAULT_POSTGRES_ANALYTICS_ENV = "shared"
 DEFAULT_CLUSTER_ENV = "prod"
 DEFAULT_NAMESPACE_NAME = "docia-dbt"
-DEFAULT_IMAGE_VERSION = "v0.1.0"
+DEFAULT_IMAGE_VERSION = "v1.0.1"
 DEFAULT_REGISTRY_PULL_USERNAME = "nologin"
 DEFAULT_DBT_SSL_MODE = "require"
 DEFAULT_DBT_THREADS = 4
@@ -44,7 +44,13 @@ _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _DNS_1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _OCI_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _OCI_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_OCI_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?(?:/[a-z0-9._-]+)*$")
+_PLACEHOLDER_IMAGE_DIGEST = "sha256:" + "0" * 64
+_OCI_HOST_RE = (
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::[0-9]{1,5})?"
+)
+_OCI_PATH_SEG_RE = r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*"
+_OCI_REPO_RE = re.compile(rf"^(?:{_OCI_HOST_RE}/)?{_OCI_PATH_SEG_RE}(?:/{_OCI_PATH_SEG_RE})*$")
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -64,6 +70,7 @@ class DbtStackConfig:
 
     # Image OCI `docia-dbt` & pull Scaleway Registry
     image_version: str = DEFAULT_IMAGE_VERSION
+    image_digest: str | None = None
     image: str | None = None
     registry_pull_username: str = DEFAULT_REGISTRY_PULL_USERNAME
 
@@ -140,6 +147,7 @@ def load_dbt_config(config: pulumi.Config) -> DbtStackConfig:
         postgres_analytics_env=postgres_analytics_env,
         namespace_name=namespace_name,
         image_version=image_version,
+        image_digest=_get_optional_stripped(config, "image_digest"),
         image=_get_optional_stripped(config, "image"),
         registry_pull_username=registry_pull_username,
         dbt_ssl_mode=dbt_ssl_mode,
@@ -243,12 +251,32 @@ def _validate_image_version(version: str) -> str:
     if cleaned.lower() == "latest":
         raise ValueError(
             "image_version invalide : le tag mutable 'latest' est strictement interdit "
-            "(utilisez un tag versionné explicite, ex. 'v0.1.0')."
+            "(utilisez un tag versionné explicite, ex. 'v1.0.1')."
         )
     if not _OCI_TAG_RE.fullmatch(cleaned):
         raise ValueError(
             f"image_version invalide : {version!r} "
-            "(attendu : tag OCI valide sans espaces ni '/', ex. 'v0.1.0')."
+            "(attendu : tag OCI valide sans espaces ni '/', ex. 'v1.0.1')."
+        )
+    return cleaned
+
+
+def _validate_image_digest(digest: str) -> str:
+    """Valide un digest OCI SHA-256 strict et rejette le placeholder tout-zéro."""
+    if not isinstance(digest, str) or not digest.strip():
+        raise ValueError(
+            "image_digest invalide : digest OCI non vide attendu au format 'sha256:<64 hex>'."
+        )
+    cleaned = digest.strip()
+    if not _OCI_DIGEST_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"image_digest invalide : {digest!r} "
+            "(attendu : digest SHA-256 minuscule au format 'sha256:<64 hex>')."
+        )
+    if cleaned == _PLACEHOLDER_IMAGE_DIGEST:
+        raise ValueError(
+            "image_digest invalide : le digest placeholder tout-zéro est interdit "
+            "(renseignez le digest SHA-256 publié par la release etalab-ia/document-ia-data)."
         )
     return cleaned
 
@@ -267,6 +295,11 @@ def _validate_image_override(image: str, field_name: str = "image") -> str:
             raise ValueError(
                 f"{field_name} invalide : digest OCI attendu au format '@sha256:<64 hex>' "
                 f"(reçu : {image!r})."
+            )
+        if digest_part == _PLACEHOLDER_IMAGE_DIGEST:
+            raise ValueError(
+                f"{field_name} invalide : le digest placeholder tout-zéro est interdit "
+                "(renseignez un digest SHA-256 réel)."
             )
         last_slash = repo_and_opt_tag.rfind("/")
         tail = repo_and_opt_tag[last_slash + 1 :]
@@ -303,14 +336,24 @@ def resolve_dbt_image(
     registry_endpoint: str,
     image_version: str,
     override: str | None,
+    image_digest: str | None = None,
 ) -> str:
-    """Résout la référence OCI finale pour `docia-dbt` (override ou registry Scaleway + version)."""
+    """Résout la référence OCI finale pour `docia-dbt` (override ou registry + version[@digest])."""
     if override is not None:
         return _validate_image_override(override, "image")
     clean_registry = registry_endpoint.strip().rstrip("/")
-    if not clean_registry or any(ch.isspace() for ch in clean_registry):
+    if (
+        not clean_registry
+        or any(ch.isspace() for ch in clean_registry)
+        or "://" in clean_registry
+        or "@" in clean_registry
+        or not _OCI_REPO_RE.fullmatch(clean_registry)
+    ):
         raise ValueError(f"BaseStackOutput.registry_endpoint invalide : {registry_endpoint!r}.")
     clean_version = _validate_image_version(image_version)
+    if image_digest is not None:
+        clean_digest = _validate_image_digest(image_digest)
+        return f"{clean_registry}/docia-dbt:{clean_version}@{clean_digest}"
     return f"{clean_registry}/docia-dbt:{clean_version}"
 
 
@@ -349,6 +392,8 @@ def validate_dbt_config(ctx: InfraContext, cfg: DbtStackConfig) -> None:
         )
 
     _validate_image_version(cfg.image_version)
+    if cfg.image_digest is not None:
+        _validate_image_digest(cfg.image_digest)
     if cfg.image is not None:
         _validate_image_override(cfg.image, "image")
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, cast
 
@@ -68,6 +69,59 @@ from pulumi_mocks import (
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PROJECT_ID = "11111111-2222-4333-8444-555555555555"
+_PINNED_DBT_DIGEST = "sha256:6d3ce68345ce8f45f47fe78afbb43ec4beb4cae160904a510a89891f716799ee"
+_PINNED_DBT_IMAGE = (
+    f"rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.1@{_PINNED_DBT_DIGEST}"
+)
+_DBT_YAML_SECRET_KEYS: frozenset[str] = frozenset({"registry_pull_password"})
+_DBT_YAML_ALLOWED_NON_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "cluster_env",
+        "network_env",
+        "base_env",
+        "postgres_analytics_env",
+        "namespace_name",
+        "image_version",
+        "image_digest",
+        "image",
+        "registry_pull_username",
+        "dbt_ssl_mode",
+        "dbt_threads",
+        "freshness_check_enabled",
+        "freshness_max_age_hours",
+    }
+)
+
+
+def _extract_validated_dbt_yaml_config(
+    config_block: dict[str, Any],
+    source_name: str = "Pulumi.shared.yaml",
+) -> dict[str, Any]:
+    """Valide strictement le bloc `config:` d'un YAML `stacks/dbt` et retourne les clés en clair."""
+    stripped: dict[str, Any] = {}
+    for key, val in config_block.items():
+        if not isinstance(key, str) or not key.startswith("dbt:"):
+            raise ValueError(f"Clé hors namespace 'dbt:' dans {source_name} : {key!r}")
+        short_key = key.removeprefix("dbt:")
+        if short_key in _DBT_YAML_SECRET_KEYS:
+            if not isinstance(val, dict) or set(val.keys()) != {"secure"}:
+                raise ValueError(
+                    f"Secret en clair ou mal formé détecté dans {source_name} pour {key}"
+                )
+            secure_val = val["secure"]
+            if not isinstance(secure_val, str) or not secure_val.startswith("v1:"):
+                raise ValueError(
+                    f"Secret non chiffré Pulumi ('v1:...') détecté dans {source_name} pour {key}"
+                )
+        else:
+            if short_key not in _DBT_YAML_ALLOWED_NON_SECRET_KEYS:
+                raise ValueError(
+                    f"Clé inconnue ou potentiellement sensible dans {source_name} : {key}"
+                )
+            if isinstance(val, dict):
+                raise ValueError(f"Valeur structurée inattendue pour la clé non secrète {key}")
+            stripped[short_key] = val
+    return stripped
 
 
 def _dbt_context(env: str = "shared") -> InfraContext:
@@ -88,7 +142,8 @@ def _valid_dbt_config(**overrides: Any) -> DbtStackConfig:
         "base_env": "shared",
         "postgres_analytics_env": "shared",
         "namespace_name": "docia-dbt",
-        "image_version": "v0.1.0",
+        "image_version": "v1.0.1",
+        "image_digest": None,
         "image": None,
         "registry_pull_username": "nologin",
         "dbt_ssl_mode": "require",
@@ -299,20 +354,81 @@ def test_validate_dbt_config_rejects_invalid_namespace_name(bad_ns: str) -> None
         validate_dbt_config(_dbt_context("shared"), cfg)
 
 
-@pytest.mark.parametrize("bad_version", ["", "   ", "latest", "LATEST", "v0.1.0/bad", "v0 1"])
+@pytest.mark.parametrize("bad_version", ["", "   ", "latest", "LATEST", "v1.0.1/bad", "v1 0"])
 def test_validate_dbt_config_rejects_invalid_image_version(bad_version: str) -> None:
     cfg = _valid_dbt_config(image_version=bad_version)
     with pytest.raises(ValueError, match="image_version"):
         validate_dbt_config(_dbt_context("shared"), cfg)
 
 
+@pytest.mark.parametrize("valid_digest", [DEFAULT_MOCK_REGISTRY_DIGEST, _PINNED_DBT_DIGEST])
+def test_validate_dbt_config_accepts_valid_image_digest(valid_digest: str) -> None:
+    cfg = _valid_dbt_config(image_digest=valid_digest)
+    validate_dbt_config(_dbt_context("shared"), cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        "",
+        "   ",
+        "sha256:nothex",
+        "sha256:" + "A" * 64,
+        "md5:" + "a" * 64,
+        "sha256:" + "0" * 64,
+        "sha256:" + "a" * 63,
+        "sha256:" + "a" * 65,
+        123,
+        {"secure": "v1:abc"},
+    ],
+)
+def test_validate_dbt_config_rejects_invalid_image_digest(bad_digest: Any) -> None:
+    cfg = _valid_dbt_config(image_digest=bad_digest)
+    with pytest.raises(ValueError, match="image_digest"):
+        validate_dbt_config(_dbt_context("shared"), cfg)
+
+
+def test_resolve_dbt_image_with_digest_and_override_precedence() -> None:
+    registry = "rg.fr-par.scw.cloud/registry-documentia-shared"
+    assert resolve_dbt_image(registry, "v1.0.1", None) == f"{registry}/docia-dbt:v1.0.1"
+    assert (
+        resolve_dbt_image(registry, "v1.0.1", None, image_digest=_PINNED_DBT_DIGEST)
+        == _PINNED_DBT_IMAGE
+    )
+
+    override = f"{registry}/docia-dbt:v1.0.2@{DEFAULT_MOCK_REGISTRY_DIGEST}"
+    assert (
+        resolve_dbt_image(registry, "v1.0.1", override, image_digest=_PINNED_DBT_DIGEST) == override
+    )
+
+    with pytest.raises(ValueError, match="image_digest"):
+        resolve_dbt_image(registry, "v1.0.1", None, image_digest="sha256:" + "0" * 64)
+
+
+@pytest.mark.parametrize(
+    "bad_registry",
+    [
+        "",
+        "   ",
+        "https://rg.fr-par.scw.cloud/ns",
+        "rg.fr-par.scw.cloud//ns",
+        f"rg.fr-par.scw.cloud/ns@{DEFAULT_MOCK_REGISTRY_DIGEST}",
+        "rg.fr-par.scw.cloud/ns/../evil",
+        "rg.fr-par.scw.cloud/ns:evil",
+    ],
+)
+def test_resolve_dbt_image_rejects_malformed_registry_endpoint(bad_registry: str) -> None:
+    with pytest.raises(ValueError, match="registry_endpoint"):
+        resolve_dbt_image(bad_registry, "v1.0.1", None, image_digest=_PINNED_DBT_DIGEST)
+
+
 @pytest.mark.parametrize(
     "valid_image",
     [
-        "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.2.0",
+        "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.2",
         f"rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt@{DEFAULT_MOCK_REGISTRY_DIGEST}",
         (
-            "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.2.0"
+            "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.2"
             f"@{DEFAULT_MOCK_REGISTRY_DIGEST}"
         ),
     ],
@@ -320,7 +436,7 @@ def test_validate_dbt_config_rejects_invalid_image_version(bad_version: str) -> 
 def test_validate_dbt_config_accepts_pinned_image_override(valid_image: str) -> None:
     cfg = _valid_dbt_config(image=valid_image)
     validate_dbt_config(_dbt_context("shared"), cfg)
-    assert resolve_dbt_image("rg.fr-par.scw.cloud/ns", "v0.1.0", valid_image) == valid_image
+    assert resolve_dbt_image("rg.fr-par.scw.cloud/ns", "v1.0.1", valid_image) == valid_image
 
 
 @pytest.mark.parametrize(
@@ -331,7 +447,13 @@ def test_validate_dbt_config_accepts_pinned_image_override(valid_image: str) -> 
         "rg.fr-par.scw.cloud/ns/docia-dbt:latest",
         "rg.fr-par.scw.cloud/ns/docia-dbt:LATEST",
         "rg.fr-par.scw.cloud/ns/docia-dbt@sha256:nothex",
-        "rg.fr-par.scw.cloud/ns/docia-dbt:v0.1.0 bad",
+        "rg.fr-par.scw.cloud/ns/docia-dbt:v1.0.1 bad",
+        "rg.fr-par.scw.cloud/ns/docia-dbt:v1.0.1@sha256:" + "0" * 64,
+        "rg.fr-par.scw.cloud/ns/docia-dbt@sha256:" + "0" * 64,
+        "rg.fr-par.scw.cloud//docia-dbt:v1.0.1",
+        "rg.fr-par.scw.cloud/ns/../evil:v1.0.1",
+        "rg.fr-par.scw.cloud/ns/:v1.0.1",
+        "rg.fr-par.scw.cloud/ns/docia-dbt:123:v1.0.1",
     ],
 )
 def test_validate_dbt_config_rejects_invalid_image_override(bad_image: str) -> None:
@@ -420,12 +542,71 @@ def test_load_dbt_config_defaults_network_env_to_cluster_env() -> None:
     assert cfg.base_env == "shared"
     assert cfg.postgres_analytics_env == "shared"
     assert cfg.namespace_name == "docia-dbt"
-    assert cfg.image_version == "v0.1.0"
+    assert cfg.image_version == "v1.0.1"
+    assert cfg.image_digest is None
     assert cfg.dbt_ssl_mode == "require"
     assert cfg.dbt_threads == 4
     assert cfg.freshness_check_enabled is True
     assert cfg.freshness_max_age_hours == 24
     validate_dbt_config(_dbt_context("shared"), cfg)
+
+
+def test_load_dbt_config_loads_and_strips_image_digest() -> None:
+    fake_with_digest = _FakeConfig(
+        {"image_digest": f"  {_PINNED_DBT_DIGEST}  "},
+        secrets={"registry_pull_password": "mock-registry-secret"},
+    )
+    cfg_with_digest = load_dbt_config(cast(pulumi.Config, fake_with_digest))
+    assert cfg_with_digest.image_digest == _PINNED_DBT_DIGEST
+    validate_dbt_config(_dbt_context("shared"), cfg_with_digest)
+
+    for blank_val in ("", "   "):
+        fake_blank = _FakeConfig(
+            {"image_digest": blank_val},
+            secrets={"registry_pull_password": "mock-registry-secret"},
+        )
+        cfg_blank = load_dbt_config(cast(pulumi.Config, fake_blank))
+        assert cfg_blank.image_digest is None
+
+
+def test_dbt_yaml_validator_accepts_encrypted_secret_and_rejects_plaintext_or_unknown() -> None:
+    assert {
+        f.name for f in fields(DbtStackConfig)
+    } == _DBT_YAML_SECRET_KEYS | _DBT_YAML_ALLOWED_NON_SECRET_KEYS
+
+    extracted = _extract_validated_dbt_yaml_config(
+        {
+            "dbt:image_version": "v1.0.1",
+            "dbt:image_digest": _PINNED_DBT_DIGEST,
+            "dbt:registry_pull_password": {"secure": "v1:abc"},
+        }
+    )
+    assert extracted == {
+        "image_version": "v1.0.1",
+        "image_digest": _PINNED_DBT_DIGEST,
+    }
+
+    with pytest.raises(ValueError, match="Secret en clair ou mal formé"):
+        _extract_validated_dbt_yaml_config({"dbt:registry_pull_password": "plaintext-secret"})
+
+    with pytest.raises(ValueError, match="Secret en clair ou mal formé"):
+        _extract_validated_dbt_yaml_config(
+            {"dbt:registry_pull_password": {"secure": "v1:abc", "extra": "leak"}}
+        )
+
+    with pytest.raises(ValueError, match="Secret non chiffré Pulumi"):
+        _extract_validated_dbt_yaml_config(
+            {"dbt:registry_pull_password": {"secure": "not-encrypted"}}
+        )
+
+    with pytest.raises(ValueError, match="Secret non chiffré Pulumi"):
+        _extract_validated_dbt_yaml_config({"dbt:registry_pull_password": {"secure": ""}})
+
+    with pytest.raises(ValueError, match="Clé inconnue ou potentiellement sensible"):
+        _extract_validated_dbt_yaml_config({"dbt:dbt_password": "plaintext-db-password"})
+
+    with pytest.raises(ValueError, match="Valeur structurée inattendue"):
+        _extract_validated_dbt_yaml_config({"dbt:image_version": {"secure": "v1:abc"}})
 
 
 def test_pulumi_shared_yaml_is_consistent_and_has_no_plaintext_secret() -> None:
@@ -435,14 +616,10 @@ def test_pulumi_shared_yaml_is_consistent_and_has_no_plaintext_secret() -> None:
     assert isinstance(raw, dict)
     config_block = raw.get("config", {})
     assert isinstance(config_block, dict)
-    # Aucun secret en clair ne doit être commité dans Pulumi.shared.yaml
-    assert "dbt:registry_pull_password" not in config_block
 
-    stripped = {
-        key.removeprefix("dbt:"): val
-        for key, val in config_block.items()
-        if isinstance(key, str) and key.startswith("dbt:")
-    }
+    # Aucun secret en clair ni clé inconnue ne doit être commité dans Pulumi.shared.yaml
+    stripped = _extract_validated_dbt_yaml_config(config_block, source_name=yaml_path.name)
+
     fake = _FakeConfig(stripped, secrets={"registry_pull_password": "mock-registry-secret"})
     cfg = load_dbt_config(cast(pulumi.Config, fake))
     validate_dbt_config(_dbt_context("shared"), cfg)
@@ -450,7 +627,8 @@ def test_pulumi_shared_yaml_is_consistent_and_has_no_plaintext_secret() -> None:
     assert cfg.network_env == "prod"
     assert cfg.base_env == "shared"
     assert cfg.postgres_analytics_env == "shared"
-    assert cfg.image_version == "v0.1.0"
+    assert cfg.image_version == "v1.0.1"
+    assert cfg.image_digest == _PINNED_DBT_DIGEST
     assert cfg.registry_pull_username == "nologin"
     assert cfg.dbt_ssl_mode == "require"
     assert cfg.dbt_threads == 4
@@ -657,7 +835,7 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
     assert len(containers) == 1
     container = containers[0]
     assert container["name"] == DBT_CRONJOB_NAME
-    assert container["image"] == "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.1.0"
+    assert container["image"] == "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.1"
     assert container["imagePullPolicy"] == "IfNotPresent"
     # Aucune commande shell inline (garde fraîcheur portée par l'entrypoint de docia-dbt)
     assert "command" not in container or container["command"] is None
@@ -696,6 +874,80 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
         "LOKI_URL": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
         "LOKI_LOGGING_ENABLED": "true",
     }
+
+
+def test_build_dbt_stack_pins_image_with_version_and_digest() -> None:
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_dbt_stack(
+            _dbt_context("shared"),
+            _valid_dbt_config(image_version="v1.0.1", image_digest=_PINNED_DBT_DIGEST),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            network_secrets=pulumi.Output.secret(pulumi.Output.from_input(_mock_network_secrets())),
+            pg_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            pg_analytics_secrets=pulumi.Output.secret(
+                pulumi.Output.from_input(_mock_pg_analytics_secrets())
+            ),
+            cluster_secrets=pulumi.Output.secret(pulumi.Output.from_input(_mock_cluster_secrets())),
+        )
+        await resolve_output(resources["cronjob"].metadata)
+        resolved_image = await resolve_output(resources["stack_data"]["image"])
+        assert resolved_image == _PINNED_DBT_IMAGE
+
+        exported = get_exported_outputs()
+        resolved_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+        assert resolved_data["image"] == _PINNED_DBT_IMAGE
+
+    run_with_pulumi_mocks(mocks, _run, project="dbt", stack="shared")
+
+    cronjobs = mocks.resources_by_type("kubernetes:batch/v1:CronJob")
+    assert len(cronjobs) == 1
+    container = cronjobs[0].inputs["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][
+        0
+    ]
+    assert container["image"] == _PINNED_DBT_IMAGE
+
+
+def test_build_dbt_stack_image_override_takes_precedence_over_digest() -> None:
+    override_image = (
+        f"rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.2"
+        f"@{DEFAULT_MOCK_REGISTRY_DIGEST}"
+    )
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_dbt_stack(
+            _dbt_context("shared"),
+            _valid_dbt_config(
+                image_version="v1.0.1",
+                image_digest=_PINNED_DBT_DIGEST,
+                image=override_image,
+            ),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            network_secrets=pulumi.Output.secret(pulumi.Output.from_input(_mock_network_secrets())),
+            pg_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            pg_analytics_secrets=pulumi.Output.secret(
+                pulumi.Output.from_input(_mock_pg_analytics_secrets())
+            ),
+            cluster_secrets=pulumi.Output.secret(pulumi.Output.from_input(_mock_cluster_secrets())),
+        )
+        await resolve_output(resources["cronjob"].metadata)
+        resolved_image = await resolve_output(resources["stack_data"]["image"])
+        assert resolved_image == override_image
+
+        exported = get_exported_outputs()
+        resolved_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+        assert resolved_data["image"] == override_image
+
+    run_with_pulumi_mocks(mocks, _run, project="dbt", stack="shared")
+
+    cronjobs = mocks.resources_by_type("kubernetes:batch/v1:CronJob")
+    assert len(cronjobs) == 1
+    container = cronjobs[0].inputs["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][
+        0
+    ]
+    assert container["image"] == override_image
 
 
 def test_build_dbt_stack_secret_marking_dag_and_exports() -> None:
@@ -768,7 +1020,7 @@ def test_build_dbt_stack_secret_marking_dag_and_exports() -> None:
             "cronjob_name": "dbt-transform",
             "dbt_target": "prod",
             "dbt_schema": "dbt_prod",
-            "image": "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.1.0",
+            "image": "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v1.0.1",
         }
         assert frozenset(resolved_data.keys()) == frozenset(DbtStackOutput.__annotations__)
 
@@ -834,7 +1086,7 @@ def test_get_dbt_stack_output_reads_stack_reference() -> None:
         "cronjob_name": "dbt-transform",
         "dbt_target": "prod",
         "dbt_schema": "dbt_prod",
-        "image": "rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:v0.1.0",
+        "image": _PINNED_DBT_IMAGE,
     }
     mocks = DocumentIAMocks(stack_outputs={"organization/dbt/shared": expected})
 
