@@ -219,12 +219,14 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
     assert [d.uid for d in dashboards] == [
         "docia-api-monitoring",
         "docia-cockpit-logs-overview",
+        "docia-cronjobs-monitoring",
         "docia-k8s-resources-autoscaling",
         "docia-worker-monitoring",
     ]
     by_uid = {d.uid: d for d in dashboards}
     assert by_uid["docia-api-monitoring"].title == "Document IA — API Monitoring"
     assert by_uid["docia-cockpit-logs-overview"].title == "Document IA — Cockpit Logs Overview"
+    assert by_uid["docia-cronjobs-monitoring"].title == "Document IA — CronJobs Monitoring"
     assert (
         by_uid["docia-k8s-resources-autoscaling"].title
         == "Document IA — K8s Resources & Worker Autoscaling"
@@ -234,12 +236,14 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
     expected_panel_counts = {
         "docia-api-monitoring": 16,
         "docia-cockpit-logs-overview": 9,
+        "docia-cronjobs-monitoring": 11,
         "docia-k8s-resources-autoscaling": 11,
         "docia-worker-monitoring": 15,
     }
     expected_vars = {
         "docia-api-monitoring": {"interval", "env", "normalized_path", "status_code"},
         "docia-cockpit-logs-overview": {"env", "app", "level", "search"},
+        "docia-cronjobs-monitoring": {"env", "job"},
         "docia-k8s-resources-autoscaling": {"env", "namespace"},
         "docia-worker-monitoring": {"env", "interval", "workflow_id"},
     }
@@ -275,6 +279,78 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
                     ("loki", "resolved-loki-uid-123"),
                     ("prometheus", "resolved-metrics-uid-456"),
                 }
+
+
+def test_cronjobs_monitoring_dashboard_queries_and_cockpit_dbt_selector() -> None:
+    """Vérifie les requêtes clés de `docia-cronjobs-monitoring` et le fix dbt dans Cockpit."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+
+    cronjobs_doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-cronjobs-monitoring"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    assert cronjobs_doc["editable"] is False
+    assert cronjobs_doc["timezone"] == "utc"
+    assert cronjobs_doc["time"] == {"from": "now-7d", "to": "now"}
+    assert cronjobs_doc["refresh"] == "5m"
+
+    templating_vars = {var["name"]: var for var in cronjobs_doc["templating"]["list"]}
+    assert templating_vars["env"]["multi"] is True
+    assert templating_vars["env"]["includeAll"] is True
+    assert templating_vars["env"]["allValue"] == ".+"
+    assert templating_vars["job"]["multi"] is True
+    assert templating_vars["job"]["includeAll"] is True
+    assert templating_vars["job"]["allValue"] == "RemovePPI|ReplicateAnalytics|dbt-transform"
+
+    all_exprs = [
+        target["expr"] for panel in cronjobs_doc["panels"] for target in panel.get("targets", [])
+    ]
+    joined_exprs = "\n".join(all_exprs)
+
+    for required_fragment in (
+        'app="document-ia-task-scheduler"',
+        'service="dbt-transform"',
+        'service=~"$job"',
+        'task_name=~"$job"',
+        "elapsed_time_ms",
+        "duration_s",
+        "pass_count",
+        "warn_count",
+        "error_count",
+        "skip_count",
+        'status="failed"',
+        'level=~"error|warning"',
+        "kube_job_status_failed",
+        "kube_cronjob_status_last_successful_time",
+        "kube_cronjob_spec_suspend",
+    ):
+        assert required_fragment in joined_exprs, f"Fragment manquant : {required_fragment}"
+
+    logs_panels = [panel for panel in cronjobs_doc["panels"] if panel["type"] == "logs"]
+    assert len(logs_panels) == 2
+    for log_panel in logs_panels:
+        opts = log_panel["options"]
+        assert opts["enableLogDetails"] is True
+        assert opts["prettifyLogMessage"] is True
+        assert opts["wrapLogMessage"] is True
+        assert opts["sortOrder"] == "Descending"
+
+    # Vérifie la correction connexe dans `cockpit-logs-overview.json` (panel 8)
+    cockpit_doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-cockpit-logs-overview"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    panel_8 = next(panel for panel in cockpit_doc["panels"] if panel["id"] == 8)
+    target_b = next(target for target in panel_8["targets"] if target["refId"] == "B")
+    assert 'app="dbt-transform"' not in target_b["expr"]
+    assert 'service="dbt-transform"' in target_b["expr"]
+    assert target_b["legendFormat"] == "{{service}} — {{level}} ({{env}})"
 
 
 def test_load_dashboards_sorts_alphabetically_and_rejects_duplicates(tmp_path: Path) -> None:
@@ -375,9 +451,68 @@ def test_load_dashboards_rejects_embedded_secrets(tmp_path: Path, secret_payload
 
 
 def test_real_repo_alerts_dir_loads_cleanly() -> None:
-    """Le dossier `stacks/observability/alerts/` charge proprement (prêt pour #22)."""
+    """Le dossier `stacks/observability/alerts/` charge et valide `document-ia-cronjobs-alerts`."""
     groups = load_alert_rule_groups(_OBS_STACK_DIR / "alerts")
-    assert groups == []
+    assert [g.name for g in groups] == ["document-ia-cronjobs-alerts"]
+    group = groups[0]
+    assert group.rule_count == 3
+
+    parsed = yaml.safe_load(group.canonical_yaml)
+    assert parsed["name"] == "document-ia-cronjobs-alerts"
+    assert parsed["interval"] == "1m"
+
+    rules_by_name = {rule["alert"]: rule for rule in parsed["rules"]}
+    assert list(rules_by_name.keys()) == [
+        "DocumentIACronJobTaskFailed",
+        "DocumentIADbtTransformFailed",
+        "DocumentIADbtFreshnessWarning",
+    ]
+
+    expected_rules = {
+        "DocumentIACronJobTaskFailed": (
+            "sum by (env, task_name) (count_over_time("
+            '{app="document-ia-task-scheduler", logger="aggregator", status="failed"}[5m])) > 0',
+            "critical",
+        ),
+        "DocumentIADbtTransformFailed": (
+            "sum by (env, service) (count_over_time("
+            '{service="dbt-transform", level="error"}[5m])) > 0',
+            "critical",
+        ),
+        "DocumentIADbtFreshnessWarning": (
+            "sum by (env, service) (count_over_time("
+            '{service="dbt-transform", level="warning"}'
+            ' | json | event="freshness_guard_failed" [5m])) > 0',
+            "warning",
+        ),
+    }
+    for alert_name, (expected_expr, expected_severity) in expected_rules.items():
+        rule = rules_by_name[alert_name]
+        assert rule["expr"] == expected_expr
+        assert rule["for"] == "0s"
+        assert rule["labels"] == {"severity": expected_severity, "component": "cronjobs"}
+        assert (
+            isinstance(rule["annotations"]["summary"], str)
+            and rule["annotations"]["summary"].strip()
+        )
+        assert (
+            isinstance(rule["annotations"]["description"], str)
+            and rule["annotations"]["description"].strip()
+        )
+        assert "Document IA — CronJobs Monitoring" in rule["annotations"]["description"]
+        assert "{{ $labels.env }}" in rule["annotations"]["summary"]
+        assert "{{ $labels.env }}" in rule["annotations"]["description"]
+        assert "{{ $value }}" in rule["annotations"]["description"]
+        assert "5 dernières minutes" in rule["annotations"]["description"]
+
+    assert (
+        "{{ $labels.task_name }}"
+        in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["summary"]
+    )
+    assert (
+        "{{ $labels.task_name }}"
+        in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["description"]
+    )
 
 
 def test_load_alert_rule_groups_sorts_and_computes_deterministic_sha256(tmp_path: Path) -> None:
@@ -709,6 +844,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert sorted(d.name for d in dashboards) == [
             "dashboard-docia-api-monitoring",
             "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-cronjobs-monitoring",
             "dashboard-docia-k8s-resources-autoscaling",
             "dashboard-docia-worker-monitoring",
         ]
@@ -759,10 +895,18 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         }
         assert getattr(resources["cockpit_rules_token"], "_protect", None) is False
 
-        # 6. Aucune ressource dynamique Webhook ni RuleGroup instanciée sans config/fichiers
+        # 6. Aucun Webhook sans config, mais le RuleGroup CronJobs réel du dépôt est provisionné
         assert resources["alertmanager_webhook"] is None
-        assert resources["rule_groups"] == []
-        assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+        assert len(resources["rule_groups"]) == 1
+        await resolve_output(resources["rule_groups"][0].id)
+        assert getattr(resources["rule_groups"][0], "_name", "") == (
+            "loki-rule-group-document-ia-cronjobs-alerts"
+        )
+        assert getattr(resources["rule_groups"][0], "_protect", None) is False
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert [r.name for r in dynamic_resources] == [
+            "loki-rule-group-document-ia-cronjobs-alerts"
+        ]
 
         # 7. Contrat ObservabilityStackOutput exact (5 clés, 100 % non sensible)
         expected_keys = set(ObservabilityStackOutput.__annotations__)
@@ -774,6 +918,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
             "dashboard_uids": [
                 "docia-api-monitoring",
                 "docia-cockpit-logs-overview",
+                "docia-cronjobs-monitoring",
                 "docia-k8s-resources-autoscaling",
                 "docia-worker-monitoring",
             ],
@@ -1047,15 +1192,32 @@ def test_render_alertmanager_webhook_yaml_produces_valid_zero_email_yaml(webhook
 
     inner = yaml.safe_load(outer["alertmanager_config"])
     assert inner["route"]["receiver"] == "document-ia-webhook"
-    receivers = inner["receivers"]
-    assert len(receivers) == 1
-    assert "email_configs" not in receivers[0]
-    if webhook_type == "slack":
-        assert receivers[0]["slack_configs"][0]["api_url"] == _MOCK_WEBHOOK_URL
-        assert receivers[0]["slack_configs"][0]["send_resolved"] is True
-    else:
-        assert receivers[0]["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
-        assert receivers[0]["webhook_configs"][0]["send_resolved"] is True
+    routes = inner["route"]["routes"]
+    assert len(routes) == 1
+    assert routes[0]["matchers"] == ['component="cronjobs"']
+    assert routes[0]["receiver"] == "document-ia-webhook-no-resolved"
+    assert routes[0]["group_by"] == ["alertname", "env", "task_name", "service"]
+    assert routes[0]["group_wait"] == "10s"
+    assert routes[0]["group_interval"] == "1m"
+    assert routes[0]["repeat_interval"] == "4h"
+
+    receivers = {r["name"]: r for r in inner["receivers"]}
+    assert list(receivers.keys()) == [
+        "document-ia-webhook",
+        "document-ia-webhook-no-resolved",
+    ]
+    for receiver_name, expected_resolved in (
+        ("document-ia-webhook", True),
+        ("document-ia-webhook-no-resolved", False),
+    ):
+        receiver = receivers[receiver_name]
+        assert "email_configs" not in receiver
+        if webhook_type == "slack":
+            assert receiver["slack_configs"][0]["api_url"] == _MOCK_WEBHOOK_URL
+            assert receiver["slack_configs"][0]["send_resolved"] is expected_resolved
+        else:
+            assert receiver["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
+            assert receiver["webhook_configs"][0]["send_resolved"] is expected_resolved
 
 
 def test_alertmanager_provider_full_crud_diff_and_404_delete() -> None:
@@ -1512,7 +1674,18 @@ def test_dynamic_providers_read_handles_reformatted_remote_yaml_without_false_dr
         "        - send_resolved: true\n"
         f"          url: '{_MOCK_WEBHOOK_URL}'\n"
         "      name: 'document-ia-webhook'\n"
+        "    - webhook_configs:\n"
+        "        - send_resolved: false\n"
+        f"          url: '{_MOCK_WEBHOOK_URL}'\n"
+        "      name: 'document-ia-webhook-no-resolved'\n"
         "  route:\n"
+        "    routes:\n"
+        "      - repeat_interval: 4h\n"
+        "        group_interval: 1m\n"
+        "        group_wait: 10s\n"
+        "        group_by: [alertname, env, task_name, service]\n"
+        "        receiver: document-ia-webhook-no-resolved\n"
+        "        matchers: ['component=\"cronjobs\"']\n"
         "    repeat_interval: 4h\n"
         "    group_interval: 5m\n"
         "    group_wait: 30s\n"
@@ -2617,6 +2790,7 @@ def test_dashboard_resources_set_delete_before_replace() -> None:
         for dash_name in (
             "dashboard-docia-api-monitoring",
             "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-cronjobs-monitoring",
             "dashboard-docia-k8s-resources-autoscaling",
             "dashboard-docia-worker-monitoring",
         ):
