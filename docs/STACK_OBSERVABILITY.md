@@ -183,6 +183,7 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 |---|---|---|---|---|
 | `api-alerts.yaml` | `document-ia-api-alerts` | `DocumentIAApiHigh5xxRate` | `critical` | Sustained HTTP 5xx error ratio (`>= 10 %` and `>= 5` errors over `5m`, `for: 2m`, excluding `/api/v1/health`) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
 | `cronjobs-alerts.yaml` | `document-ia-cronjobs-alerts` | `DocumentIACronJobTaskFailed`, `DocumentIADbtTransformFailed`, `DocumentIADbtFreshnessWarning` | `critical` / `warning` | Immediate AlertManager/Tchap notification (`for: 0s`, `[5m]` lookback, `1m` eval, routed to `document-ia-webhook-no-resolved` with `send_resolved: false` via `component="cronjobs"` sub-route) on `RemovePPI` & `ReplicateAnalytics` failures (`app="document-ia-task-scheduler", logger="aggregator", status="failed"`), `dbt-transform` errors (`service="dbt-transform", level="error"`), and `dbt-transform` freshness guard warnings (`event="freshness_guard_failed"`) |
+| `worker-alerts.yaml` | `document-ia-worker-alerts` | `DocumentIAWorkflowHighFailureRate` | `critical` | Per-workflow failure ratio (`>= 20 %` and `>= 5` failed executions over `10m`, `for: 1m`, grouped by `env, workflow_id`) on `document-ia-worker`, routed to `document-ia-webhook` (`send_resolved: true`) |
 
 ---
 

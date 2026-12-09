@@ -456,6 +456,7 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
     assert [g.name for g in groups] == [
         "document-ia-api-alerts",
         "document-ia-cronjobs-alerts",
+        "document-ia-worker-alerts",
     ]
     by_name = {g.name: g for g in groups}
 
@@ -550,6 +551,36 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
         "{{ $labels.task_name }}"
         in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["description"]
     )
+
+    # 3. Groupe Worker (`worker-alerts.yaml`)
+    worker_group = by_name["document-ia-worker-alerts"]
+    assert worker_group.rule_count == 1
+    worker_parsed = yaml.safe_load(worker_group.canonical_yaml)
+    assert worker_parsed["name"] == "document-ia-worker-alerts"
+    assert worker_parsed["interval"] == "1m"
+    assert len(worker_parsed["rules"]) == 1
+    worker_rule = worker_parsed["rules"][0]
+    assert worker_rule["alert"] == "DocumentIAWorkflowHighFailureRate"
+    expected_worker_expr = (
+        "(sum by (env, workflow_id) (count_over_time("
+        '{app="document-ia-worker", logger="aggregator", status="failed", '
+        'workflow_id=~".+"}[10m])) / sum by (env, workflow_id) (count_over_time('
+        '{app="document-ia-worker", logger="aggregator", '
+        'workflow_id=~".+"}[10m]))) >= 0.2 and sum by (env, workflow_id) ('
+        'count_over_time({app="document-ia-worker", logger="aggregator", '
+        'status="failed", workflow_id=~".+"}[10m])) >= 5'
+    )
+    assert worker_rule["expr"] == expected_worker_expr
+    assert worker_rule["for"] == "1m"
+    assert worker_rule["labels"] == {"severity": "critical", "component": "worker"}
+    assert (
+        worker_rule["annotations"]["summary"]
+        == "Taux d'échec élevé sur le workflow {{ $labels.workflow_id }} ({{ $labels.env }})"
+    )
+    assert "{{ $labels.workflow_id }}" in worker_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in worker_rule["annotations"]["description"]
+    assert "{{ $value | humanizePercentage }}" in worker_rule["annotations"]["description"]
+    assert "Document IA — Worker Monitoring" in worker_rule["annotations"]["description"]
 
 
 def test_load_alert_rule_groups_sorts_and_computes_deterministic_sha256(tmp_path: Path) -> None:
@@ -937,8 +968,9 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         expected_rule_group_names = [
             "loki-rule-group-document-ia-api-alerts",
             "loki-rule-group-document-ia-cronjobs-alerts",
+            "loki-rule-group-document-ia-worker-alerts",
         ]
-        assert len(resources["rule_groups"]) == 2
+        assert len(resources["rule_groups"]) == 3
         for rg in resources["rule_groups"]:
             await resolve_output(rg.id)
             assert getattr(rg, "_protect", None) is False
