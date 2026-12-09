@@ -233,6 +233,7 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
         "docia-cockpit-logs-overview",
         "docia-cronjobs-monitoring",
         "docia-k8s-resources-autoscaling",
+        "docia-platform-status",
         "docia-worker-monitoring",
     ]
     by_uid = {d.uid: d for d in dashboards}
@@ -243,6 +244,7 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
         by_uid["docia-k8s-resources-autoscaling"].title
         == "Document IA — K8s Resources & Worker Autoscaling"
     )
+    assert by_uid["docia-platform-status"].title == "Document IA — Platform Status"
     assert by_uid["docia-worker-monitoring"].title == "Document IA — Worker Monitoring"
 
     expected_panel_counts = {
@@ -250,6 +252,7 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
         "docia-cockpit-logs-overview": 9,
         "docia-cronjobs-monitoring": 11,
         "docia-k8s-resources-autoscaling": 11,
+        "docia-platform-status": 13,
         "docia-worker-monitoring": 15,
     }
     expected_vars = {
@@ -257,6 +260,7 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
         "docia-cockpit-logs-overview": {"env", "app", "level", "search"},
         "docia-cronjobs-monitoring": {"env", "job"},
         "docia-k8s-resources-autoscaling": {"env", "namespace"},
+        "docia-platform-status": {"env"},
         "docia-worker-monitoring": {"env", "interval", "workflow_id"},
     }
     allowed_datasources = {
@@ -363,6 +367,94 @@ def test_cronjobs_monitoring_dashboard_queries_and_cockpit_dbt_selector() -> Non
     assert 'app="dbt-transform"' not in target_b["expr"]
     assert 'service="dbt-transform"' in target_b["expr"]
     assert target_b["legendFormat"] == "{{service}} — {{level}} ({{env}})"
+
+
+def test_platform_status_dashboard_structure_and_queries() -> None:
+    """Vérifie la structure, les seuils feux tricolores et requêtes de `docia-platform-status`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-platform-status"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    assert doc["editable"] is False
+    assert doc["timezone"] == "browser"
+    assert doc["refresh"] == "30s"
+    assert doc["time"] == {"from": "now-3h", "to": "now"}
+    assert doc["tags"] == ["document-ia", "status", "overview"]
+    assert doc["links"] == [
+        {
+            "asDropdown": False,
+            "icon": "external link",
+            "includeVars": True,
+            "keepTime": True,
+            "tags": ["document-ia"],
+            "targetBlank": False,
+            "title": "Dashboards Document IA",
+            "type": "dashboards",
+        }
+    ]
+
+    env_var = doc["templating"]["list"][0]
+    assert env_var["name"] == "env"
+    assert env_var["multi"] is False
+    assert env_var["includeAll"] is False
+    assert env_var["current"]["value"] == "staging"
+    assert [opt["value"] for opt in env_var["options"]] == ["staging", "sandbox", "prod"]
+
+    panels_by_id = {panel["id"]: panel for panel in doc["panels"]}
+    assert len(panels_by_id) == 13
+
+    # Row 1 : 6 feux tricolores alignés sur les seuils d'alertes Loki
+    expected_row1_thresholds = {
+        1: [None, 1, 3],
+        2: [None, 0.05, 0.1],
+        3: [None, 50, 150],
+        4: [None, 1, 3],
+        5: [None, 0.1, 0.2],
+        6: [None, 1],
+    }
+    for panel_id, expected_steps in expected_row1_thresholds.items():
+        panel = panels_by_id[panel_id]
+        assert panel["type"] == "stat"
+        assert panel["datasource"]["type"] == "loki"
+        assert panel["options"]["colorMode"] == "background"
+        assert panel["options"]["graphMode"] == "none"
+        steps = [step["value"] for step in panel["fieldConfig"]["defaults"]["thresholds"]["steps"]]
+        assert steps == expected_steps
+
+    # Row 2 : 4 métriques Prometheus K8s
+    expected_row2_metrics = {
+        7: "kube_deployment_status_replicas_available",
+        8: "kube_deployment_status_replicas_available",
+        9: "kube_pod_container_status_restarts_total",
+        10: "kube_job_status_failed",
+    }
+    for panel_id, metric_name in expected_row2_metrics.items():
+        panel = panels_by_id[panel_id]
+        assert panel["type"] == "stat"
+        assert panel["datasource"]["type"] == "prometheus"
+        assert metric_name in panel["targets"][0]["expr"]
+
+    # Row 4 : panel logs unifié à 5 targets
+    logs_panel = panels_by_id[13]
+    assert logs_panel["type"] == "logs"
+    assert logs_panel["options"]["enableLogDetails"] is True
+    assert logs_panel["options"]["prettifyLogMessage"] is True
+    assert logs_panel["options"]["wrapLogMessage"] is True
+    assert logs_panel["options"]["sortOrder"] == "Descending"
+    assert len(logs_panel["targets"]) == 5
+    joined_log_exprs = "\n".join(t["expr"] for t in logs_panel["targets"])
+    for fragment in (
+        'app="document-ia-api"',
+        'app="document-ia-worker"',
+        "moved to DLQ",
+        'app="document-ia-task-scheduler"',
+        'service="dbt-transform"',
+    ):
+        assert fragment in joined_log_exprs
 
 
 def test_load_dashboards_sorts_alphabetically_and_rejects_duplicates(tmp_path: Path) -> None:
@@ -1074,6 +1166,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
             "dashboard-docia-cockpit-logs-overview",
             "dashboard-docia-cronjobs-monitoring",
             "dashboard-docia-k8s-resources-autoscaling",
+            "dashboard-docia-platform-status",
             "dashboard-docia-worker-monitoring",
         ]
         for idx, dash in enumerate(dashboards):
@@ -1160,6 +1253,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
                 "docia-cockpit-logs-overview",
                 "docia-cronjobs-monitoring",
                 "docia-k8s-resources-autoscaling",
+                "docia-platform-status",
                 "docia-worker-monitoring",
             ],
             "alert_manager_enabled": True,
@@ -3032,6 +3126,7 @@ def test_dashboard_resources_set_delete_before_replace() -> None:
             "dashboard-docia-cockpit-logs-overview",
             "dashboard-docia-cronjobs-monitoring",
             "dashboard-docia-k8s-resources-autoscaling",
+            "dashboard-docia-platform-status",
             "dashboard-docia-worker-monitoring",
         ):
             dash_opts = captured_opts.get(dash_name)
