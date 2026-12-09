@@ -475,13 +475,16 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
 
     # 1. Groupe API (`api-alerts.yaml`)
     api_group = by_name["document-ia-api-alerts"]
-    assert api_group.rule_count == 1
+    assert api_group.rule_count == 2
     api_parsed = yaml.safe_load(api_group.canonical_yaml)
     assert api_parsed["name"] == "document-ia-api-alerts"
     assert api_parsed["interval"] == "1m"
-    assert len(api_parsed["rules"]) == 1
-    api_rule = api_parsed["rules"][0]
-    assert api_rule["alert"] == "DocumentIAApiHigh5xxRate"
+    api_rules_by_name = {rule["alert"]: rule for rule in api_parsed["rules"]}
+    assert list(api_rules_by_name.keys()) == [
+        "DocumentIAApiHigh5xxRate",
+        "DocumentIAApiHealthDegraded",
+    ]
+    api_rule = api_rules_by_name["DocumentIAApiHigh5xxRate"]
     expected_api_expr = (
         "(sum by (env) (count_over_time("
         '{app="document-ia-api", logger="aggregator", status_code=~"5..", '
@@ -503,6 +506,24 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
     assert "{{ $value | humanizePercentage }}" in api_rule["annotations"]["description"]
     assert "{{ $labels.env }}" in api_rule["annotations"]["description"]
     assert "Document IA — API Monitoring" in api_rule["annotations"]["description"]
+
+    health_rule = api_rules_by_name["DocumentIAApiHealthDegraded"]
+    expected_health_expr = (
+        "sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health", '
+        'status_code=~"5.."}[5m])) >= 3'
+    )
+    assert health_rule["expr"] == expected_health_expr
+    assert health_rule["for"] == "1m"
+    assert health_rule["labels"] == {"severity": "critical", "component": "api"}
+    assert (
+        health_rule["annotations"]["summary"]
+        == "Healthcheck /api/v1/health en erreur sur document-ia-api ({{ $labels.env }})"
+    )
+    assert "{{ $value }}" in health_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in health_rule["annotations"]["description"]
+    assert "/api/v1/health" in health_rule["annotations"]["description"]
+    assert "Document IA — API Monitoring" in health_rule["annotations"]["description"]
 
     # 2. Groupe CronJobs (`cronjobs-alerts.yaml`)
     group = by_name["document-ia-cronjobs-alerts"]
