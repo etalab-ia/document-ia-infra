@@ -1,0 +1,12 @@
+name: document-ia-api-alerts
+interval: 1m
+rules:
+  - alert: DocumentIAApiHigh5xxRate
+    expr: '(sum by (env) (count_over_time({app="document-ia-api", logger="aggregator", status_code=~"5..", normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) / sum by (env) (count_over_time({app="document-ia-api", logger="aggregator", normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m]))) >= 0.1 and sum by (env) (count_over_time({app="document-ia-api", logger="aggregator", status_code=~"5..", normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) >= 5'
+    for: 2m
+    labels:
+      severity: critical
+      component: api
+    annotations:
+      summary: "Taux d'erreurs HTTP 5xx élevé sur document-ia-api ({{ $labels.env }})"
+      description: "Plus de 10 % des requêtes API (actuellement {{ $value | humanizePercentage }}, avec au moins 5 erreurs 5xx) échouent en HTTP 5xx sur les 5 dernières minutes dans l'environnement {{ $labels.env }}. Consulter le dashboard Grafana « Document IA — API Monitoring »."
