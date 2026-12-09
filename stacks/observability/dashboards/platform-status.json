@@ -89,7 +89,7 @@
         "type": "loki",
         "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
       },
-      "description": "Taux d'erreurs HTTP 5xx API (hors /api/v1/health) sur les 5 dernières minutes (alerte DocumentIAApiHigh5xxRate >= 10 %).",
+      "description": "Taux d'erreurs HTTP 5xx API (hors /api/v1/health) sur les 5 dernières minutes (plancher >= 5 erreurs ; alerte DocumentIAApiHigh5xxRate >= 10 %).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -144,7 +144,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "(sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", status_code=~\"5..\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m])) / sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m]))) or vector(0)",
+          "expr": "((sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", status_code=~\"5..\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m])) / sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m]))) and sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", status_code=~\"5..\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m])) >= 5) or vector(0)",
           "queryType": "instant",
           "refId": "A"
         }
@@ -157,7 +157,7 @@
         "type": "loki",
         "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
       },
-      "description": "Pic de lag Redis Streams (`nb_execution_undelivered`) observé sur `/api/v1/health` (alerte DocumentIARedisStreamHighLag > 150).",
+      "description": "Pic de lag Redis Streams (`nb_execution_undelivered`) observé sur `/api/v1/health` (alerte DocumentIARedisStreamHighLag > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -177,7 +177,7 @@
               },
               {
                 "color": "red",
-                "value": 150
+                "value": "${DOCIA_REDIS_LAG_ALERT_THRESHOLD}"
               }
             ]
           },
@@ -212,7 +212,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "max(last_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered [5m])) or vector(0)",
+          "expr": "max(last_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [5m])) or vector(0)",
           "queryType": "instant",
           "refId": "A"
         }
@@ -732,7 +732,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered [$__interval])",
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [$__interval]))",
           "legendFormat": "Lag Redis (undelivered)",
           "refId": "A"
         },
@@ -741,7 +741,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_being_processed=\"metrics.nb_execution_being_processed\" | unwrap metrics_nb_execution_being_processed [$__interval])",
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_being_processed=\"metrics.nb_execution_being_processed\" | unwrap metrics_nb_execution_being_processed | __error__=\"\" [$__interval]))",
           "legendFormat": "Workflows en cours (being_processed)",
           "refId": "B"
         }

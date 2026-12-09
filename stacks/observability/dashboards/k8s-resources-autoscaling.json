@@ -58,7 +58,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_deployment_status_replicas_available{namespace=~\"$namespace\", deployment=\"document-ia-worker\"})",
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"docia-$env\", deployment=\"document-ia-worker\"})",
           "instant": true,
           "legendFormat": "Workers ready",
           "refId": "A"
@@ -127,8 +127,8 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered [$__interval])",
-          "queryType": "range",
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [5m])) or vector(0)",
+          "queryType": "instant",
           "refId": "A"
         }
       ],
@@ -401,7 +401,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_deployment_status_replicas_available{namespace=~\"$namespace\", deployment=\"document-ia-worker\"})",
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"docia-$env\", deployment=\"document-ia-worker\"})",
           "legendFormat": "Workers ready",
           "refId": "A"
         },
@@ -410,7 +410,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_deployment_spec_replicas{namespace=~\"$namespace\", deployment=\"document-ia-worker\"})",
+          "expr": "sum(kube_deployment_spec_replicas{namespace=\"docia-$env\", deployment=\"document-ia-worker\"})",
           "legendFormat": "Workers desired (KEDA)",
           "refId": "B"
         },
@@ -419,7 +419,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered [$__interval])",
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [$__interval]))",
           "legendFormat": "Lag Redis (undelivered)",
           "queryType": "range",
           "refId": "C"
@@ -429,7 +429,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_being_processed=\"metrics.nb_execution_being_processed\" | unwrap metrics_nb_execution_being_processed [$__interval])",
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_being_processed=\"metrics.nb_execution_being_processed\" | unwrap metrics_nb_execution_being_processed | __error__=\"\" [$__interval]))",
           "legendFormat": "Being processed (PEL)",
           "queryType": "range",
           "refId": "D"
@@ -755,7 +755,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "max(kube_horizontalpodautoscaler_status_current_replicas{namespace=~\"$namespace\", horizontalpodautoscaler=~\".*worker.*\"})",
+          "expr": "max(kube_horizontalpodautoscaler_status_current_replicas{namespace=\"docia-$env\", horizontalpodautoscaler=~\".*worker.*\"})",
           "legendFormat": "HPA current",
           "refId": "A"
         },
@@ -764,7 +764,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "max(kube_horizontalpodautoscaler_status_desired_replicas{namespace=~\"$namespace\", horizontalpodautoscaler=~\".*worker.*\"})",
+          "expr": "max(kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"docia-$env\", horizontalpodautoscaler=~\".*worker.*\"})",
           "legendFormat": "HPA desired",
           "refId": "B"
         },
@@ -773,7 +773,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "max(kube_horizontalpodautoscaler_spec_min_replicas{namespace=~\"$namespace\", horizontalpodautoscaler=~\".*worker.*\"})",
+          "expr": "max(kube_horizontalpodautoscaler_spec_min_replicas{namespace=\"docia-$env\", horizontalpodautoscaler=~\".*worker.*\"})",
           "legendFormat": "HPA min",
           "refId": "C"
         },
@@ -782,7 +782,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "max(kube_horizontalpodautoscaler_spec_max_replicas{namespace=~\"$namespace\", horizontalpodautoscaler=~\".*worker.*\"})",
+          "expr": "max(kube_horizontalpodautoscaler_spec_max_replicas{namespace=\"docia-$env\", horizontalpodautoscaler=~\".*worker.*\"})",
           "legendFormat": "HPA max",
           "refId": "D"
         }

@@ -306,7 +306,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_job_status_failed{namespace=~\"docia-.*\"})",
+          "expr": "sum(kube_job_status_failed{namespace=~\"docia-($env|dbt)\"})",
           "instant": true,
           "legendFormat": "Jobs K8s échoués",
           "refId": "A"
@@ -316,7 +316,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_cronjob_spec_suspend{cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"})",
+          "expr": "sum(kube_cronjob_spec_suspend{namespace=~\"docia-($env|dbt)\", cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"})",
           "instant": true,
           "legendFormat": "CronJobs suspendus",
           "refId": "B"
@@ -522,7 +522,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "time() - kube_cronjob_status_last_successful_time{cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"}",
+          "expr": "time() - kube_cronjob_status_last_successful_time{namespace=~\"docia-($env|dbt)\", cronjob=~\"remove-ppi|replicate-analytics|dbt-transform\"}",
           "instant": true,
           "legendFormat": "{{cronjob}} ({{namespace}})",
           "refId": "A"

@@ -8,16 +8,16 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 
 `stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
 
-- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`.
+- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`, `cockpit_metrics_url` (optional Cockpit Prometheus Metrics source used by 4 dashboards).
 - **Downstream consumers**: None required in the core infra DAG (optional consumption via `get_observability_stack_output("shared")`).
 - **Stateless reproducibility**: All resources provisioned in `stacks/observability` are 100 % declarative and stateless (`protect=False` across the stack), enabling clean teardowns and deterministic rebuilds from Git.
-- **Scope split with Issue #22**: Issue #10 delivers the complete declarative observability engine plus a generic validation dashboard (`dashboards/cockpit-logs-overview.json`). Domain-specific dashboards (`api-workers-overview.json`, `redis-pipeline-metrics.json`) and application LogQL alert rules (`5xx`, Redis DLQ, `event_stream` lag, CronJobs) are tracked in **Issue #22** once `stacks/apps` (#13) is live in `staging`.
+- **Declarative catalog**: `stacks/observability` provisions 6 thematic Grafana dashboards (`dashboards/*.json`) and 4 Loki Ruler alert rule groups (`alerts/*.yaml`) covering API HTTP 5xx/health, worker workflows & LLM/OCR latencies, Redis Streams lag & DLQ, CronJobs (`RemovePPI`, `ReplicateAnalytics`, `dbt-transform`), K8s resources/KEDA autoscaling, and unified platform status.
 
 ### Intra-Stack Resource Dependency Graph
 
 ```mermaid
 flowchart LR
-    REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url"]]
+    REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url, cockpit_metrics_url"]]
     CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, rule_namespace,<br/>webhook_type + optional secure: webhook_url"]
     ENV["Env: SCW_SECRET_KEY<br/>(Personal IAM Key — never in Git)"]
 
@@ -73,7 +73,7 @@ Scaleway's managed `scaleway.observability.AlertManager` resource only supports 
 
 ### 2.4 Custom Application Alerting — 100 % Loki Ruler (LogQL)
 
-Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) exclusively to Scaleway Cockpit Loki (`logs-documentia-shared`); no custom Prometheus/Mimir metrics source is provisioned. Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are already monitored by Scaleway's `preconfigured_alert_ids`.
+Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) to Scaleway Cockpit Loki (`logs-documentia-shared`), while Kubernetes cluster and workload metrics (`k8s-monitoring` / `kube-state-metrics`) are scraped into Scaleway Cockpit Prometheus Metrics (`cockpit_metrics_url`) and queried by 4 Grafana dashboards (`platform-status`, `worker-monitoring`, `cronjobs-monitoring`, `k8s-resources-autoscaling`). Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are monitored by Scaleway's `preconfigured_alert_ids`.
 
 Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 - The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_alerts=True`, and all other 7 scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`, `setup_metrics_rules`) set to `False`.
@@ -103,8 +103,9 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 | `observability:grafana_folder_title` | `str` | `"Document IA"` | Grafana folder title |
 | `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
 | `observability:grafana_loki_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Loki datasource name |
+| `observability:grafana_metrics_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Prometheus Metrics datasource name |
 | `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
-| `observability:redis_lag_alert_threshold` | `int` | `150` | Threshold (`>= 1`) injected into `${DOCIA_REDIS_LAG_ALERT_THRESHOLD}` for `DocumentIARedisStreamHighLag` |
+| `observability:redis_lag_alert_threshold` | `int` | `150` | Threshold (`>= 1`) injected into `${DOCIA_REDIS_LAG_ALERT_THRESHOLD}` for `DocumentIARedisStreamHighLag` and `platform-status.json` |
 | `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
 | `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
 | `observability:preconfigured_alert_exclude_names` | `list[str]` | `[]` | Optional rule `name` or `display_name` values to exclude |
@@ -230,7 +231,7 @@ Verify each Stage Gate criterion:
    scw cockpit test-alert trigger region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
    ```
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
-4. **Loki Ruler API** *(once rules are added under `alerts/*.yaml` in Issue #22)*:
+4. **Loki Ruler API**:
    Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
 5. **Idempotence (0 diff)**:
    Re-run `make preview stack=observability env=shared` and confirm **0 resources to create/update/replace/delete**.
