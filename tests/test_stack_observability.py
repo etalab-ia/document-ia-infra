@@ -2400,11 +2400,13 @@ def test_build_observability_stack_supports_custom_grafana_loki_datasource_name(
         assert all(call.args.get("name") is None for call in src_calls)
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert (
-            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
-            == "mock-ds-uid-Custom Loki DS"
-        )
+        loki_panel_uids = {
+            p["datasource"]["uid"]
+            for dash in dashboards
+            for p in json.loads(dash.inputs["configJson"])["panels"]
+            if p.get("type") != "row" and p.get("datasource", {}).get("type") == "loki"
+        }
+        assert loki_panel_uids == {"mock-ds-uid-Custom Loki DS"}
 
     run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
 
@@ -2504,11 +2506,13 @@ def test_build_observability_stack_discovers_arbitrary_loki_source_by_push_url(
         }
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert (
-            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
-            == "mock-ds-uid-custom-loki-source - fr-par"
-        )
+        loki_panel_uids = {
+            p["datasource"]["uid"]
+            for dash in dashboards
+            for p in json.loads(dash.inputs["configJson"])["panels"]
+            if p.get("type") != "row" and p.get("datasource", {}).get("type") == "loki"
+        }
+        assert loki_panel_uids == {"mock-ds-uid-custom-loki-source - fr-par"}
 
         rg_res = mocks.find_resource("loki-rule-group-docia-api")
         assert rg_res is not None
