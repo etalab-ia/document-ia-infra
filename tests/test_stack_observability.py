@@ -451,10 +451,47 @@ def test_load_dashboards_rejects_embedded_secrets(tmp_path: Path, secret_payload
 
 
 def test_real_repo_alerts_dir_loads_cleanly() -> None:
-    """Le dossier `stacks/observability/alerts/` charge et valide `document-ia-cronjobs-alerts`."""
+    """Le dossier `stacks/observability/alerts/` charge et valide les groupes réels du dépôt."""
     groups = load_alert_rule_groups(_OBS_STACK_DIR / "alerts")
-    assert [g.name for g in groups] == ["document-ia-cronjobs-alerts"]
-    group = groups[0]
+    assert [g.name for g in groups] == [
+        "document-ia-api-alerts",
+        "document-ia-cronjobs-alerts",
+    ]
+    by_name = {g.name: g for g in groups}
+
+    # 1. Groupe API (`api-alerts.yaml`)
+    api_group = by_name["document-ia-api-alerts"]
+    assert api_group.rule_count == 1
+    api_parsed = yaml.safe_load(api_group.canonical_yaml)
+    assert api_parsed["name"] == "document-ia-api-alerts"
+    assert api_parsed["interval"] == "1m"
+    assert len(api_parsed["rules"]) == 1
+    api_rule = api_parsed["rules"][0]
+    assert api_rule["alert"] == "DocumentIAApiHigh5xxRate"
+    expected_api_expr = (
+        "(sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", status_code=~"5..", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) '
+        "/ sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m]))) >= 0.1 '
+        "and sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", status_code=~"5..", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) >= 5'
+    )
+    assert api_rule["expr"] == expected_api_expr
+    assert api_rule["for"] == "2m"
+    assert api_rule["labels"] == {"severity": "critical", "component": "api"}
+    assert (
+        api_rule["annotations"]["summary"]
+        == "Taux d'erreurs HTTP 5xx élevé sur document-ia-api ({{ $labels.env }})"
+    )
+    assert "{{ $value | humanizePercentage }}" in api_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in api_rule["annotations"]["description"]
+    assert "Document IA — API Monitoring" in api_rule["annotations"]["description"]
+
+    # 2. Groupe CronJobs (`cronjobs-alerts.yaml`)
+    group = by_name["document-ia-cronjobs-alerts"]
     assert group.rule_count == 3
 
     parsed = yaml.safe_load(group.canonical_yaml)
@@ -895,18 +932,21 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         }
         assert getattr(resources["cockpit_rules_token"], "_protect", None) is False
 
-        # 6. Aucun Webhook sans config, mais le RuleGroup CronJobs réel du dépôt est provisionné
+        # 6. Aucun Webhook sans config, mais les RuleGroups réels du dépôt sont provisionnés
         assert resources["alertmanager_webhook"] is None
-        assert len(resources["rule_groups"]) == 1
-        await resolve_output(resources["rule_groups"][0].id)
-        assert getattr(resources["rule_groups"][0], "_name", "") == (
-            "loki-rule-group-document-ia-cronjobs-alerts"
-        )
-        assert getattr(resources["rule_groups"][0], "_protect", None) is False
-        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
-        assert [r.name for r in dynamic_resources] == [
-            "loki-rule-group-document-ia-cronjobs-alerts"
+        expected_rule_group_names = [
+            "loki-rule-group-document-ia-api-alerts",
+            "loki-rule-group-document-ia-cronjobs-alerts",
         ]
+        assert len(resources["rule_groups"]) == 2
+        for rg in resources["rule_groups"]:
+            await resolve_output(rg.id)
+            assert getattr(rg, "_protect", None) is False
+        assert [getattr(rg, "_name", "") for rg in resources["rule_groups"]] == (
+            expected_rule_group_names
+        )
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert sorted(r.name for r in dynamic_resources) == expected_rule_group_names
 
         # 7. Contrat ObservabilityStackOutput exact (5 clés, 100 % non sensible)
         expected_keys = set(ObservabilityStackOutput.__annotations__)
