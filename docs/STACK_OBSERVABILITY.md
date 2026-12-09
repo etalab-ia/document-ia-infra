@@ -104,6 +104,7 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 | `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
 | `observability:grafana_loki_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Loki datasource name |
 | `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
+| `observability:redis_lag_alert_threshold` | `int` | `150` | Threshold (`>= 1`) injected into `${DOCIA_REDIS_LAG_ALERT_THRESHOLD}` for `DocumentIARedisStreamHighLag` |
 | `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
 | `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
 | `observability:preconfigured_alert_exclude_names` | `list[str]` | `[]` | Optional rule `name` or `display_name` values to exclude |
@@ -183,6 +184,7 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 |---|---|---|---|---|
 | `api-alerts.yaml` | `document-ia-api-alerts` | `DocumentIAApiHigh5xxRate` | `critical` | Sustained HTTP 5xx error ratio (`>= 10 %` and `>= 5` errors over `5m`, `for: 2m`, excluding `/api/v1/health`) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
 | `cronjobs-alerts.yaml` | `document-ia-cronjobs-alerts` | `DocumentIACronJobTaskFailed`, `DocumentIADbtTransformFailed`, `DocumentIADbtFreshnessWarning` | `critical` / `warning` | Immediate AlertManager/Tchap notification (`for: 0s`, `[5m]` lookback, `1m` eval, routed to `document-ia-webhook-no-resolved` with `send_resolved: false` via `component="cronjobs"` sub-route) on `RemovePPI` & `ReplicateAnalytics` failures (`app="document-ia-task-scheduler", logger="aggregator", status="failed"`), `dbt-transform` errors (`service="dbt-transform", level="error"`), and `dbt-transform` freshness guard warnings (`event="freshness_guard_failed"`) |
+| `redis-pipeline-alerts.yaml` | `document-ia-redis-pipeline-alerts` | `DocumentIARedisStreamHighLag` | `warning` | Sustained Redis Streams backlog (`nb_execution_undelivered > observability:redis_lag_alert_threshold`, default `150`, `for: 5m`, `1m` eval) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
 | `worker-alerts.yaml` | `document-ia-worker-alerts` | `DocumentIAWorkflowHighFailureRate` | `critical` | Per-workflow failure ratio (`>= 20 %` and `>= 5` failed executions over `10m`, `for: 1m`, grouped by `env, workflow_id`) on `document-ia-worker`, routed to `document-ia-webhook` (`send_resolved: true`) |
 
 ---

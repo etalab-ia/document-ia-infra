@@ -13,6 +13,8 @@ from infra_lib.cockpit_api import CockpitRuleGroupProvider
 
 LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
 METRICS_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_METRICS_DATASOURCE_UID}"
+REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER = "${DOCIA_REDIS_LAG_ALERT_THRESHOLD}"
+_UNRESOLVED_DOCIA_PLACEHOLDER_RE = re.compile(r"\$\{DOCIA_[^}]*\}")
 
 _DASHBOARD_UID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
 _RULE_GROUP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -432,3 +434,52 @@ def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
         )
 
     return loaded
+
+
+def render_alert_rule_group_yaml(
+    rule_group: LoadedRuleGroup,
+    *,
+    redis_lag_alert_threshold: int,
+) -> tuple[str, str]:
+    """Substitue les placeholders `${DOCIA_...}` d'un groupe Loki et recalcule le SHA-256."""
+    if (
+        isinstance(redis_lag_alert_threshold, bool)
+        or not isinstance(redis_lag_alert_threshold, int)
+        or redis_lag_alert_threshold < 1
+    ):
+        raise ValueError(
+            "redis_lag_alert_threshold doit être un entier strict >= 1 "
+            f"(reçu : {redis_lag_alert_threshold!r})."
+        )
+
+    rendered_yaml = rule_group.canonical_yaml.replace(
+        REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
+        str(redis_lag_alert_threshold),
+    )
+
+    unresolved = _UNRESOLVED_DOCIA_PLACEHOLDER_RE.findall(rendered_yaml)
+    if unresolved:
+        raise ValueError(
+            f"Placeholder(s) non résolu(s) dans le groupe d'alertes {rule_group.name!r} : "
+            f"{sorted(set(unresolved))} (fail-closed)."
+        )
+
+    try:
+        parsed = yaml.safe_load(rendered_yaml)
+    except yaml.YAMLError as exc:
+        raise ValueError(
+            f"YAML invalide après rendu du groupe d'alertes {rule_group.name!r} : {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Le groupe d'alertes {rule_group.name!r} doit rester un mapping YAML après rendu."
+        )
+
+    canonical_yaml = yaml.safe_dump(
+        parsed,
+        sort_keys=True,
+        allow_unicode=True,
+        default_flow_style=False,
+    )
+    content_sha256 = CockpitRuleGroupProvider._canonical_rule_group_sha256(canonical_yaml)
+    return canonical_yaml, content_sha256
