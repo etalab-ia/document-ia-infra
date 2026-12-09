@@ -256,7 +256,7 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
         "docia-worker-monitoring": 15,
     }
     expected_vars = {
-        "docia-api-monitoring": {"interval", "env", "normalized_path", "status_code"},
+        "docia-api-monitoring": {"interval", "env"},
         "docia-cockpit-logs-overview": {"env", "app", "level", "search"},
         "docia-cronjobs-monitoring": {"env", "job"},
         "docia-k8s-resources-autoscaling": {"env", "namespace"},
@@ -549,6 +549,64 @@ def test_load_dashboards_rejects_embedded_secrets(tmp_path: Path, secret_payload
         load_dashboards(tmp_path)
 
 
+def test_render_dashboard_json_fails_closed_on_unresolved_docia_placeholder(tmp_path: Path) -> None:
+    """`render_dashboard_json` échoue fail-closed sur placeholder `${DOCIA_...}` inconnu."""
+    doc = _valid_dashboard_dict(uid="unknown-placeholder")
+    doc["panels"][0]["title"] = "Broken ${DOCIA_UNKNOWN_SETTING}"
+    (tmp_path / "broken.json").write_text(json.dumps(doc), encoding="utf-8")
+    loaded = load_dashboards(tmp_path)[0]
+
+    with pytest.raises(ValueError, match=r"Placeholder\(s\) non résolu\(s\)"):
+        render_dashboard_json(loaded, "resolved-loki-uid-123")
+
+
+def test_render_dashboard_json_injects_redis_lag_threshold_as_int_in_platform_status() -> None:
+    """Injecte `redis_lag_alert_threshold` en entier JSON dans `platform-status.json`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    platform_dash = dashboards["docia-platform-status"]
+
+    rendered = render_dashboard_json(
+        platform_dash,
+        "resolved-loki-uid-123",
+        metrics_datasource_uid="resolved-metrics-uid-456",
+        redis_lag_alert_threshold=300,
+    )
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered
+    parsed = json.loads(rendered)
+    panel_3 = next(p for p in parsed["panels"] if p["id"] == 3)
+    red_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][2]
+    assert red_step["value"] == 300
+    assert type(red_step["value"]) is int
+    assert "> 300" in panel_3["description"]
+
+    for bad_threshold in (0, -10, True):
+        with pytest.raises(ValueError, match="redis_lag_alert_threshold"):
+            render_dashboard_json(
+                platform_dash,
+                "resolved-loki-uid-123",
+                metrics_datasource_uid="resolved-metrics-uid-456",
+                redis_lag_alert_threshold=cast(Any, bad_threshold),
+            )
+
+
+def test_real_repo_dashboards_have_no_unused_templating_variables() -> None:
+    """Chaque variable Grafana de `templating.list` est référencée dans les panels ou variables."""
+    for dashboard in load_dashboards(_OBS_STACK_DIR / "dashboards"):
+        doc = dashboard.raw_document
+        variables = doc.get("templating", {}).get("list", [])
+        panels_blob = json.dumps(doc["panels"], ensure_ascii=False)
+        for idx, var in enumerate(variables):
+            var_name = var["name"]
+            other_vars_blob = json.dumps(
+                [v for i, v in enumerate(variables) if i != idx],
+                ensure_ascii=False,
+            )
+            haystack = f"{panels_blob}\n{other_vars_blob}"
+            assert f"${var_name}" in haystack or f"${{{var_name}}}" in haystack, (
+                f"Variable Grafana morte {var_name!r} dans le dashboard {dashboard.uid!r}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # 2. Chargeur Règles Loki YAML (`loaders.load_alert_rule_groups`)
 # ---------------------------------------------------------------------------
@@ -708,9 +766,10 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
         "max by (env) (last_over_time("
         '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} '
         '| json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" '
-        "| unwrap metrics_nb_execution_undelivered [5m])) > 150"
+        '| unwrap metrics_nb_execution_undelivered | __error__="" [5m])) > 150'
     )
     assert redis_rule["expr"] == expected_redis_expr
+    assert '| unwrap metrics_nb_execution_undelivered | __error__=""' in redis_rule["expr"]
     assert redis_rule["for"] == "5m"
     assert redis_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
     assert (
@@ -1481,7 +1540,9 @@ def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
         "dashboard_uids": [
             "docia-api-monitoring",
             "docia-cockpit-logs-overview",
+            "docia-cronjobs-monitoring",
             "docia-k8s-resources-autoscaling",
+            "docia-platform-status",
             "docia-worker-monitoring",
         ],
         "alert_manager_enabled": True,
@@ -1494,6 +1555,49 @@ def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
         assert resolved == expected
 
     run_with_pulumi_mocks(mocks, _scenario, project="apps", stack="staging")
+
+
+def test_build_observability_stack_injects_custom_redis_lag_alert_threshold() -> None:
+    """`ObservabilityStackConfig(redis_lag_alert_threshold=300)` propage `300` à Loki et Grafana."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig(redis_lag_alert_threshold=300)
+
+    async def _scenario() -> None:
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+        for dash in resources["dashboards"]:
+            await resolve_output(dash.config_json)
+        for rg in resources["rule_groups"]:
+            await resolve_output(rg.id)
+
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        redis_rg = next(
+            r
+            for r in dynamic_resources
+            if r.name == "loki-rule-group-document-ia-redis-pipeline-alerts"
+        )
+        canonical_yaml = redis_rg.inputs["canonical_yaml"]
+        assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in canonical_yaml
+        assert "> 300" in canonical_yaml
+        assert "> 150" not in canonical_yaml
+
+        dash_resources = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
+        platform_dash = next(
+            d for d in dash_resources if d.name == "dashboard-docia-platform-status"
+        )
+        parsed_dash = json.loads(platform_dash.inputs["configJson"])
+        panel_3 = next(p for p in parsed_dash["panels"] if p["id"] == 3)
+        red_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][2]
+        assert red_step["value"] == 300
+        assert type(red_step["value"]) is int
+        assert "> 300" in panel_3["description"]
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
 
 
 # ---------------------------------------------------------------------------
@@ -1552,6 +1656,30 @@ def test_render_alertmanager_webhook_yaml_produces_valid_zero_email_yaml(webhook
         else:
             assert receiver["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
             assert receiver["webhook_configs"][0]["send_resolved"] is expected_resolved
+
+
+@pytest.mark.parametrize("webhook_type", ["slack", "generic"])
+def test_render_alertmanager_webhook_yaml_send_resolved_false_applies_to_both_receivers(
+    webhook_type: str,
+) -> None:
+    """Avec `send_resolved=False`, les deux receivers désactivent `send_resolved`."""
+    raw = render_alertmanager_webhook_yaml(
+        webhook_url=_MOCK_WEBHOOK_URL,
+        webhook_type=webhook_type,
+        send_resolved=False,
+    )
+    outer = yaml.safe_load(raw)
+    inner = yaml.safe_load(outer["alertmanager_config"])
+    receivers = {r["name"]: r for r in inner["receivers"]}
+    assert list(receivers.keys()) == [
+        "document-ia-webhook",
+        "document-ia-webhook-no-resolved",
+    ]
+    for receiver in receivers.values():
+        if webhook_type == "slack":
+            assert receiver["slack_configs"][0]["send_resolved"] is False
+        else:
+            assert receiver["webhook_configs"][0]["send_resolved"] is False
 
 
 def test_alertmanager_provider_full_crud_diff_and_404_delete() -> None:

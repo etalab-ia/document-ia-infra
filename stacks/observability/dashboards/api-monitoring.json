@@ -1145,55 +1145,6 @@
         "skipUrlSync": false,
         "sort": 1,
         "type": "query"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "",
-          "value": ""
-        },
-        "hide": 0,
-        "label": "normalized_path",
-        "name": "normalized_path",
-        "options": [
-          {
-            "selected": true,
-            "text": "",
-            "value": ""
-          }
-        ],
-        "query": "",
-        "skipUrlSync": false,
-        "type": "textbox"
-      },
-      {
-        "current": {
-          "selected": true,
-          "text": "200",
-          "value": "200"
-        },
-        "datasource": {
-          "type": "loki",
-          "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
-        },
-        "definition": "label_values(status_code)",
-        "hide": 0,
-        "includeAll": false,
-        "label": "status_code",
-        "multi": false,
-        "name": "status_code",
-        "options": [],
-        "query": {
-          "label": "status_code",
-          "refId": "LokiVariableQueryEditor-VariableQuery",
-          "stream": "",
-          "type": 1
-        },
-        "refresh": 2,
-        "regex": "",
-        "skipUrlSync": false,
-        "sort": 3,
-        "type": "query"
       }
     ]
   },

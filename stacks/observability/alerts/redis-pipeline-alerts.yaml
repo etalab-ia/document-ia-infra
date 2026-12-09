@@ -2,7 +2,7 @@ name: document-ia-redis-pipeline-alerts
 interval: 1m
 rules:
   - alert: DocumentIARedisStreamHighLag
-    expr: 'max by (env) (last_over_time({app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} | json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" | unwrap metrics_nb_execution_undelivered [5m])) > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}'
+    expr: 'max by (env) (last_over_time({app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} | json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" | unwrap metrics_nb_execution_undelivered | __error__="" [5m])) > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}'
     for: 5m
     labels:
       severity: warning

@@ -618,6 +618,7 @@ def build_observability_stack(
                 d,
                 pair[0],
                 metrics_datasource_uid=pair[1],
+                redis_lag_alert_threshold=cfg.redis_lag_alert_threshold,
             )
         )
         dashboard_resource = grafana.oss.Dashboard(

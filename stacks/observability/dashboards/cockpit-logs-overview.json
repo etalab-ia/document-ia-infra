@@ -602,6 +602,14 @@
           },
           "expr": "{env=~\"$env\", app=~\"$app\", level=~\"$level\"} |~ \"$search\"",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{env=~\"$env\", service=\"dbt-transform\"} |~ \"$search\"",
+          "refId": "B"
         }
       ],
       "title": "Flux de logs récents (toutes apps & tâches planifiées)",
