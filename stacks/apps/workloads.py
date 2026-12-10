@@ -21,16 +21,13 @@ HARDENED_UID = 10001
 HARDENED_GID = 10001
 REDIS_CA_VOLUME_NAME = "redis-ca"
 SECRET_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/secret-checksum"
+REDIS_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/redis-ca-checksum"
 
-EVALS_ENTRYPOINT_COMMAND: tuple[str, ...] = (
-    "sh",
-    "-c",
-    (
-        "python -m document_ia_evals.utils.auth_secrets && "
-        "exec streamlit run src/document_ia_evals/app.py "
-        "--server.port=${PORT:-8501} --server.address=0.0.0.0"
-    ),
-)
+# Alignement graceful shutdown API sur SYNC_EXECUTION_MAX_WAIT_SECONDS="60" :
+# Gunicorn laisse 65s de grâce aux requêtes en cours (timeout worker 70s) et Kubernetes
+# attend 75s avant SIGKILL.
+API_TERMINATION_GRACE_PERIOD_SECONDS = 75
+API_GUNICORN_CMD_ARGS = "--graceful-timeout 65 --timeout 70"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,8 +37,6 @@ class WorkloadsBundle:
     api_deployment: k8s.apps.v1.Deployment
     api_service: k8s.core.v1.Service
     worker_deployment: k8s.apps.v1.Deployment
-    evals_deployment: k8s.apps.v1.Deployment | None
-    evals_service: k8s.core.v1.Service | None
 
 
 def build_pod_security_context() -> k8s.core.v1.PodSecurityContextArgs:
@@ -117,10 +112,8 @@ def create_workloads(
     *,
     namespace: pulumi.Input[str],
     api_hostname: str,
-    console_hostname: str,
     api_image: pulumi.Output[str],
     worker_image: pulumi.Output[str],
-    evals_image: pulumi.Output[str],
     s3_endpoint_url: pulumi.Output[str],
     s3_bucket_name: pulumi.Output[str],
     s3_region: pulumi.Output[str],
@@ -129,7 +122,7 @@ def create_workloads(
     network_policies: NetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> WorkloadsBundle:
-    """Provisionne `document-ia-api`, `document-ia-worker` et (optionnel) `document-ia-evals`."""
+    """Provisionne `document-ia-api` et `document-ia-worker`."""
     effective_app_env = cfg.app_env or ctx.env
     effective_base_url = cfg.base_url if cfg.base_url is not None else f"https://{api_hostname}"
     pull_secrets = [k8s.core.v1.LocalObjectReferenceArgs(name=REGISTRY_PULL_SECRET_NAME)]
@@ -143,7 +136,7 @@ def create_workloads(
     # ------------------------------------------------------------------
     api_labels = ctx.k8s_labels("document-ia-api")
     api_tmp_vol, api_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
-    api_ca_vol, api_ca_mount = build_redis_ca_volume(SECRET_NAMES["api"])
+    api_ca_vol, api_ca_mount = build_redis_ca_volume(SECRET_NAMES["redis-ca"])
 
     api_env_map: dict[str, pulumi.Input[str]] = {
         "APP_ENV": effective_app_env,
@@ -151,6 +144,7 @@ def create_workloads(
         "PORT": "8000",
         "BASE_URL": effective_base_url,
         "WEB_CONCURRENCY": str(cfg.web_concurrency),
+        "GUNICORN_CMD_ARGS": API_GUNICORN_CMD_ARGS,
         "AUTO_MIGRATE": "true",
         "API_KEY_VERSION": "2",
         "API_KEY_ALLOW_V1": "true" if cfg.api_key_allow_v1 else "false",
@@ -195,10 +189,14 @@ def create_workloads(
             template=k8s.core.v1.PodTemplateSpecArgs(
                 metadata=k8s.meta.v1.ObjectMetaArgs(
                     labels=api_labels,
-                    annotations={SECRET_CHECKSUM_ANNOTATION: secrets.checksums["api"]},
+                    annotations={
+                        SECRET_CHECKSUM_ANNOTATION: secrets.checksums["api"],
+                        REDIS_CA_CHECKSUM_ANNOTATION: secrets.checksums["redis-ca"],
+                    },
                 ),
                 spec=k8s.core.v1.PodSpecArgs(
                     automount_service_account_token=False,
+                    termination_grace_period_seconds=API_TERMINATION_GRACE_PERIOD_SECONDS,
                     security_context=build_pod_security_context(),
                     image_pull_secrets=pull_secrets,
                     node_selector={"workload": "api-system"},
@@ -265,6 +263,7 @@ def create_workloads(
             provider=k8s_provider,
             depends_on=[
                 secrets.api_secret,
+                secrets.redis_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.api,
@@ -298,11 +297,11 @@ def create_workloads(
     )
 
     # ------------------------------------------------------------------
-    # 2. document-ia-worker (Deployment sans replicas fixe ; KEDA gère le scaling)
+    # 2. document-ia-worker (initialisé à keda_min_replicas ; KEDA pilote ensuite spec.replicas)
     # ------------------------------------------------------------------
     worker_labels = ctx.k8s_labels("document-ia-worker")
     worker_tmp_vol, worker_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "1Gi")
-    worker_ca_vol, worker_ca_mount = build_redis_ca_volume(SECRET_NAMES["worker"])
+    worker_ca_vol, worker_ca_mount = build_redis_ca_volume(SECRET_NAMES["redis-ca"])
 
     # Note : Ne PAS définir `TESSDATA_PREFIX` afin de conserver le chemin baked dans l'image Nix
     # (`/app/document-ia-worker/.models/tessdata`).
@@ -355,13 +354,17 @@ def create_workloads(
             labels=worker_labels,
         ),
         spec=k8s.apps.v1.DeploymentSpecArgs(
+            replicas=cfg.keda_min_replicas,
             selector=k8s.meta.v1.LabelSelectorArgs(
                 match_labels={"app.kubernetes.io/name": "document-ia-worker"}
             ),
             template=k8s.core.v1.PodTemplateSpecArgs(
                 metadata=k8s.meta.v1.ObjectMetaArgs(
                     labels=worker_labels,
-                    annotations={SECRET_CHECKSUM_ANNOTATION: secrets.checksums["worker"]},
+                    annotations={
+                        SECRET_CHECKSUM_ANNOTATION: secrets.checksums["worker"],
+                        REDIS_CA_CHECKSUM_ANNOTATION: secrets.checksums["redis-ca"],
+                    },
                 ),
                 spec=k8s.core.v1.PodSpecArgs(
                     automount_service_account_token=False,
@@ -407,176 +410,17 @@ def create_workloads(
             ignore_changes=["spec.replicas"],
             depends_on=[
                 secrets.worker_secret,
+                secrets.redis_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.worker,
+                network_policies.worker_2ddoc_crl,
             ],
         ),
     )
-
-    # ------------------------------------------------------------------
-    # 3. document-ia-evals (Conditionnel sur cfg.evals_enabled, ZERO accès DB)
-    # ------------------------------------------------------------------
-    evals_deployment: k8s.apps.v1.Deployment | None = None
-    evals_service: k8s.core.v1.Service | None = None
-
-    if cfg.evals_enabled:
-        if secrets.evals_secret is None:
-            raise RuntimeError(
-                "Incohérence interne : docia-evals-secret absent alors que evals_enabled=True."
-            )
-        if network_policies.evals is None:
-            raise RuntimeError(
-                "Incohérence interne : netpol-document-ia-evals absente alors que "
-                "evals_enabled=True."
-            )
-        evals_labels = ctx.k8s_labels("document-ia-evals")
-        evals_tmp_vol, evals_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "256Mi")
-        evals_st_vol, evals_st_mount = build_empty_dir_volume(
-            "streamlit-config",
-            "/app/document-ia-evals/.streamlit",
-            "16Mi",
-        )
-        evals_pdf_vol, evals_pdf_mount = build_empty_dir_volume(
-            "review-pdfs",
-            "/app/document-ia-evals/src/document_ia_evals/static/review-pdfs",
-            "256Mi",
-        )
-
-        evals_env_map: dict[str, pulumi.Input[str]] = {
-            "APP_ENV": effective_app_env,
-            "PORT": "8501",
-            "CONTAINER": "true",
-            "AUTH_BYPASS_LOCAL": "false",
-            "STREAMLIT_SERVER_ENABLE_STATIC_SERVING": "true",
-            "ALLOW_INSECURE_REQUESTS": "false",
-            "DOCUMENT_IA_BASE_URL": "http://document-ia-api:8000/",
-            "PROCONNECT_CLIENT_ID": cfg.proconnect_client_id,
-            "PROCONNECT_METADATA_URL": cfg.proconnect_metadata_url,
-            "PROCONNECT_REDIRECT_URI": f"https://{console_hostname}/oauth2callback",
-            "PROCONNECT_SCOPES": cfg.proconnect_scopes,
-            "LOKI_URL": loki_url,
-            "LOKI_LOGGING_ENABLED": "true",
-        }
-
-        evals_deployment = k8s.apps.v1.Deployment(
-            ctx.resource_name("deploy", "evals"),
-            metadata=k8s.meta.v1.ObjectMetaArgs(
-                name="document-ia-evals",
-                namespace=namespace,
-                labels=evals_labels,
-            ),
-            spec=k8s.apps.v1.DeploymentSpecArgs(
-                replicas=1,
-                selector=k8s.meta.v1.LabelSelectorArgs(
-                    match_labels={"app.kubernetes.io/name": "document-ia-evals"}
-                ),
-                template=k8s.core.v1.PodTemplateSpecArgs(
-                    metadata=k8s.meta.v1.ObjectMetaArgs(
-                        labels=evals_labels,
-                        annotations={SECRET_CHECKSUM_ANNOTATION: secrets.checksums["evals"]},
-                    ),
-                    spec=k8s.core.v1.PodSpecArgs(
-                        automount_service_account_token=False,
-                        security_context=build_pod_security_context(),
-                        image_pull_secrets=pull_secrets,
-                        node_selector={"workload": "api-system"},
-                        containers=[
-                            k8s.core.v1.ContainerArgs(
-                                name="document-ia-evals",
-                                image=evals_image,
-                                image_pull_policy="IfNotPresent",
-                                command=list(EVALS_ENTRYPOINT_COMMAND),
-                                security_context=build_container_security_context(),
-                                ports=[
-                                    k8s.core.v1.ContainerPortArgs(
-                                        name="http",
-                                        container_port=8501,
-                                        protocol="TCP",
-                                    )
-                                ],
-                                env_from=[
-                                    k8s.core.v1.EnvFromSourceArgs(
-                                        secret_ref=k8s.core.v1.SecretEnvSourceArgs(
-                                            name=SECRET_NAMES["evals"]
-                                        )
-                                    )
-                                ],
-                                env=build_non_secret_env_vars(evals_env_map),
-                                resources=k8s.core.v1.ResourceRequirementsArgs(
-                                    requests={"cpu": "100m", "memory": "256Mi"},
-                                    limits={"cpu": "500m", "memory": "1Gi"},
-                                ),
-                                readiness_probe=k8s.core.v1.ProbeArgs(
-                                    http_get=k8s.core.v1.HTTPGetActionArgs(
-                                        path="/_stcore/health",
-                                        port=8501,
-                                    ),
-                                    period_seconds=10,
-                                    timeout_seconds=3,
-                                    failure_threshold=3,
-                                ),
-                                liveness_probe=k8s.core.v1.ProbeArgs(
-                                    http_get=k8s.core.v1.HTTPGetActionArgs(
-                                        path="/_stcore/health",
-                                        port=8501,
-                                    ),
-                                    period_seconds=20,
-                                    timeout_seconds=3,
-                                    failure_threshold=3,
-                                ),
-                                volume_mounts=[
-                                    evals_tmp_mount,
-                                    evals_st_mount,
-                                    evals_pdf_mount,
-                                ],
-                            )
-                        ],
-                        volumes=[evals_tmp_vol, evals_st_vol, evals_pdf_vol],
-                    ),
-                ),
-            ),
-            opts=pulumi.ResourceOptions(
-                provider=k8s_provider,
-                depends_on=[
-                    secrets.evals_secret,
-                    secrets.registry_pull_secret,
-                    api_service,
-                    *base_netpols,
-                    network_policies.evals,
-                ],
-            ),
-        )
-
-        evals_service = k8s.core.v1.Service(
-            ctx.resource_name("svc", "evals"),
-            metadata=k8s.meta.v1.ObjectMetaArgs(
-                name="document-ia-evals",
-                namespace=namespace,
-                labels=evals_labels,
-            ),
-            spec=k8s.core.v1.ServiceSpecArgs(
-                type="ClusterIP",
-                selector={"app.kubernetes.io/name": "document-ia-evals"},
-                ports=[
-                    k8s.core.v1.ServicePortArgs(
-                        name="http",
-                        protocol="TCP",
-                        port=8501,
-                        target_port=8501,
-                    )
-                ],
-            ),
-            opts=pulumi.ResourceOptions(
-                provider=k8s_provider,
-                depends_on=[evals_deployment],
-            ),
-        )
 
     return WorkloadsBundle(
         api_deployment=api_deployment,
         api_service=api_service,
         worker_deployment=worker_deployment,
-        evals_deployment=evals_deployment,
-        evals_service=evals_service,
     )

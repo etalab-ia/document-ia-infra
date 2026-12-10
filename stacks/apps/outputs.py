@@ -14,7 +14,6 @@ class AppsStackOutput(TypedDict):
     cluster_boundary: str
     namespace: str
     api_url: str
-    console_url: str
 
 
 def get_apps_stack_output(env: str) -> pulumi.Output[AppsStackOutput]:

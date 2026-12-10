@@ -4,12 +4,10 @@ config:
   apps:network_env: "prod"
   apps:cluster_env: "prod"
   apps:postgres_analytics_env: "shared"
-  apps:app_image_version: "v1.0.0"
+  apps:app_image_version: "v1.1.1"
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:base_url: "https://api.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
-  # Console document-ia-evals deployee uniquement en production.
-  apps:evals_enabled: "true"
   apps:event_consumer_group: "document-ia-worker-workflow"
   # Conserve a 1 tant que AUTO_MIGRATE=true sans pg_advisory_lock (§4.6) avant passage multi-replica.
   apps:api_replicas: "1"
@@ -29,10 +27,8 @@ config:
   apps:keda_lag_count: "10"
   apps:keda_polling_interval: "30"
   apps:registry_pull_username: "nologin"
-  apps:proconnect_metadata_url: "https://auth.agentconnect.gouv.fr/api/v2/.well-known/openid-configuration"
-  apps:proconnect_scopes: "openid email profile"
   # ---------------------------------------------------------------------------
-  # Parametres sensibles & OIDC a initialiser/renouveler via `pulumi config set`
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set`
   # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_APPS.md) :
   #   pulumi -C stacks/apps config set --stack prod --secret apps:openai_api_key "<OPENAI_API_KEY>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:api_key_pepper_hash "<PEPPER_HASH_32_CHARS_MIN>"
@@ -40,8 +36,4 @@ config:
   #   pulumi -C stacks/apps config set --stack prod --secret apps:webhook_secret_encryption_key "<FERNET_KEY_44_CHARS>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:document_ia_api_key "<DIA_PROD_API_KEY>"
   #   pulumi -C stacks/apps config set --stack prod --secret apps:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
-  #   # Requis en production (apps:evals_enabled = "true") :
-  #   pulumi -C stacks/apps config set --stack prod apps:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
-  #   pulumi -C stacks/apps config set --stack prod --secret apps:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
-  #   pulumi -C stacks/apps config set --stack prod --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET_32_CHARS_MIN>"
   # ---------------------------------------------------------------------------

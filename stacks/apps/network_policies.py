@@ -17,33 +17,50 @@ PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
     "169.254.0.0/16",
 )
 
+CILIUM_API_VERSION = "cilium.io/v2"
+WORKER_2DDOC_CRL_CNP_NAME = "cnp-document-ia-worker-2ddoc-crl"
+
+# Liste stricte des 8 hôtes ANTS / autorités 2D-Doc autorisés en egress HTTP `:80`
+# pour le rafraîchissement des CRL par `document-ia-worker`.
+TWO_D_DOC_CRL_HOSTS: tuple[str, ...] = (
+    "crl.ants.gouv.fr",
+    "crl.pki-2ddoc.ariadnext.fr",
+    "pki-g2.ariadnext.fr",
+    "pki-g3.ariadnext.fr",
+    "crl.certigna.fr",
+    "crl.dhimyotis.com",
+    "pki2.sunnystamp.com",
+    "pki3.sunnystamp.com",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class NetworkPoliciesBundle:
-    """Ensemble des `NetworkPolicy` Cilium/K8s créées dans le namespace applicatif."""
+    """Ensemble des `NetworkPolicy` K8s et `CiliumNetworkPolicy` créées dans le namespace."""
 
     default_deny_all: k8s.networking.v1.NetworkPolicy
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
     cert_manager_http01: k8s.networking.v1.NetworkPolicy | None
     api: k8s.networking.v1.NetworkPolicy
     worker: k8s.networking.v1.NetworkPolicy
-    evals: k8s.networking.v1.NetworkPolicy | None
+    worker_2ddoc_crl: k8s.apiextensions.CustomResource
     cron_ppi: k8s.networking.v1.NetworkPolicy
     cron_analytics: k8s.networking.v1.NetworkPolicy
 
-    def all_policies(self) -> list[k8s.networking.v1.NetworkPolicy]:
-        policies: list[k8s.networking.v1.NetworkPolicy] = [
+    def all_policies(
+        self,
+    ) -> list[k8s.networking.v1.NetworkPolicy | k8s.apiextensions.CustomResource]:
+        policies: list[k8s.networking.v1.NetworkPolicy | k8s.apiextensions.CustomResource] = [
             self.default_deny_all,
             self.allow_coredns_egress,
             self.api,
             self.worker,
+            self.worker_2ddoc_crl,
             self.cron_ppi,
             self.cron_analytics,
         ]
         if self.cert_manager_http01 is not None:
             policies.append(self.cert_manager_http01)
-        if self.evals is not None:
-            policies.append(self.evals)
         return policies
 
 
@@ -106,11 +123,10 @@ def create_network_policies(
     redis_port: pulumi.Output[int],
     analytics_db_host: pulumi.Output[str],
     analytics_db_port: pulumi.Output[int],
-    evals_enabled: bool,
     ingress_enabled: bool,
     k8s_provider: k8s.Provider,
 ) -> NetworkPoliciesBundle:
-    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01 et politiques par rôle."""
+    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01, politiques par rôle et CNP 2D-Doc."""
     opts = pulumi.ResourceOptions(provider=k8s_provider)
 
     # 1. Default-Deny global (Ingress + Egress sur tous les pods du namespace)
@@ -181,24 +197,7 @@ def create_network_policies(
             opts=opts,
         )
 
-    # 4. API : Ingress Traefik (+ evals interne si activé) :8000 ; Egress PG Main + Redis + :443
-    api_ingress_rules: list[k8s.networking.v1.NetworkPolicyIngressRuleArgs] = [
-        _traefik_ingress_rule(8000),
-    ]
-    if evals_enabled:
-        api_ingress_rules.append(
-            k8s.networking.v1.NetworkPolicyIngressRuleArgs(
-                from_=[
-                    k8s.networking.v1.NetworkPolicyPeerArgs(
-                        pod_selector=k8s.meta.v1.LabelSelectorArgs(
-                            match_labels={"app.kubernetes.io/name": "document-ia-evals"}
-                        )
-                    )
-                ],
-                ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=8000)],
-            )
-        )
-
+    # 4. API : Ingress Traefik :8000 ; Egress PG Main + Redis + :443 public
     api_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "api"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -211,7 +210,7 @@ def create_network_policies(
                 match_labels={"app.kubernetes.io/name": "document-ia-api"}
             ),
             policy_types=["Ingress", "Egress"],
-            ingress=api_ingress_rules,
+            ingress=[_traefik_ingress_rule(8000)],
             egress=[
                 _private_host_egress_rule(pg_main_host, pg_main_port),
                 _private_host_egress_rule(redis_host, redis_port),
@@ -221,7 +220,7 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 5. Worker : 0 Ingress ; Egress PG Main + Redis + :443 public (anti-SSRF)
+    # 5. Worker : 0 Ingress ; Egress PG Main + Redis + :443 public (anti-SSRF, ZERO :80 générique)
     worker_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "worker"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -244,40 +243,58 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 6. Evals (conditionnel) : Ingress Traefik :8501 ; Egress API :8000 + :443 public (0 DB)
-    evals_policy: k8s.networking.v1.NetworkPolicy | None = None
-    if evals_enabled:
-        evals_policy = k8s.networking.v1.NetworkPolicy(
-            ctx.resource_name("netpol", "evals"),
-            metadata=k8s.meta.v1.ObjectMetaArgs(
-                name="netpol-document-ia-evals",
-                namespace=namespace,
-                labels=ctx.k8s_labels("document-ia-evals"),
-            ),
-            spec=k8s.networking.v1.NetworkPolicySpecArgs(
-                pod_selector=k8s.meta.v1.LabelSelectorArgs(
-                    match_labels={"app.kubernetes.io/name": "document-ia-evals"}
-                ),
-                policy_types=["Ingress", "Egress"],
-                ingress=[_traefik_ingress_rule(8501)],
-                egress=[
-                    k8s.networking.v1.NetworkPolicyEgressRuleArgs(
-                        to=[
-                            k8s.networking.v1.NetworkPolicyPeerArgs(
-                                pod_selector=k8s.meta.v1.LabelSelectorArgs(
-                                    match_labels={"app.kubernetes.io/name": "document-ia-api"}
-                                )
-                            )
-                        ],
-                        ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=8000)],
-                    ),
-                    _public_https_egress_rule(),
-                ],
-            ),
-            opts=opts,
-        )
+    # 5bis. Worker CiliumNetworkPolicy : Egress TCP :80 strictement limité aux 8 hôtes CRL 2D-Doc.
+    # Inclut la règle proxy DNS kube-dns (matchPattern "*") requise par Cilium pour peupler son
+    # cache FQDN y compris lors de résolutions CNAME.
+    worker_2ddoc_crl_policy = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "worker-2ddoc-crl"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=WORKER_2DDOC_CRL_CNP_NAME,
+            namespace=namespace,
+            labels=ctx.k8s_labels("document-ia-worker"),
+        ),
+        spec={
+            "endpointSelector": {
+                "matchLabels": {"app.kubernetes.io/name": "document-ia-worker"},
+            },
+            "egress": [
+                {
+                    "toEndpoints": [
+                        {
+                            "matchLabels": {
+                                "k8s:io.kubernetes.pod.namespace": "kube-system",
+                                "k8s-app": "kube-dns",
+                            }
+                        }
+                    ],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "53", "protocol": "UDP"},
+                                {"port": "53", "protocol": "TCP"},
+                            ],
+                            "rules": {
+                                "dns": [{"matchPattern": "*"}],
+                            },
+                        }
+                    ],
+                },
+                {
+                    "toFQDNs": [{"matchName": host} for host in TWO_D_DOC_CRL_HOSTS],
+                    "toPorts": [
+                        {
+                            "ports": [{"port": "80", "protocol": "TCP"}],
+                        }
+                    ],
+                },
+            ],
+        },
+        opts=opts,
+    )
 
-    # 7. CronJob remove-ppi : 0 Ingress ; Egress PG Main + :443 public (Loki)
+    # 6. CronJob remove-ppi : 0 Ingress ; Egress PG Main + :443 public (Loki)
     cron_ppi_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-ppi"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -299,7 +316,7 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 8. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics + :443 public
+    # 7. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics + :443 public
     #    SEUL workload autorisé à joindre `pg-analytics` (/32:5432).
     cron_analytics_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-analytics"),
@@ -329,7 +346,7 @@ def create_network_policies(
         cert_manager_http01=cert_manager_http01_policy,
         api=api_policy,
         worker=worker_policy,
-        evals=evals_policy,
+        worker_2ddoc_crl=worker_2ddoc_crl_policy,
         cron_ppi=cron_ppi_policy,
         cron_analytics=cron_analytics_policy,
     )

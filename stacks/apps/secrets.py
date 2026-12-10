@@ -19,20 +19,23 @@ REGISTRY_PULL_SECRET_NAME = "docia-registry-pull-secret"
 SECRET_NAMES: dict[str, str] = {
     "api": "docia-api-secret",
     "worker": "docia-worker-secret",
-    "evals": "docia-evals-secret",
+    "redis-ca": "docia-redis-ca-secret",
     "cron-ppi": "docia-cron-ppi-secret",
     "cron-analytics": "docia-cron-analytics-secret",
     "keda-redis": "docia-keda-redis-secret",
 }
 
 # Matrice déclarative stricte des clés autorisées par rôle (moindre privilège §5.9).
-# Note : `dbt-transform` est isolé hors de cette stack (suivi dans #28).
+# Notes :
+# - `dbt-transform` est isolé hors de cette stack (suivi dans #28).
+# - `redis-ca.crt` est isolé dans `docia-redis-ca-secret` (monté uniquement en volume
+#   `/etc/ssl/redis/ca.crt`, jamais via `envFrom`) afin d'éviter toute injection multiligne
+#   dans `os.environ` des pods API et Worker.
 SECRET_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "api": frozenset(
         {
             "POSTGRESQL_URL",
             "REDIS_URL",
-            "redis-ca.crt",
             "S3_ACCESS_KEY_ID",
             "S3_SECRET_ACCESS_KEY",
             "API_KEY_PEPPER_HASH",
@@ -46,7 +49,6 @@ SECRET_ALLOWED_KEYS: dict[str, frozenset[str]] = {
         {
             "POSTGRESQL_URL",
             "REDIS_URL",
-            "redis-ca.crt",
             "S3_ACCESS_KEY_ID",
             "S3_SECRET_ACCESS_KEY",
             "OPENAI_API_KEY",
@@ -55,14 +57,7 @@ SECRET_ALLOWED_KEYS: dict[str, frozenset[str]] = {
             "LOKI_BEARER_TOKEN",
         }
     ),
-    "evals": frozenset(
-        {
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
-            "DOCUMENT_IA_API_KEY",
-            "LOKI_BEARER_TOKEN",
-        }
-    ),
+    "redis-ca": frozenset({"redis-ca.crt"}),
     "cron-ppi": frozenset(
         {
             "POSTGRESQL_URL",
@@ -91,8 +86,7 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
         {
             "ANALYTICS_POSTGRESQL_URL",
             "OPENAI_API_KEY",
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
+            "redis-ca.crt",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -101,24 +95,24 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_HASH",
             "API_KEY_PEPPER_CHK",
             "DOCUMENT_IA_API_KEY",
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
             "ANALYTICS_POSTGRESQL_URL",
+            "redis-ca.crt",
             "DBT_PG_PASSWORD",
         }
     ),
-    "evals": frozenset(
+    "redis-ca": frozenset(
         {
             "POSTGRESQL_URL",
             "ANALYTICS_POSTGRESQL_URL",
             "REDIS_URL",
-            "redis-ca.crt",
             "S3_ACCESS_KEY_ID",
             "S3_SECRET_ACCESS_KEY",
             "OPENAI_API_KEY",
             "API_KEY_PEPPER_HASH",
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
+            "DOCUMENT_IA_API_KEY",
+            "LOKI_BEARER_TOKEN",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -134,8 +128,6 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -150,8 +142,6 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
             "DBT_PG_PASSWORD",
         }
     ),
@@ -168,8 +158,6 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "API_KEY_PEPPER_CHK",
             "WEBHOOK_SECRET_ENCRYPTION_KEY",
             "DOCUMENT_IA_API_KEY",
-            "PROCONNECT_CLIENT_SECRET",
-            "PROCONNECT_COOKIE_SECRET",
             "LOKI_BEARER_TOKEN",
             "DBT_PG_PASSWORD",
         }
@@ -189,8 +177,6 @@ SENSITIVE_ENV_KEY_NAMES: frozenset[str] = frozenset(
         "WEBHOOK_SECRET_ENCRYPTION_KEY",
         "DOCUMENT_IA_API_KEY",
         "OPENAI_API_KEY",
-        "PROCONNECT_CLIENT_SECRET",
-        "PROCONNECT_COOKIE_SECRET",
         "LOKI_BEARER_TOKEN",
         "DBT_PG_PASSWORD",
     }
@@ -229,9 +215,6 @@ class AppSecretsInputs:
     registry_endpoint: pulumi.Output[str]
     registry_pull_username: str
     registry_pull_password: pulumi.Output[str] = field(repr=False)
-    evals_enabled: bool
-    proconnect_client_secret: pulumi.Output[str] | None = field(repr=False)
-    proconnect_cookie_secret: pulumi.Output[str] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +223,7 @@ class AppSecretsBundle:
 
     api_secret: k8s.core.v1.Secret
     worker_secret: k8s.core.v1.Secret
-    evals_secret: k8s.core.v1.Secret | None
+    redis_ca_secret: k8s.core.v1.Secret
     cron_ppi_secret: k8s.core.v1.Secret
     cron_analytics_secret: k8s.core.v1.Secret
     keda_redis_secret: k8s.core.v1.Secret
@@ -248,17 +231,15 @@ class AppSecretsBundle:
     checksums: dict[str, pulumi.Output[str]]
 
     def all_secrets(self) -> list[k8s.core.v1.Secret]:
-        secrets_list: list[k8s.core.v1.Secret] = [
+        return [
             self.api_secret,
             self.worker_secret,
+            self.redis_ca_secret,
             self.cron_ppi_secret,
             self.cron_analytics_secret,
             self.keda_redis_secret,
             self.registry_pull_secret,
         ]
-        if self.evals_secret is not None:
-            secrets_list.append(self.evals_secret)
-        return secrets_list
 
 
 def build_postgresql_url(
@@ -283,12 +264,12 @@ def build_redis_tls_url(
     host: str,
     port: int,
 ) -> str:
-    """Construit une URI `rediss://` validant le certificat CA Scaleway monté dans le pod."""
+    """Construit une URI `rediss://` validant le certificat CA Scaleway et le SAN IP privé."""
     encoded_user = urllib.parse.quote(username, safe="")
     encoded_password = urllib.parse.quote(password, safe="")
     return (
         f"rediss://{encoded_user}:{encoded_password}@{host}:{port}/0"
-        f"?ssl_ca_certs={REDIS_CA_MOUNT_PATH}&ssl_cert_reqs=required&ssl_check_hostname=false"
+        f"?ssl_ca_certs={REDIS_CA_MOUNT_PATH}&ssl_cert_reqs=required&ssl_check_hostname=true"
     )
 
 
@@ -407,7 +388,7 @@ def create_app_secrets(
     inputs: AppSecretsInputs,
     k8s_provider: k8s.Provider,
 ) -> AppSecretsBundle:
-    """Crée les 6 Secrets K8s dédiés par rôle (5 si `evals_enabled=False`) + pull secret OCI."""
+    """Crée les 5 Secrets K8s par rôle + `docia-redis-ca-secret` (volume seul) + pull secret OCI."""
     pg_api_url = pulumi.Output.secret(
         pulumi.Output.all(
             inputs.pg_main_api_user,
@@ -480,11 +461,10 @@ def create_app_secrets(
 
     checksums: dict[str, pulumi.Output[str]] = {}
 
-    # 1. docia-api-secret (ZERO ANALYTICS_POSTGRESQL_URL, ZERO OPENAI_API_KEY)
+    # 1. docia-api-secret (ZERO ANALYTICS_POSTGRESQL_URL, ZERO OPENAI_API_KEY, ZERO redis-ca.crt)
     api_payload = pulumi.Output.all(
         pg_api_url,
         redis_url,
-        inputs.redis_ca_cert,
         inputs.s3_access_key,
         inputs.s3_secret_key,
         inputs.api_key_pepper_hash,
@@ -496,14 +476,13 @@ def create_app_secrets(
         lambda v: {
             "POSTGRESQL_URL": v[0],
             "REDIS_URL": v[1],
-            "redis-ca.crt": v[2],
-            "S3_ACCESS_KEY_ID": v[3],
-            "S3_SECRET_ACCESS_KEY": v[4],
-            "API_KEY_PEPPER_HASH": v[5],
-            "API_KEY_PEPPER_CHK": v[6],
-            "WEBHOOK_SECRET_ENCRYPTION_KEY": v[7],
-            "DOCUMENT_IA_API_KEY": v[8],
-            "LOKI_BEARER_TOKEN": v[9],
+            "S3_ACCESS_KEY_ID": v[2],
+            "S3_SECRET_ACCESS_KEY": v[3],
+            "API_KEY_PEPPER_HASH": v[4],
+            "API_KEY_PEPPER_CHK": v[5],
+            "WEBHOOK_SECRET_ENCRYPTION_KEY": v[6],
+            "DOCUMENT_IA_API_KEY": v[7],
+            "LOKI_BEARER_TOKEN": v[8],
         }
     )
     api_secret, checksums["api"] = _create_role_secret(
@@ -514,11 +493,10 @@ def create_app_secrets(
         k8s_provider=k8s_provider,
     )
 
-    # 2. docia-worker-secret (INCLUT WEBHOOK_SECRET_ENCRYPTION_KEY ; ZERO PEPPERS / API_KEY)
+    # 2. docia-worker-secret (INCLUT WEBHOOK_SECRET_ENCRYPTION_KEY ; ZERO PEPPERS / API_KEY / CA)
     worker_payload = pulumi.Output.all(
         pg_worker_url,
         redis_url,
-        inputs.redis_ca_cert,
         inputs.s3_access_key,
         inputs.s3_secret_key,
         inputs.openai_api_key,
@@ -528,12 +506,11 @@ def create_app_secrets(
         lambda v: {
             "POSTGRESQL_URL": v[0],
             "REDIS_URL": v[1],
-            "redis-ca.crt": v[2],
-            "S3_ACCESS_KEY_ID": v[3],
-            "S3_SECRET_ACCESS_KEY": v[4],
-            "OPENAI_API_KEY": v[5],
-            "WEBHOOK_SECRET_ENCRYPTION_KEY": v[6],
-            "LOKI_BEARER_TOKEN": v[7],
+            "S3_ACCESS_KEY_ID": v[2],
+            "S3_SECRET_ACCESS_KEY": v[3],
+            "OPENAI_API_KEY": v[4],
+            "WEBHOOK_SECRET_ENCRYPTION_KEY": v[5],
+            "LOKI_BEARER_TOKEN": v[6],
         }
     )
     worker_secret, checksums["worker"] = _create_role_secret(
@@ -544,34 +521,15 @@ def create_app_secrets(
         k8s_provider=k8s_provider,
     )
 
-    # 3. docia-evals-secret (ZERO DB / REDIS / S3 ; conditionnel sur evals_enabled)
-    evals_secret: k8s.core.v1.Secret | None = None
-    if inputs.evals_enabled:
-        if inputs.proconnect_client_secret is None or inputs.proconnect_cookie_secret is None:
-            raise ValueError(
-                "proconnect_client_secret et proconnect_cookie_secret sont requis "
-                "lorsque evals_enabled=True (valeur masquée)."
-            )
-        evals_payload = pulumi.Output.all(
-            inputs.proconnect_client_secret,
-            inputs.proconnect_cookie_secret,
-            inputs.document_ia_api_key,
-            inputs.loki_bearer_token,
-        ).apply(
-            lambda v: {
-                "PROCONNECT_CLIENT_SECRET": v[0],
-                "PROCONNECT_COOKIE_SECRET": v[1],
-                "DOCUMENT_IA_API_KEY": v[2],
-                "LOKI_BEARER_TOKEN": v[3],
-            }
-        )
-        evals_secret, checksums["evals"] = _create_role_secret(
-            ctx,
-            role="evals",
-            namespace=namespace,
-            payload=evals_payload,
-            k8s_provider=k8s_provider,
-        )
+    # 3. docia-redis-ca-secret (certificat CA Redis monté en volume RO uniquement, hors envFrom)
+    redis_ca_payload = inputs.redis_ca_cert.apply(lambda cert: {"redis-ca.crt": cert})
+    redis_ca_secret, checksums["redis-ca"] = _create_role_secret(
+        ctx,
+        role="redis-ca",
+        namespace=namespace,
+        payload=redis_ca_payload,
+        k8s_provider=k8s_provider,
+    )
 
     # 4. docia-cron-ppi-secret (PG Main worker + Loki uniquement)
     cron_ppi_payload = pulumi.Output.all(
@@ -661,7 +619,7 @@ def create_app_secrets(
     return AppSecretsBundle(
         api_secret=api_secret,
         worker_secret=worker_secret,
-        evals_secret=evals_secret,
+        redis_ca_secret=redis_ca_secret,
         cron_ppi_secret=cron_ppi_secret,
         cron_analytics_secret=cron_analytics_secret,
         keda_redis_secret=keda_redis_secret,

@@ -15,7 +15,6 @@ if _STACKS_DIR not in sys.path:
     sys.path.append(_STACKS_DIR)
 
 from apps.config import (  # noqa: E402
-    MIN_COOKIE_SECRET_LENGTH,
     AppsStackConfig,
     load_apps_config,
     resolve_workload_image,
@@ -24,7 +23,6 @@ from apps.config import (  # noqa: E402
     validate_document_ia_api_key,
     validate_fernet_key,
     validate_https_url,
-    validate_min_length_secret,
     validate_non_empty_secret,
     validate_pem_certificate,
     validate_pepper_secret,
@@ -32,7 +30,7 @@ from apps.config import (  # noqa: E402
     validate_tcp_port,
 )
 from apps.cronjobs import CronJobsBundle, create_cronjobs  # noqa: E402
-from apps.ingress import create_ingress  # noqa: E402
+from apps.ingress import IngressBundle, create_ingress  # noqa: E402
 from apps.keda import KedaBundle, create_keda_resources  # noqa: E402
 from apps.network_policies import NetworkPoliciesBundle, create_network_policies  # noqa: E402
 from apps.outputs import AppsStackOutput  # noqa: E402
@@ -69,7 +67,7 @@ class AppsStackResources(TypedDict):
     workloads: WorkloadsBundle
     keda: KedaBundle
     cronjobs: CronJobsBundle
-    ingress: k8s.networking.v1.Ingress | None
+    ingress: IngressBundle | None
     stack_data: dict[str, Any]
 
 
@@ -160,7 +158,7 @@ def build_apps_stack(
     cluster_secrets: pulumi.Output[ClusterStackSecrets],
 ) -> AppsStackResources:
     """Construit la stack Layer 4 `apps` et exporte `stack_data` (zéro `stack_secrets`)."""
-    api_hostname, console_hostname = validate_apps_config(ctx, cfg)
+    api_hostname = validate_apps_config(ctx, cfg)
     effective_app_env = cfg.app_env or ctx.env
 
     # 1. Validation & extraction des contrats amont (base, network, data, pg_analytics, cluster)
@@ -306,25 +304,6 @@ def build_apps_stack(
         lambda v: validate_non_empty_secret(v, "registry_pull_password"),
     )
 
-    proconnect_client_secret: pulumi.Output[str] | None = None
-    proconnect_cookie_secret: pulumi.Output[str] | None = None
-    if cfg.evals_enabled:
-        if cfg.proconnect_client_secret is None or cfg.proconnect_cookie_secret is None:
-            raise ValueError(
-                "proconnect_client_secret et proconnect_cookie_secret sont requis "
-                "lorsque evals_enabled=True (valeur masquée)."
-            )
-        proconnect_client_secret = _validate_secret_output(
-            cfg.proconnect_client_secret,
-            lambda v: validate_non_empty_secret(v, "proconnect_client_secret"),
-        )
-        proconnect_cookie_secret = _validate_secret_output(
-            cfg.proconnect_cookie_secret,
-            lambda v: validate_min_length_secret(
-                v, "proconnect_cookie_secret", MIN_COOKIE_SECRET_LENGTH
-            ),
-        )
-
     # 2. Provider Kubernetes alimenté par le kubeconfig chiffré de `stacks/cluster`
     namespace = cluster_output.apply(lambda out: _resolve_namespace(out, ctx.env))
     ingress_class_name = cluster_output.apply(
@@ -354,11 +333,6 @@ def build_apps_stack(
             ep, "document-ia-worker", cfg.app_image_version, cfg.worker_image
         )
     )
-    evals_image = registry_endpoint.apply(
-        lambda ep: resolve_workload_image(
-            ep, "document-ia-evals", cfg.app_image_version, cfg.evals_image
-        )
-    )
     remove_ppi_image = registry_endpoint.apply(
         lambda ep: resolve_workload_image(
             ep, "document-ia-remove-ppi", cfg.app_image_version, cfg.remove_ppi_image
@@ -373,7 +347,7 @@ def build_apps_stack(
         )
     )
 
-    # 4. Secrets K8s par rôle (6 rôles max + docia-registry-pull-secret)
+    # 4. Secrets K8s par rôle (5 rôles + docia-redis-ca-secret + docia-registry-pull-secret)
     secrets_bundle = create_app_secrets(
         ctx,
         namespace=namespace,
@@ -406,14 +380,11 @@ def build_apps_stack(
             registry_endpoint=registry_endpoint,
             registry_pull_username=cfg.registry_pull_username,
             registry_pull_password=registry_pull_password,
-            evals_enabled=cfg.evals_enabled,
-            proconnect_client_secret=proconnect_client_secret,
-            proconnect_cookie_secret=proconnect_cookie_secret,
         ),
         k8s_provider=k8s_provider,
     )
 
-    # 5. NetworkPolicies Cilium / K8s (Default-Deny, CoreDNS, ACME HTTP-01, politiques par rôle)
+    # 5. NetworkPolicies Cilium / K8s (Default-Deny, CoreDNS, ACME HTTP-01, rôles + CNP 2D-Doc)
     network_policies = create_network_policies(
         ctx,
         namespace=namespace,
@@ -423,21 +394,18 @@ def build_apps_stack(
         redis_port=redis_port,
         analytics_db_host=analytics_db_host,
         analytics_db_port=analytics_db_port,
-        evals_enabled=cfg.evals_enabled,
         ingress_enabled=cfg.ingress_enabled,
         k8s_provider=k8s_provider,
     )
 
-    # 6. Workloads applicatifs (API, Worker, Evals) — dépendent des NetworkPolicies (SEC-03)
+    # 6. Workloads applicatifs (API, Worker) — dépendent des NetworkPolicies (SEC-03)
     workloads = create_workloads(
         ctx,
         cfg,
         namespace=namespace,
         api_hostname=api_hostname,
-        console_hostname=console_hostname,
         api_image=api_image,
         worker_image=worker_image,
-        evals_image=evals_image,
         s3_endpoint_url=s3_endpoint_url,
         s3_bucket_name=s3_bucket_name,
         s3_region=s3_region,
@@ -473,7 +441,7 @@ def build_apps_stack(
         k8s_provider=k8s_provider,
     )
 
-    # 9. Ingress Traefik HTTPS exclusif + cert-manager (conditionnel sur cfg.ingress_enabled)
+    # 9. Ingress Traefik HTTPS exclusif + TLSOption ANSSI + Middleware Security Headers
     ingress = create_ingress(
         ctx,
         cfg,
@@ -481,23 +449,19 @@ def build_apps_stack(
         ingress_class_name=ingress_class_name,
         cert_manager_issuer_name=cert_manager_issuer_name,
         api_hostname=api_hostname,
-        console_hostname=console_hostname,
         api_service=workloads.api_service,
-        evals_service=workloads.evals_service,
         network_policies=network_policies,
         k8s_provider=k8s_provider,
     )
 
     # 10. Contrat exporté `AppsStackOutput` sous `stack_data` (ZERO `stack_secrets` exporté)
     api_url = f"https://{api_hostname}"
-    console_url = f"https://{console_hostname}" if cfg.evals_enabled else ""
 
     stack_data: dict[str, Any] = {
         "env": ctx.env,
         "cluster_boundary": cfg.cluster_env,
         "namespace": namespace,
         "api_url": api_url,
-        "console_url": console_url,
     }
     if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
         raise RuntimeError(

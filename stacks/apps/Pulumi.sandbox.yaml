@@ -4,12 +4,10 @@ config:
   apps:network_env: "sandbox"
   apps:cluster_env: "sandbox"
   apps:postgres_analytics_env: "shared"
-  apps:app_image_version: "v1.0.0"
+  apps:app_image_version: "v1.1.1"
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:base_url: "https://api.sandbox.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
-  # Console document-ia-evals desactivee hors production (deployee uniquement en prod).
-  apps:evals_enabled: "false"
   apps:event_consumer_group: "document-ia-worker-workflow"
   apps:api_replicas: "1"
   apps:web_concurrency: "1"
@@ -37,9 +35,4 @@ config:
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:webhook_secret_encryption_key "<FERNET_KEY_44_CHARS>"
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:document_ia_api_key "<DIA_SANDBOX_API_KEY>"
   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
-  #   # Console document-ia-evals desactivee hors production : ProConnect n'est PAS requis
-  #   # tant que apps:evals_enabled = "false". En cas d'activation temporaire (apps:evals_enabled = "true") :
-  #   #   pulumi -C stacks/apps config set --stack sandbox apps:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
-  #   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
-  #   #   pulumi -C stacks/apps config set --stack sandbox --secret apps:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET_32_CHARS_MIN>"
   # ---------------------------------------------------------------------------

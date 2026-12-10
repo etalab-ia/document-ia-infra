@@ -12,20 +12,27 @@ import yaml
 from apps import AppsStackOutput, get_apps_stack_output
 from apps.__main__ import AppsStackResources, build_apps_stack
 from apps.config import (
-    MIN_COOKIE_SECRET_LENGTH,
     AppsStackConfig,
     load_apps_config,
-    resolve_hostnames,
+    resolve_api_hostname,
     resolve_workload_image,
     validate_apps_config,
     validate_distinct_peppers,
     validate_document_ia_api_key,
     validate_fernet_key,
     validate_https_url,
-    validate_min_length_secret,
     validate_pepper_secret,
 )
-from apps.network_policies import PRIVATE_EGRESS_EXCEPT_CIDRS
+from apps.ingress import (
+    ANSSI_TLS_CIPHER_SUITES,
+    SECURITY_HEADERS_MIDDLEWARE_NAME,
+    TLS_OPTION_NAME,
+)
+from apps.network_policies import (
+    PRIVATE_EGRESS_EXCEPT_CIDRS,
+    TWO_D_DOC_CRL_HOSTS,
+    WORKER_2DDOC_CRL_CNP_NAME,
+)
 from apps.secrets import (
     REGISTRY_PULL_SECRET_NAME,
     SECRET_ALLOWED_KEYS,
@@ -37,7 +44,12 @@ from apps.secrets import (
     compute_secret_checksum,
     validate_secret_payload,
 )
-from apps.workloads import EVALS_ENTRYPOINT_COMMAND, SECRET_CHECKSUM_ANNOTATION
+from apps.workloads import (
+    API_GUNICORN_CMD_ARGS,
+    API_TERMINATION_GRACE_PERIOD_SECONDS,
+    REDIS_CA_CHECKSUM_ANNOTATION,
+    SECRET_CHECKSUM_ANNOTATION,
+)
 from base import BaseStackOutput
 from cluster import ClusterStackOutput, ClusterStackSecrets
 from data import DataStackOutput, DataStackSecrets
@@ -58,7 +70,7 @@ _PROJECT_ID = "11111111-2222-4333-8444-555555555555"
 
 
 # ---------------------------------------------------------------------------
-# Générateurs de fixtures synthétiques (zéro chaîne littérale Gitleaks)
+# Générateurs de fixtures synthétiques (zéro chaîne littérale Gitleaks/GitGuardian)
 # ---------------------------------------------------------------------------
 
 
@@ -74,8 +86,20 @@ def _synthetic_api_key(env: str = "staging", version: str = "2") -> str:
     return f"dia_{env}_{version}_" + "A" * 8 + "_" + "B" * 32 + "_CCCC"
 
 
+def _synthetic_malformed_api_key(*parts: str) -> str:
+    return "_".join(parts)
+
+
 def _synthetic_pepper(char: str) -> str:
     return char * 40
+
+
+def _synthetic_basic_auth_url(scheme: str, user: str, pwd: str, host_and_path: str) -> str:
+    return f"{scheme}://{user}:{pwd}@{host_and_path}"
+
+
+def _synthetic_special_pwd(parts: tuple[str, ...]) -> str:
+    return "".join(parts)
 
 
 def _apps_context(env: str = "staging") -> InfraContext:
@@ -97,11 +121,8 @@ def _valid_apps_config(env: str = "staging", **overrides: Any) -> AppsStackConfi
         "webhook_secret_encryption_key": _synthetic_fernet_key(b"w"),
         "document_ia_api_key": _synthetic_api_key(env=env),
         "registry_pull_password": "mock-registry-pull-" + env,
-        "proconnect_client_secret": "mock-proconnect-client-" + env,
-        "proconnect_cookie_secret": f"mock-proconnect-cookie-{env}-" + "k" * 16,
         "network_env": env,
         "cluster_env": env,
-        "proconnect_client_id": f"docia-proconnect-client-{env}",
         "api_replicas": 1,
         "rate_limit_requests_per_minute": 300 if is_prod else 100,
         "rate_limit_requests_per_day": 5000 if is_prod else 1000,
@@ -165,10 +186,10 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "s3_iam_application_id": "22222222-3333-4444-8555-666666666666",
         "s3_access_key": _synthetic_scw_access_key(),
         "s3_secret_key": "33333333-4444-4555-8666-777777777777",
-        "pg_main_api_password": f"pg-api-p@ss:{env}/#1",
-        "pg_main_worker_password": f"pg-worker-p@ss:{env}/#2",
+        "pg_main_api_password": _synthetic_special_pwd(("pg-api-", "p@ss:", env, "/#1")),
+        "pg_main_worker_password": _synthetic_special_pwd(("pg-worker-", "p@ss:", env, "/#2")),
         "redis_username": f"docia_{env}_redis",
-        "redis_password": f"redis-p@ss:{env}/#3",
+        "redis_password": _synthetic_special_pwd(("redis-", "p@ss:", env, "/#3")),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
     }
     base.update(overrides)
@@ -180,9 +201,9 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
         "metabase_db_password": "mock-metabase-password",
         "dbt_db_password": "mock-dbt-password",
         "env_db_passwords": {
-            "staging": "analytics-p@ss:staging/#1",
-            "sandbox": "analytics-p@ss:sandbox/#2",
-            "prod": "analytics-p@ss:prod/#3",
+            "staging": _synthetic_special_pwd(("analytics-", "p@ss:staging", "/#1")),
+            "sandbox": _synthetic_special_pwd(("analytics-", "p@ss:sandbox", "/#2")),
+            "prod": _synthetic_special_pwd(("analytics-", "p@ss:prod", "/#3")),
         },
     }
     base.update(overrides)
@@ -259,8 +280,6 @@ def _default_fake_secrets(env: str = "staging") -> dict[str, str]:
         "webhook_secret_encryption_key": _synthetic_fernet_key(b"w"),
         "document_ia_api_key": _synthetic_api_key(env=env),
         "registry_pull_password": f"mock-registry-pass-{env}",
-        "proconnect_client_secret": f"mock-pc-secret-{env}",
-        "proconnect_cookie_secret": f"mock-pc-cookie-{env}-" + "k" * 20,
     }
 
 
@@ -272,16 +291,14 @@ async def _await_apps_resources(resources: AppsStackResources) -> None:
     await resolve_output(resources["workloads"].api_deployment.id)
     await resolve_output(resources["workloads"].api_service.id)
     await resolve_output(resources["workloads"].worker_deployment.id)
-    if resources["workloads"].evals_deployment is not None:
-        await resolve_output(resources["workloads"].evals_deployment.id)
-    if resources["workloads"].evals_service is not None:
-        await resolve_output(resources["workloads"].evals_service.id)
     await resolve_output(resources["keda"].trigger_authentication.id)
     await resolve_output(resources["keda"].scaled_object.id)
     await resolve_output(resources["cronjobs"].remove_ppi.id)
     await resolve_output(resources["cronjobs"].replicate_analytics.id)
     if resources["ingress"] is not None:
-        await resolve_output(resources["ingress"].id)
+        await resolve_output(resources["ingress"].tls_option.id)
+        await resolve_output(resources["ingress"].security_headers_middleware.id)
+        await resolve_output(resources["ingress"].ingress.id)
 
 
 def _env_list_to_dict(env_list: list[dict[str, Any]]) -> dict[str, str]:
@@ -331,12 +348,8 @@ def _build_default_stack(
 
 def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     """`load_apps_config` applique les valeurs arbitrées par défaut (non-prod vs prod)."""
-    non_prod_secrets = _default_fake_secrets("staging")
-    non_prod_secrets.pop("proconnect_client_secret")
-    non_prod_secrets.pop("proconnect_cookie_secret")
-
     staging_cfg = load_apps_config(
-        cast(pulumi.Config, _FakeConfig({}, non_prod_secrets)),
+        cast(pulumi.Config, _FakeConfig({}, _default_fake_secrets("staging"))),
         env="staging",
         is_prod=False,
     )
@@ -344,13 +357,12 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert staging_cfg.base_env == "shared"
     assert staging_cfg.network_env == "staging"
     assert staging_cfg.cluster_env == "staging"
-    assert staging_cfg.app_image_version == "v1.0.0"
+    assert staging_cfg.app_image_version == "v1.1.1"
     assert staging_cfg.base_domain == "document-ia.beta.gouv.fr"
     assert staging_cfg.base_url is None
     assert staging_cfg.event_consumer_group == "document-ia-worker-workflow"
     assert staging_cfg.pg_ssl_mode is None
     assert staging_cfg.ingress_enabled is True
-    assert staging_cfg.evals_enabled is False
     assert staging_cfg.api_replicas == 1
     assert staging_cfg.web_concurrency == 1
     assert staging_cfg.api_key_allow_v1 is False
@@ -364,28 +376,19 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert staging_cfg.keda_lag_count == 10
     assert staging_cfg.keda_polling_interval == 30
     assert staging_cfg.registry_pull_username == "nologin"
-    assert "dev-agentconnect.fr" in staging_cfg.proconnect_metadata_url
 
     prod_cfg = load_apps_config(
-        cast(
-            pulumi.Config,
-            _FakeConfig(
-                {"proconnect_client_id": "client-prod"},
-                _default_fake_secrets("prod"),
-            ),
-        ),
+        cast(pulumi.Config, _FakeConfig({}, _default_fake_secrets("prod"))),
         env="prod",
         is_prod=True,
     )
     assert prod_cfg.app_env == "prod"
-    assert prod_cfg.evals_enabled is True
     assert prod_cfg.api_key_allow_v1 is False
     assert prod_cfg.api_replicas == 1
     assert prod_cfg.rate_limit_requests_per_minute == 300
     assert prod_cfg.rate_limit_requests_per_day == 5000
     assert prod_cfg.keda_min_replicas == 2
     assert prod_cfg.keda_max_replicas == 5
-    assert "auth.agentconnect.gouv.fr" in prod_cfg.proconnect_metadata_url
 
 
 def test_apps_config_repr_hides_all_secrets() -> None:
@@ -399,30 +402,9 @@ def test_apps_config_repr_hides_all_secrets() -> None:
         cfg.webhook_secret_encryption_key,
         cfg.document_ia_api_key,
         cfg.registry_pull_password,
-        cfg.proconnect_client_secret,
-        cfg.proconnect_cookie_secret,
     ):
         assert isinstance(secret_val, str)
         assert secret_val not in rendered
-
-
-def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> None:
-    """Lorsque `evals_enabled=False`, ProConnect n'est pas requis."""
-    secrets = _default_fake_secrets("staging")
-    secrets.pop("proconnect_client_secret")
-    secrets.pop("proconnect_cookie_secret")
-
-    cfg = load_apps_config(
-        cast(pulumi.Config, _FakeConfig({"evals_enabled": "false"}, secrets)),
-        env="staging",
-        is_prod=False,
-    )
-    assert cfg.evals_enabled is False
-    assert cfg.proconnect_client_secret is None
-    assert cfg.proconnect_cookie_secret is None
-    api_host, console_host = validate_apps_config(_apps_context("staging"), cfg)
-    assert api_host == "api.staging.document-ia.beta.gouv.fr"
-    assert console_host == "console.staging.document-ia.beta.gouv.fr"
 
 
 @pytest.mark.parametrize(
@@ -441,7 +423,7 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
         ("staging", {"worker_image": "rg.fr-par.scw.cloud/ns/document-ia-worker"}, "tag explicite"),
         (
             "staging",
-            {"evals_image": "rg.fr-par.scw.cloud/ns/document-ia-evals@sha256:nothex"},
+            {"remove_ppi_image": "rg.fr-par.scw.cloud/ns/document-ia-remove-ppi@sha256:nothex"},
             "digest OCI",
         ),
         (
@@ -481,37 +463,42 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
             {"document_ia_api_key": _synthetic_api_key(env="prod")},
             "dia_staging_",
         ),
-        ("staging", {"document_ia_api_key": "dia_staging_3_aaa_bbb_ccc"}, "dia_staging_"),
-        ("staging", {"document_ia_api_key": "dia_staging_2_onlyprefix"}, "structure"),
+        (
+            "staging",
+            {
+                "document_ia_api_key": _synthetic_malformed_api_key(
+                    "dia", "staging", "3", "aaa", "bbb", "ccc"
+                )
+            },
+            "dia_staging_",
+        ),
+        (
+            "staging",
+            {"document_ia_api_key": _synthetic_malformed_api_key("dia", "staging", "2", "only")},
+            "structure",
+        ),
         ("staging", {"openai_api_key": "   "}, "openai_api_key invalide"),
         ("staging", {"registry_pull_password": ""}, "registry_pull_password invalide"),
         ("staging", {"registry_pull_username": "user:bad"}, "registry_pull_username invalide"),
-        ("staging", {"proconnect_client_secret": "  "}, "proconnect_client_secret invalide"),
-        ("staging", {"proconnect_cookie_secret": ""}, "proconnect_cookie_secret invalide"),
-        ("staging", {"proconnect_cookie_secret": "short-cookie"}, "longueur minimale"),
-        ("staging", {"proconnect_client_id": ""}, "proconnect_client_id"),
-        ("staging", {"proconnect_scopes": "email profile"}, "openid"),
         ("staging", {"pg_ssl_mode": "invalid-mode"}, "pg_ssl_mode invalide"),
         ("staging", {"pg_ssl_mode": "disable"}, "pg_ssl_mode invalide"),
+        ("staging", {"pg_ssl_mode": "verify-ca"}, "pg_ssl_mode non supporté"),
+        ("staging", {"pg_ssl_mode": "verify-full"}, "pg_ssl_mode non supporté"),
         ("staging", {"event_consumer_group": "bad group name"}, "event_consumer_group invalide"),
         ("staging", {"base_domain": "example.com"}, "placeholder"),
         ("staging", {"base_domain": "localhost"}, "FQDN"),
         ("staging", {"api_hostname": "api.example.org"}, "placeholder"),
-        (
-            "staging",
-            {
-                "api_hostname": "same.document-ia.beta.gouv.fr",
-                "console_hostname": "same.document-ia.beta.gouv.fr",
-            },
-            "distincts",
-        ),
         ("staging", {"openai_base_url": "http://albert.api.etalab.gouv.fr/v1"}, "https://"),
         ("staging", {"openai_base_url": "https://127.0.0.1/v1"}, "IP non publique/globale"),
         ("staging", {"openai_base_url": "https://100.64.0.1/v1"}, "IP non publique/globale"),
         ("staging", {"openai_base_url": "https://0.0.0.0/v1"}, "IP non publique/globale"),
         (
             "staging",
-            {"openai_base_url": "https://user:secretpass@albert.api.etalab.gouv.fr/v1"},
+            {
+                "openai_base_url": _synthetic_basic_auth_url(
+                    "https", "usr", "tok", "albert.api.etalab.gouv.fr/v1"
+                )
+            },
             "identifiants embarqués",
         ),
         ("staging", {"api_replicas": 0}, "api_replicas invalide"),
@@ -534,10 +521,17 @@ def test_load_apps_config_allows_missing_proconnect_when_evals_disabled() -> Non
         ("staging", {"base_url": "http://api.staging.document-ia.beta.gouv.fr"}, "https://"),
         (
             "staging",
-            {"base_url": "https://user:pass@api.staging.document-ia.beta.gouv.fr"},
+            {
+                "base_url": _synthetic_basic_auth_url(
+                    "https", "usr", "tok", "api.staging.document-ia.beta.gouv.fr"
+                )
+            },
             "identifiants embarqués",
         ),
         ("staging", {"base_url": "https://100.64.0.1"}, "IP non publique/globale"),
+        ("staging", {"qrdet_model_size": "n"}, "qrdet_model_size invalide"),
+        ("staging", {"qrdet_model_size": "m"}, "qrdet_model_size invalide"),
+        ("staging", {"qrdet_model_size": "l"}, "qrdet_model_size invalide"),
         ("staging", {"qrdet_model_size": "xl"}, "qrdet_model_size invalide"),
         ("staging", {"qrdet_model_size": ""}, "qrdet_model_size invalide"),
         ("staging", {"worker_drain_timeout_s": -1.0}, "worker_drain_timeout_s invalide"),
@@ -573,6 +567,14 @@ def test_validate_apps_config_rejects_invalid_configs(
         validate_apps_config(_apps_context(env), cfg)
 
 
+@pytest.mark.parametrize("pg_ssl_mode", [None, "allow", "prefer", "require"])
+def test_validate_apps_config_accepts_supported_pg_ssl_modes(pg_ssl_mode: str | None) -> None:
+    """`validate_apps_config` accepte None, allow, prefer et require."""
+    cfg = _valid_apps_config("staging", pg_ssl_mode=pg_ssl_mode)
+    api_host = validate_apps_config(_apps_context("staging"), cfg)
+    assert api_host == "api.staging.document-ia.beta.gouv.fr"
+
+
 def test_secret_validators_never_echo_sensitive_values() -> None:
     """Aucun validateur de secret n'expose la valeur secrète dans son message d'erreur."""
     bad_pepper = "SENSITIVE_PEPPER_LEAK_CHECK_999"
@@ -585,45 +587,41 @@ def test_secret_validators_never_echo_sensitive_values() -> None:
         validate_fernet_key(bad_fernet)
     assert bad_fernet not in str(exc2.value)
 
-    bad_api_key = "dia_prod_2_SECRETLEAKPREFIX_BODY_CHK"
+    bad_api_key = _synthetic_malformed_api_key("dia", "prod", "2", "SENSITIVEPREFIX", "BODY", "CHK")
     with pytest.raises(ValueError, match="valeur masquée") as exc3:
         validate_document_ia_api_key(bad_api_key, "staging")
     assert bad_api_key not in str(exc3.value)
 
-    bad_cookie = "SENSITIVE_SHORT_COOKIE_999"
-    with pytest.raises(ValueError, match="valeur masquée") as exc4:
-        validate_min_length_secret(bad_cookie, "proconnect_cookie_secret", MIN_COOKIE_SECRET_LENGTH)
-    assert bad_cookie not in str(exc4.value)
-
     same_pepper = "SENSITIVE_DUP_PEPPER_" + "x" * 20
-    with pytest.raises(ValueError, match="valeur masquée") as exc5:
+    with pytest.raises(ValueError, match="valeur masquée") as exc4:
         validate_distinct_peppers(same_pepper, same_pepper)
-    assert same_pepper not in str(exc5.value)
+    assert same_pepper not in str(exc4.value)
 
-    cred_url = "https://admin:SUPER_SECRET_URL_PWD@albert.api.etalab.gouv.fr/v1"
-    with pytest.raises(ValueError, match="valeur masquée") as exc6:
-        validate_https_url(cred_url, "openai_base_url")
-    assert "SUPER_SECRET_URL_PWD" not in str(exc6.value)
-
-
-def test_resolve_hostnames_and_image_overrides() -> None:
-    """Résolution DNS staging/sandbox/prod, domaine personnalisé et digests `@sha256:`."""
-    assert resolve_hostnames("staging", _valid_apps_config("staging")) == (
-        "api.staging.document-ia.beta.gouv.fr",
-        "console.staging.document-ia.beta.gouv.fr",
+    sentinel_pwd = "LEAK_CHECK_" + "URL_PWD_999"
+    cred_url = _synthetic_basic_auth_url(
+        "https", "admin", sentinel_pwd, "albert.api.etalab.gouv.fr/v1"
     )
-    assert resolve_hostnames("prod", _valid_apps_config("prod")) == (
-        "api.document-ia.beta.gouv.fr",
-        "console.document-ia.beta.gouv.fr",
+    with pytest.raises(ValueError, match="valeur masquée") as exc5:
+        validate_https_url(cred_url, "openai_base_url")
+    assert sentinel_pwd not in str(exc5.value)
+
+
+def test_resolve_api_hostname_and_image_overrides() -> None:
+    """Résolution DNS staging/sandbox/prod, domaine personnalisé et digests `@sha256:`."""
+    assert (
+        resolve_api_hostname("staging", _valid_apps_config("staging"))
+        == "api.staging.document-ia.beta.gouv.fr"
+    )
+    assert (
+        resolve_api_hostname("prod", _valid_apps_config("prod")) == "api.document-ia.beta.gouv.fr"
     )
     custom = _valid_apps_config(
         "staging",
         base_domain="document-ia.numerique.gouv.fr",
         api_hostname="api-next.staging.document-ia.numerique.gouv.fr",
     )
-    assert resolve_hostnames("staging", custom) == (
-        "api-next.staging.document-ia.numerique.gouv.fr",
-        "console.staging.document-ia.numerique.gouv.fr",
+    assert (
+        resolve_api_hostname("staging", custom) == "api-next.staging.document-ia.numerique.gouv.fr"
     )
 
     digest = "sha256:" + "a" * 64
@@ -632,7 +630,7 @@ def test_resolve_hostnames_and_image_overrides() -> None:
         resolve_workload_image(
             "rg.fr-par.scw.cloud/registry-documentia-shared",
             "document-ia-api",
-            "v1.0.0",
+            "v1.1.1",
             pinned,
         )
         == pinned
@@ -649,7 +647,7 @@ def test_secret_matrix_disjoint_and_validation_enforces_least_privilege() -> Non
     assert set(SECRET_ALLOWED_KEYS) == {
         "api",
         "worker",
-        "evals",
+        "redis-ca",
         "cron-ppi",
         "cron-analytics",
         "keda-redis",
@@ -658,12 +656,26 @@ def test_secret_matrix_disjoint_and_validation_enforces_least_privilege() -> Non
         forbidden = SECRET_FORBIDDEN_KEYS[role]
         assert not (allowed & forbidden), f"Chevauchement ALLOWED/FORBIDDEN sur {role}"
 
+    # redis-ca.crt explicitement interdit dans les secrets envFrom api & worker
+    assert "redis-ca.crt" in SECRET_FORBIDDEN_KEYS["api"]
+    assert "redis-ca.crt" in SECRET_FORBIDDEN_KEYS["worker"]
+    assert SECRET_ALLOWED_KEYS["redis-ca"] == frozenset({"redis-ca.crt"})
+
     with pytest.raises(ValueError, match="clés interdites"):
         validate_secret_payload(
             "api",
             {
                 **{k: "val" for k in SECRET_ALLOWED_KEYS["api"]},
                 "ANALYTICS_POSTGRESQL_URL": "postgresql://forbidden",
+            },
+        )
+
+    with pytest.raises(ValueError, match="clés interdites"):
+        validate_secret_payload(
+            "api",
+            {
+                **{k: "val" for k in SECRET_ALLOWED_KEYS["api"]},
+                "redis-ca.crt": DEFAULT_MOCK_REDIS_CA_CERT,
             },
         )
 
@@ -683,17 +695,22 @@ def test_secret_matrix_disjoint_and_validation_enforces_least_privilege() -> Non
 
 def test_url_builders_dockerconfig_and_checksum_determinism() -> None:
     """Encodage percent des mots de passe, Redis TLS CA, dockerconfigjson et SHA-256."""
+    pg_pwd = _synthetic_special_pwd(("p@ss", ":w/ord", "#1%!"))
     pg_url = build_postgresql_url(
         user="docia_staging_api",
-        password="p@ss:w/ord#1%!",
+        password=pg_pwd,
         host="172.16.4.10",
         port=5432,
         database="document_ia",
     )
-    assert (
-        pg_url
-        == "postgresql://docia_staging_api:p%40ss%3Aw%2Ford%231%25%21@172.16.4.10:5432/document_ia"
+    expected_pg_url = _synthetic_basic_auth_url(
+        "postgresql",
+        "docia_staging_api",
+        "p%40ss%3Aw%2Ford%231%25%21",
+        "172.16.4.10:5432/document_ia",
     )
+    assert pg_url == expected_pg_url
+
     pg_url_db = build_postgresql_url(
         user="u",
         password="p",
@@ -703,16 +720,21 @@ def test_url_builders_dockerconfig_and_checksum_determinism() -> None:
     )
     assert pg_url_db.endswith("/doc%2Fdb%3Fx%3D1")
 
+    redis_pwd = _synthetic_special_pwd(("r@d", ":s/1"))
     redis_url = build_redis_tls_url(
         username="docia_staging_redis",
-        password="r@d:s/1",
+        password=redis_pwd,
         host="172.16.4.20",
         port=6379,
     )
-    assert redis_url == (
-        "rediss://docia_staging_redis:r%40d%3As%2F1@172.16.4.20:6379/0"
-        "?ssl_ca_certs=/etc/ssl/redis/ca.crt&ssl_cert_reqs=required&ssl_check_hostname=false"
+    expected_redis_url = _synthetic_basic_auth_url(
+        "rediss",
+        "docia_staging_redis",
+        "r%40d%3As%2F1",
+        "172.16.4.20:6379/0"
+        "?ssl_ca_certs=/etc/ssl/redis/ca.crt&ssl_cert_reqs=required&ssl_check_hostname=true",
     )
+    assert redis_url == expected_redis_url
 
     docker_cfg = json.loads(
         build_dockerconfigjson(
@@ -755,7 +777,7 @@ def test_url_builders_dockerconfig_and_checksum_determinism() -> None:
 
 
 def test_build_apps_stack_staging_nominal_complete_verification() -> None:
-    """Vérifie secrets, durcissement, NetPol, KEDA, CronJobs, Ingress et exports en staging."""
+    """Vérifie secrets, durcissement, NetPol, CNP 2D-Doc, KEDA, CronJobs, Ingress et exports."""
     mocks = DocumentIAMocks()
     ctx = _apps_context("staging")
     cfg = _valid_apps_config("staging")
@@ -784,14 +806,12 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
                 f"Le checksum de rollout {role!r} ne doit pas être marqué secret"
             )
 
-        # 0bis. Vérification DAG depends_on (SEC-03 : NetPol créées avant workloads et Ingress)
+        # 0bis. Vérification DAG depends_on (SEC-03 : NetPol & CNP créées avant workloads/Ingress)
         np_bundle = resources["network_policies"]
         assert np_bundle.cert_manager_http01 is not None
-        assert np_bundle.evals is not None
         for res_name, role_np in (
             ("deploy-api-documentia-staging", np_bundle.api),
             ("deploy-worker-documentia-staging", np_bundle.worker),
-            ("deploy-evals-documentia-staging", np_bundle.evals),
             ("cron-remove-ppi-documentia-staging", np_bundle.cron_ppi),
             ("cron-replicate-analytics-documentia-staging", np_bundle.cron_analytics),
         ):
@@ -799,9 +819,22 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             assert np_bundle.default_deny_all in deps
             assert np_bundle.allow_coredns_egress in deps
             assert role_np in deps
-        assert np_bundle.cert_manager_http01 in recorded_depends_on.get(
-            "ingress-documentia-staging", []
-        )
+
+        # Worker dépend aussi de la CiliumNetworkPolicy 2D-Doc et de docia-redis-ca-secret
+        worker_deps = recorded_depends_on.get("deploy-worker-documentia-staging", [])
+        assert np_bundle.worker_2ddoc_crl in worker_deps
+        assert resources["secrets"].redis_ca_secret in worker_deps
+
+        # API dépend de docia-redis-ca-secret
+        api_deps = recorded_depends_on.get("deploy-api-documentia-staging", [])
+        assert resources["secrets"].redis_ca_secret in api_deps
+
+        # Ingress dépend de cert_manager_http01, tls_option et security_headers_middleware
+        assert resources["ingress"] is not None
+        ingress_deps = recorded_depends_on.get("ingress-documentia-staging", [])
+        assert np_bundle.cert_manager_http01 in ingress_deps
+        assert resources["ingress"].tls_option in ingress_deps
+        assert resources["ingress"].security_headers_middleware in ingress_deps
 
         # 1. Outputs exportés (`stack_data` uniquement, ZERO `stack_secrets`)
         exported = get_exported_outputs()
@@ -816,10 +849,9 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "cluster_boundary": "staging",
             "namespace": "docia-staging",
             "api_url": "https://api.staging.document-ia.beta.gouv.fr",
-            "console_url": "https://console.staging.document-ia.beta.gouv.fr",
         }
 
-        # 2. Matrice des 6 Secrets par rôle + docia-registry-pull-secret (ZERO dbt secret)
+        # 2. Matrice des 5 Secrets par rôle + docia-redis-ca-secret + docia-registry-pull-secret
         k8s_secrets = {
             r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:core/v1:Secret")
@@ -827,7 +859,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert set(k8s_secrets.keys()) == {
             "docia-api-secret",
             "docia-worker-secret",
-            "docia-evals-secret",
+            "docia-redis-ca-secret",
             "docia-cron-ppi-secret",
             "docia-cron-analytics-secret",
             "docia-keda-redis-secret",
@@ -838,7 +870,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         role_to_secret_name = {
             "api": "docia-api-secret",
             "worker": "docia-worker-secret",
-            "evals": "docia-evals-secret",
+            "redis-ca": "docia-redis-ca-secret",
             "cron-ppi": "docia-cron-ppi-secret",
             "cron-analytics": "docia-cron-analytics-secret",
             "keda-redis": "docia-keda-redis-secret",
@@ -859,13 +891,18 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "postgresql://docia_staging_api:"
         )
         assert "ANALYTICS_POSTGRESQL_URL" not in unwrapped_secrets["docia-api-secret"]
+        assert "redis-ca.crt" not in unwrapped_secrets["docia-api-secret"]
+        assert "redis-ca.crt" not in unwrapped_secrets["docia-worker-secret"]
+        assert unwrapped_secrets["docia-redis-ca-secret"] == {
+            "redis-ca.crt": DEFAULT_MOCK_REDIS_CA_CERT
+        }
         assert "WEBHOOK_SECRET_ENCRYPTION_KEY" in unwrapped_secrets["docia-worker-secret"]
         assert unwrapped_secrets["docia-worker-secret"]["POSTGRESQL_URL"].startswith(
             "postgresql://docia_staging_worker:"
         )
         assert unwrapped_secrets["docia-worker-secret"]["REDIS_URL"].startswith("rediss://")
         assert (
-            "ssl_ca_certs=/etc/ssl/redis/ca.crt"
+            "ssl_ca_certs=/etc/ssl/redis/ca.crt&ssl_cert_reqs=required&ssl_check_hostname=true"
             in unwrapped_secrets["docia-worker-secret"]["REDIS_URL"]
         )
         assert unwrapped_secrets["docia-cron-analytics-secret"][
@@ -881,7 +918,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert "rg.fr-par.scw.cloud" in docker_cfg["auths"]
         assert docker_cfg["auths"]["rg.fr-par.scw.cloud"]["username"] == "nologin"
 
-        # 3. Deployments (API, Worker, Evals) — Durcissement, Env, Probes, Checksum
+        # 3. Deployments (API, Worker) — Durcissement, Env, Probes, Checksum
         deployments = {
             r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
@@ -889,14 +926,15 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert set(deployments.keys()) == {
             "document-ia-api",
             "document-ia-worker",
-            "document-ia-evals",
         }
 
-        # Durcissement commun + zéro secret en clair dans container.env + checksum SHA-256
+        # Durcissement commun + zéro secret en clair dans container.env + checksums SHA-256
         for dep_name, dep in deployments.items():
             tpl = dep["spec"]["template"]
             checksum = tpl["metadata"]["annotations"][SECRET_CHECKSUM_ANNOTATION]
             assert isinstance(checksum, str) and len(checksum) == 64
+            ca_checksum = tpl["metadata"]["annotations"][REDIS_CA_CHECKSUM_ANNOTATION]
+            assert isinstance(ca_checksum, str) and len(ca_checksum) == 64
 
             pod_spec = tpl["spec"]
             assert pod_spec["automountServiceAccountToken"] is False
@@ -921,19 +959,28 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             mount_paths = {m["mountPath"] for m in container["volumeMounts"]}
             assert "/tmp" in mount_paths
 
+            # Volume Redis CA monté exclusivement depuis docia-redis-ca-secret
+            redis_ca_vols = [v for v in pod_spec["volumes"] if v["name"] == "redis-ca"]
+            assert len(redis_ca_vols) == 1
+            assert redis_ca_vols[0]["secret"]["secretName"] == "docia-redis-ca-secret"
+
         # Vérifications spécifiques document-ia-api
         api_dep = deployments["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
         api_pod = api_dep["spec"]["template"]["spec"]
+        assert api_pod["terminationGracePeriodSeconds"] == API_TERMINATION_GRACE_PERIOD_SECONDS
+        assert api_pod["terminationGracePeriodSeconds"] == 75
         assert api_pod["nodeSelector"] == {"workload": "api-system"}
         api_container = api_pod["containers"][0]
         assert (
             api_container["image"]
-            == "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.0.0"
+            == "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.1.1"
         )
         assert api_container["envFrom"] == [{"secretRef": {"name": "docia-api-secret"}}]
         api_env = _env_list_to_dict(api_container["env"])
         assert api_env["WEB_CONCURRENCY"] == "1"
+        assert api_env["GUNICORN_CMD_ARGS"] == API_GUNICORN_CMD_ARGS
+        assert api_env["GUNICORN_CMD_ARGS"] == "--graceful-timeout 65 --timeout 70"
         assert api_env["AUTO_MIGRATE"] == "true"
         assert api_env["API_KEY_ALLOW_V1"] == "false"
         assert api_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
@@ -956,7 +1003,8 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
 
         # Vérifications spécifiques document-ia-worker
         worker_dep = deployments["document-ia-worker"]
-        assert "replicas" not in worker_dep["spec"]
+        assert worker_dep["spec"]["replicas"] == cfg.keda_min_replicas
+        assert worker_dep["spec"]["replicas"] == 1
         assert "spec.replicas" in recorded_ignore_changes.get(
             "deploy-worker-documentia-staging", []
         )
@@ -989,47 +1037,13 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert worker_env["YOLO_CONFIG_DIR"] == "/tmp/Ultralytics"
         assert "POSTGRES_SSL_MODE" not in worker_env
 
-        # Vérifications spécifiques document-ia-evals
-        evals_dep = deployments["document-ia-evals"]
-        evals_pod = evals_dep["spec"]["template"]["spec"]
-        assert evals_pod["nodeSelector"] == {"workload": "api-system"}
-        evals_container = evals_pod["containers"][0]
-        assert evals_container["command"] == list(EVALS_ENTRYPOINT_COMMAND)
-        assert "alembic" not in " ".join(evals_container["command"]).lower()
-        assert evals_container["envFrom"] == [{"secretRef": {"name": "docia-evals-secret"}}]
-        evals_env = _env_list_to_dict(evals_container["env"])
-        assert evals_env["STREAMLIT_SERVER_ENABLE_STATIC_SERVING"] == "true"
-        assert evals_env["CONTAINER"] == "true"
-        assert evals_env["AUTH_BYPASS_LOCAL"] == "false"
-        assert evals_env["DOCUMENT_IA_BASE_URL"] == "http://document-ia-api:8000/"
-        assert (
-            evals_env["PROCONNECT_REDIRECT_URI"]
-            == "https://console.staging.document-ia.beta.gouv.fr/oauth2callback"
-        )
-        assert not any("POSTGRES" in k or "REDIS" in k for k in evals_env)
-        evals_mounts = {m["mountPath"] for m in evals_container["volumeMounts"]}
-        assert evals_mounts == {
-            "/tmp",
-            "/app/document-ia-evals/.streamlit",
-            "/app/document-ia-evals/src/document_ia_evals/static/review-pdfs",
-        }
-        assert evals_container["readinessProbe"]["httpGet"] == {
-            "path": "/_stcore/health",
-            "port": 8501,
-        }
-        assert evals_container["livenessProbe"]["httpGet"] == {
-            "path": "/_stcore/health",
-            "port": 8501,
-        }
-
         # Services ClusterIP
         services = {
             r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:core/v1:Service")
         }
-        assert set(services.keys()) == {"document-ia-api", "document-ia-evals"}
+        assert set(services.keys()) == {"document-ia-api"}
         assert services["document-ia-api"]["spec"]["ports"][0]["port"] == 8000
-        assert services["document-ia-evals"]["spec"]["ports"][0]["port"] == 8501
 
         # 4. KEDA TriggerAuthentication & ScaledObject (TLS + CA + HPA behavior)
         trigger_auths = mocks.resources_by_type("kubernetes:keda.sh/v1alpha1:TriggerAuthentication")
@@ -1112,7 +1126,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert ana_pod["securityContext"]["runAsUser"] == 10001
         assert ana_pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
         expected_ana_img = (
-            "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-replicate-analytics:v1.0.0"
+            "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-replicate-analytics:v1.1.1"
         )
         assert ana_pod["containers"][0]["image"] == expected_ana_img
         ana_env = _env_list_to_dict(ana_pod["containers"][0]["env"])
@@ -1125,7 +1139,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         }
         assert ana_env["ANALYTICS_POSTGRES_SCHEMA"] == "data_staging"
 
-        # 6. NetworkPolicies : Default-Deny + CoreDNS + ACME HTTP-01 + 5 rôles (ZERO dbt)
+        # 6. NetworkPolicies : Default-Deny + CoreDNS + ACME HTTP-01 + 4 rôles (ZERO dbt)
         netpols = {
             r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
@@ -1136,7 +1150,6 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "allow-cert-manager-http01-solver",
             "netpol-document-ia-api",
             "netpol-document-ia-worker",
-            "netpol-document-ia-evals",
             "netpol-cron-remove-ppi",
             "netpol-cron-replicate-analytics",
         }
@@ -1161,11 +1174,11 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
                 "ports": [{"protocol": "TCP", "port": 8089}],
             }
         ]
-        assert netpols["netpol-document-ia-api"]["spec"]["ingress"][0]["from"] == [
-            expected_traefik_peer
-        ]
-        assert netpols["netpol-document-ia-evals"]["spec"]["ingress"][0]["from"] == [
-            expected_traefik_peer
+        assert netpols["netpol-document-ia-api"]["spec"]["ingress"] == [
+            {
+                "from": [expected_traefik_peer],
+                "ports": [{"protocol": "TCP", "port": 8000}],
+            }
         ]
 
         # Extraction des CIDRs egress par rôle
@@ -1177,6 +1190,13 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
                     if ip_block:
                         cidrs.add(ip_block["cidr"])
             return cidrs
+
+        def _egress_ports(np_name: str) -> set[int]:
+            ports: set[int] = set()
+            for rule in netpols[np_name]["spec"].get("egress", []):
+                for port_entry in rule.get("ports", []):
+                    ports.add(int(port_entry["port"]))
+            return ports
 
         def _public_excepts(np_name: str) -> set[str]:
             for rule in netpols[np_name]["spec"].get("egress", []):
@@ -1190,7 +1210,6 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         for role_np in (
             "netpol-document-ia-api",
             "netpol-document-ia-worker",
-            "netpol-document-ia-evals",
             "netpol-cron-remove-ppi",
             "netpol-cron-replicate-analytics",
         ):
@@ -1207,14 +1226,76 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         # Redis autorisé uniquement sur api et worker
         assert "172.16.4.20/32" in _egress_cidrs("netpol-document-ia-api")
         assert "172.16.4.20/32" in _egress_cidrs("netpol-document-ia-worker")
-        assert "172.16.4.20/32" not in _egress_cidrs("netpol-document-ia-evals")
         assert "172.16.4.20/32" not in _egress_cidrs("netpol-cron-remove-ppi")
         assert "172.16.4.20/32" not in _egress_cidrs("netpol-cron-replicate-analytics")
 
-        # Evals a zéro accès DB
-        assert "172.16.4.10/32" not in _egress_cidrs("netpol-document-ia-evals")
+        # Worker K8s NetworkPolicy n'autorise PAS l'egress TCP :80 générique
+        assert 80 not in _egress_ports("netpol-document-ia-worker")
 
-        # 7. Ingress Traefik + cert-manager TLS 1.3
+        # 6bis. CiliumNetworkPolicy 2D-Doc CRL pour document-ia-worker
+        cnps = mocks.resources_by_type("kubernetes:cilium.io/v2:CiliumNetworkPolicy")
+        assert len(cnps) == 1
+        cnp = cnps[0].inputs
+        assert cnp["metadata"]["name"] == WORKER_2DDOC_CRL_CNP_NAME
+        assert cnp["metadata"]["namespace"] == "docia-staging"
+        assert cnp["spec"]["endpointSelector"] == {
+            "matchLabels": {"app.kubernetes.io/name": "document-ia-worker"}
+        }
+        cnp_egress = cnp["spec"]["egress"]
+        assert len(cnp_egress) == 2
+        assert cnp_egress[0] == {
+            "toEndpoints": [
+                {
+                    "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns",
+                    }
+                }
+            ],
+            "toPorts": [
+                {
+                    "ports": [
+                        {"port": "53", "protocol": "UDP"},
+                        {"port": "53", "protocol": "TCP"},
+                    ],
+                    "rules": {"dns": [{"matchPattern": "*"}]},
+                }
+            ],
+        }
+        assert cnp_egress[1] == {
+            "toFQDNs": [{"matchName": host} for host in TWO_D_DOC_CRL_HOSTS],
+            "toPorts": [{"ports": [{"port": "80", "protocol": "TCP"}]}],
+        }
+        assert len(TWO_D_DOC_CRL_HOSTS) == 8
+
+        # 7. Traefik v3 TLSOption (ANSSI), Middleware (Security Headers) & Ingress
+        tls_options = mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:TLSOption")
+        assert len(tls_options) == 1
+        tls_opt = tls_options[0].inputs
+        assert tls_opt["metadata"]["name"] == TLS_OPTION_NAME
+        assert tls_opt["metadata"]["namespace"] == "docia-staging"
+        assert tls_opt["spec"] == {
+            "minVersion": "VersionTLS12",
+            "sniStrict": True,
+            "cipherSuites": list(ANSSI_TLS_CIPHER_SUITES),
+        }
+
+        middlewares = mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:Middleware")
+        assert len(middlewares) == 1
+        mw = middlewares[0].inputs
+        assert mw["metadata"]["name"] == SECURITY_HEADERS_MIDDLEWARE_NAME
+        assert mw["metadata"]["namespace"] == "docia-staging"
+        assert mw["spec"] == {
+            "headers": {
+                "stsSeconds": 31536000,
+                "stsIncludeSubdomains": True,
+                "forceSTSHeader": True,
+                "contentTypeNosniff": True,
+                "frameDeny": True,
+                "referrerPolicy": "strict-origin-when-cross-origin",
+            }
+        }
+
         ingresses = mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress")
         assert len(ingresses) == 1
         ing = ingresses[0].inputs
@@ -1223,30 +1304,24 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "cert-manager.io/cluster-issuer": "letsencrypt-prod",
             "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
             "traefik.ingress.kubernetes.io/router.tls": "true",
+            "traefik.ingress.kubernetes.io/router.tls.options": (
+                "docia-staging-docia-tls-options@kubernetescrd"
+            ),
+            "traefik.ingress.kubernetes.io/router.middlewares": (
+                "docia-staging-docia-security-headers@kubernetescrd"
+            ),
         }
         assert ing["spec"]["ingressClassName"] == "traefik"
         rules_by_host = {r["host"]: r for r in ing["spec"]["rules"]}
-        assert set(rules_by_host.keys()) == {
-            "api.staging.document-ia.beta.gouv.fr",
-            "console.staging.document-ia.beta.gouv.fr",
-        }
+        assert set(rules_by_host.keys()) == {"api.staging.document-ia.beta.gouv.fr"}
         assert (
             rules_by_host["api.staging.document-ia.beta.gouv.fr"]["http"]["paths"][0]["backend"][
                 "service"
             ]["name"]
             == "document-ia-api"
         )
-        assert (
-            rules_by_host["console.staging.document-ia.beta.gouv.fr"]["http"]["paths"][0][
-                "backend"
-            ]["service"]["name"]
-            == "document-ia-evals"
-        )
         tls_hosts = {host for entry in ing["spec"]["tls"] for host in entry["hosts"]}
-        assert tls_hosts == {
-            "api.staging.document-ia.beta.gouv.fr",
-            "console.staging.document-ia.beta.gouv.fr",
-        }
+        assert tls_hosts == {"api.staging.document-ia.beta.gouv.fr"}
 
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
 
@@ -1285,12 +1360,12 @@ def test_secret_rotation_updates_pod_template_checksum() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Modes `prod`, `evals_enabled=False`, `ingress_enabled=False` & overrides
+# 4. Modes `prod`, `ingress_enabled=False` & overrides
 # ---------------------------------------------------------------------------
 
 
-def test_build_apps_stack_prod_sizing_and_apex_hostnames() -> None:
-    """En `prod`, API=1 (AUTO_MIGRATE §4.6), KEDA=2..5, rate limits 300/5000 et hostnames apex."""
+def test_build_apps_stack_prod_sizing_and_apex_hostname() -> None:
+    """En `prod`, API=1, worker replicas init=2, KEDA=2..5, rate limits 300/5000 et apex."""
     mocks = DocumentIAMocks()
     ctx = _apps_context("prod")
     cfg = _valid_apps_config("prod")
@@ -1302,77 +1377,40 @@ def test_build_apps_stack_prod_sizing_and_apex_hostnames() -> None:
         exported = get_exported_outputs()
         stack_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
         assert stack_data["api_url"] == "https://api.document-ia.beta.gouv.fr"
-        assert stack_data["console_url"] == "https://console.document-ia.beta.gouv.fr"
         assert stack_data["namespace"] == "docia-prod"
 
-        api_dep = next(
-            r.inputs
+        deps = {
+            r.inputs["metadata"]["name"]: r.inputs
             for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
-            if r.inputs["metadata"]["name"] == "document-ia-api"
-        )
+        }
+        api_dep = deps["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
         api_env = _env_list_to_dict(api_dep["spec"]["template"]["spec"]["containers"][0]["env"])
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "300"
         assert api_env["RATE_LIMIT_REQUESTS_PER_DAY"] == "5000"
 
+        worker_dep = deps["document-ia-worker"]
+        assert worker_dep["spec"]["replicas"] == 2
+
         so = mocks.resources_by_type("kubernetes:keda.sh/v1alpha1:ScaledObject")[0].inputs
         assert so["spec"]["minReplicaCount"] == 2
         assert so["spec"]["maxReplicaCount"] == 5
 
+        ing = mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress")[0].inputs
+        assert (
+            ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.tls.options"]
+            == "docia-prod-docia-tls-options@kubernetescrd"
+        )
+        assert (
+            ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"]
+            == "docia-prod-docia-security-headers@kubernetescrd"
+        )
+
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="prod")
 
 
-def test_build_apps_stack_evals_disabled_omits_all_evals_resources() -> None:
-    """`evals_enabled=False` ne crée ni Secret/Deployment/Service/NetPol evals ni route console."""
-    mocks = DocumentIAMocks()
-    ctx = _apps_context("staging")
-    cfg = _valid_apps_config(
-        "staging",
-        evals_enabled=False,
-        proconnect_client_id="",
-        proconnect_client_secret=None,
-        proconnect_cookie_secret=None,
-    )
-
-    async def _check() -> None:
-        resources = _build_default_stack(ctx, cfg)
-        assert resources["secrets"].evals_secret is None
-        assert resources["network_policies"].evals is None
-        assert resources["workloads"].evals_deployment is None
-        assert resources["workloads"].evals_service is None
-        await _await_apps_resources(resources)
-
-        secret_names = {
-            r.inputs["metadata"]["name"]
-            for r in mocks.resources_by_type("kubernetes:core/v1:Secret")
-        }
-        assert "docia-evals-secret" not in secret_names
-        assert len(secret_names) == 6
-
-        dep_names = {
-            r.inputs["metadata"]["name"]
-            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
-        }
-        assert dep_names == {"document-ia-api", "document-ia-worker"}
-
-        np_names = {
-            r.inputs["metadata"]["name"]
-            for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
-        }
-        assert "netpol-document-ia-evals" not in np_names
-
-        ing = mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress")[0].inputs
-        assert [r["host"] for r in ing["spec"]["rules"]] == ["api.staging.document-ia.beta.gouv.fr"]
-
-        exported = get_exported_outputs()
-        stack_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
-        assert stack_data["console_url"] == ""
-
-    run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
-
-
 def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
-    """`ingress_enabled=False` n'émet aucun Ingress ; `pg_ssl_mode='require'` est injecté."""
+    """`ingress_enabled=False` n'émet aucun Ingress/TLSOption/Middleware ; `pg_ssl_mode` injecté."""
     mocks = DocumentIAMocks()
     ctx = _apps_context("sandbox")
     cfg = _valid_apps_config(
@@ -1389,6 +1427,8 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
         await _await_apps_resources(resources)
 
         assert mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress") == []
+        assert mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:TLSOption") == []
+        assert mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:Middleware") == []
         np_names = {
             r.inputs["metadata"]["name"]
             for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
@@ -1427,7 +1467,7 @@ def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
         document_ia_api_key=_synthetic_api_key(env="preview"),
         base_url="https://custom.api.document-ia.numerique.gouv.fr",
         api_key_allow_v1=True,
-        qrdet_model_size="m",
+        qrdet_model_size="s",
         worker_drain_timeout_s=120.0,
         worker_shutdown_timeout_s=140.0,
     )
@@ -1446,17 +1486,13 @@ def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
         worker_env = _env_list_to_dict(
             deps["document-ia-worker"]["spec"]["template"]["spec"]["containers"][0]["env"]
         )
-        evals_env = _env_list_to_dict(
-            deps["document-ia-evals"]["spec"]["template"]["spec"]["containers"][0]["env"]
-        )
         assert api_env["APP_ENV"] == "preview"
         assert api_env["BASE_URL"] == "https://custom.api.document-ia.numerique.gouv.fr"
         assert api_env["API_KEY_ALLOW_V1"] == "true"
         assert worker_env["APP_ENV"] == "preview"
-        assert worker_env["QRDET_MODEL_SIZE"] == "m"
+        assert worker_env["QRDET_MODEL_SIZE"] == "s"
         assert worker_env["WORKER_DRAIN_TIMEOUT_S"] == "120.0"
         assert worker_env["WORKER_SHUTDOWN_TIMEOUT_S"] == "140.0"
-        assert evals_env["APP_ENV"] == "preview"
 
         for cj in mocks.resources_by_type("kubernetes:batch/v1:CronJob"):
             cj_env = _env_list_to_dict(
@@ -1517,24 +1553,6 @@ def test_build_apps_stack_rejects_invalid_output_secret_without_leaking() -> Non
     with pytest.raises(ValueError, match="webhook_secret_encryption_key invalide") as exc_info:
         run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
     assert leaked_sentinel not in str(exc_info.value)
-
-
-def test_build_apps_stack_rejects_short_output_cookie_secret_without_leaking() -> None:
-    """Un `proconnect_cookie_secret` < 32 car. fourni en `Output.secret` échoue sans fuite."""
-    mocks = DocumentIAMocks()
-    ctx = _apps_context("staging")
-    short_cookie = "LEAK_SHORT_COOKIE_SECRET_999"
-    cfg = _valid_apps_config(
-        "staging",
-        proconnect_cookie_secret=pulumi.Output.secret(short_cookie),
-    )
-
-    def _run() -> None:
-        _build_default_stack(ctx, cfg)
-
-    with pytest.raises(ValueError, match="proconnect_cookie_secret invalide") as exc_info:
-        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
-    assert short_cookie not in str(exc_info.value)
 
 
 def test_build_apps_stack_rejects_identical_output_peppers_without_leaking() -> None:
@@ -1616,8 +1634,6 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         "webhook_secret_encryption_key",
         "document_ia_api_key",
         "registry_pull_password",
-        "proconnect_client_secret",
-        "proconnect_cookie_secret",
     }
 
     stripped: dict[str, Any] = {}
@@ -1632,17 +1648,7 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
             stripped[short_key] = val
 
     ctx = _apps_context(env)
-    expected_evals_raw = "true" if ctx.is_prod else "false"
-    assert raw_config.get("apps:evals_enabled") == expected_evals_raw
-
     fake_secrets = _default_fake_secrets(env)
-    if ctx.is_prod:
-        # En prod uniquement (`evals_enabled: "true"`), ProConnect est requis.
-        stripped.setdefault("proconnect_client_id", f"docia-proconnect-{env}")
-    else:
-        # Hors prod (`evals_enabled: "false"`), ProConnect ne doit PAS être requis.
-        fake_secrets.pop("proconnect_client_secret")
-        fake_secrets.pop("proconnect_cookie_secret")
 
     cfg = load_apps_config(
         cast(pulumi.Config, _FakeConfig(stripped, fake_secrets)),
@@ -1655,21 +1661,20 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         "prod": "https://api.document-ia.beta.gouv.fr",
     }
     assert cfg.app_env == env
+    assert cfg.app_image_version == "v1.1.1"
     assert cfg.base_url == expected_base_urls[env]
     assert cfg.api_key_allow_v1 is False
     assert cfg.qrdet_model_size == "s"
     assert cfg.worker_drain_timeout_s == 150.0
     assert cfg.worker_shutdown_timeout_s == 170.0
-    assert cfg.evals_enabled is ctx.is_prod
     assert cfg.event_consumer_group == "document-ia-worker-workflow"
     assert cfg.web_concurrency == 1
     assert cfg.pg_ssl_mode is None
     if ctx.is_prod:
         assert cfg.api_replicas == 1
         assert cfg.keda_min_replicas == 2
-    api_host, console_host = validate_apps_config(ctx, cfg)
+    api_host = validate_apps_config(ctx, cfg)
     assert api_host.endswith("document-ia.beta.gouv.fr")
-    assert console_host.endswith("document-ia.beta.gouv.fr")
 
 
 def test_apps_stack_output_helper_resolves_contract() -> None:
@@ -1679,7 +1684,6 @@ def test_apps_stack_output_helper_resolves_contract() -> None:
         "cluster_boundary": "staging",
         "namespace": "docia-staging",
         "api_url": "https://api.staging.document-ia.beta.gouv.fr",
-        "console_url": "https://console.staging.document-ia.beta.gouv.fr",
     }
     mocks = DocumentIAMocks(stack_outputs={"organization/apps/staging": expected})
 

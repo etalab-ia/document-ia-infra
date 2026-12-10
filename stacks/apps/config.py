@@ -15,18 +15,11 @@ from infra_lib import InfraContext
 
 DEFAULT_BASE_ENV = "shared"
 DEFAULT_POSTGRES_ANALYTICS_ENV = "shared"
-DEFAULT_APP_IMAGE_VERSION = "v1.0.0"
+DEFAULT_APP_IMAGE_VERSION = "v1.1.1"
 DEFAULT_BASE_DOMAIN = "document-ia.beta.gouv.fr"
 DEFAULT_EVENT_CONSUMER_GROUP = "document-ia-worker-workflow"
 DEFAULT_REGISTRY_PULL_USERNAME = "nologin"
 DEFAULT_OPENAI_BASE_URL = "https://albert.api.etalab.gouv.fr/v1"
-DEFAULT_PROCONNECT_METADATA_URL_NON_PROD = (
-    "https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"
-)
-DEFAULT_PROCONNECT_METADATA_URL_PROD = (
-    "https://auth.agentconnect.gouv.fr/api/v2/.well-known/openid-configuration"
-)
-DEFAULT_PROCONNECT_SCOPES = "openid email profile"
 
 DEFAULT_API_REPLICAS_NON_PROD = 1
 DEFAULT_API_REPLICAS_PROD = 1
@@ -53,7 +46,6 @@ DEFAULT_PPI_BATCH_SIZE = 1000
 DEFAULT_ANALYTICS_EVENT_BATCH_SIZE = 2000
 
 MIN_PEPPER_LENGTH = 32
-MIN_COOKIE_SECRET_LENGTH = 32
 MIN_KEDA_POLLING_INTERVAL = 5
 MIN_PPI_RETENTION_DAYS = 1
 MAX_PPI_RETENTION_DAYS = 7
@@ -62,10 +54,15 @@ FERNET_KEY_RAW_BYTES = 32
 
 # "disable" est intentionnellement exclu : laisser None pour la négociation TLS par défaut
 # d'asyncpg, ou choisir un mode SSL explicite ci-dessous.
-ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset(
-    {"allow", "prefer", "require", "verify-ca", "verify-full"}
-)
-ALLOWED_QRDET_MODEL_SIZES: frozenset[str] = frozenset({"n", "s", "m", "l"})
+# "verify-ca" et "verify-full" sont rejetés en fail-closed tant que la vérification CA PG
+# n'est pas implémentée côté `document-ia` (`DatabaseSettings.get_ssl_context()` renvoie None
+# silencieusement) et que la CA RDB n'est pas exportée/montée depuis `stacks/data`.
+ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset({"allow", "prefer", "require"})
+_UNSUPPORTED_PG_SSL_MODES: frozenset[str] = frozenset({"verify-ca", "verify-full"})
+
+# `document-ia` ne bundle que `qrdet-s.pt` et lève `ModelArtifactIntegrityError` au démarrage
+# pour toute autre taille de modèle.
+ALLOWED_QRDET_MODEL_SIZES: frozenset[str] = frozenset({"s"})
 
 _DISALLOWED_PEPPER_VALUES: frozenset[str] = frozenset(
     {"default_pepper_hash_value", "default_pepper_chk_value"}
@@ -101,8 +98,6 @@ class AppsStackConfig:
     webhook_secret_encryption_key: str | pulumi.Output[str] = field(repr=False)
     document_ia_api_key: str | pulumi.Output[str] = field(repr=False)
     registry_pull_password: str | pulumi.Output[str] = field(repr=False)
-    proconnect_client_secret: str | pulumi.Output[str] | None = field(default=None, repr=False)
-    proconnect_cookie_secret: str | pulumi.Output[str] | None = field(default=None, repr=False)
 
     # Références stacks amont & identifiant APP_ENV applicatif
     app_env: str = ""
@@ -116,17 +111,14 @@ class AppsStackConfig:
     registry_pull_username: str = DEFAULT_REGISTRY_PULL_USERNAME
     api_image: str | None = None
     worker_image: str | None = None
-    evals_image: str | None = None
     remove_ppi_image: str | None = None
     replicate_analytics_image: str | None = None
 
-    # DNS, URL publique API, Ingress & Console evals
+    # DNS, URL publique API & Ingress
     base_domain: str = DEFAULT_BASE_DOMAIN
     api_hostname: str | None = None
     base_url: str | None = None
-    console_hostname: str | None = None
     ingress_enabled: bool = True
-    evals_enabled: bool = True
 
     # Redis Streams & PostgreSQL SSL
     event_consumer_group: str = DEFAULT_EVENT_CONSUMER_GROUP
@@ -151,11 +143,6 @@ class AppsStackConfig:
     keda_max_replicas: int = DEFAULT_KEDA_MAX_REPLICAS_NON_PROD
     keda_lag_count: int = DEFAULT_KEDA_LAG_COUNT
     keda_polling_interval: int = DEFAULT_KEDA_POLLING_INTERVAL
-
-    # ProConnect OIDC (non sensibles, requis lorsque evals_enabled=True)
-    proconnect_client_id: str = ""
-    proconnect_metadata_url: str = DEFAULT_PROCONNECT_METADATA_URL_NON_PROD
-    proconnect_scopes: str = DEFAULT_PROCONNECT_SCOPES
 
     # CronJobs RGPD / Analytics
     ppi_retention_days: int = DEFAULT_PPI_RETENTION_DAYS
@@ -218,9 +205,6 @@ def load_apps_config(
 
     raw_ingress_enabled = config.get_bool("ingress_enabled")
     ingress_enabled = True if raw_ingress_enabled is None else raw_ingress_enabled
-
-    raw_evals_enabled = config.get_bool("evals_enabled")
-    evals_enabled = is_prod if raw_evals_enabled is None else raw_evals_enabled
 
     raw_consumer_group = config.get("event_consumer_group")
     event_consumer_group = (
@@ -303,19 +287,6 @@ def load_apps_config(
         DEFAULT_KEDA_POLLING_INTERVAL if raw_keda_poll is None else raw_keda_poll
     )
 
-    default_pc_meta = (
-        DEFAULT_PROCONNECT_METADATA_URL_PROD
-        if is_prod
-        else DEFAULT_PROCONNECT_METADATA_URL_NON_PROD
-    )
-    raw_pc_meta = config.get("proconnect_metadata_url")
-    proconnect_metadata_url = default_pc_meta if raw_pc_meta is None else raw_pc_meta.strip()
-
-    raw_pc_scopes = config.get("proconnect_scopes")
-    proconnect_scopes = (
-        DEFAULT_PROCONNECT_SCOPES if raw_pc_scopes is None else raw_pc_scopes.strip()
-    )
-
     raw_ppi_ret = config.get_int("ppi_retention_days")
     ppi_retention_days = DEFAULT_PPI_RETENTION_DAYS if raw_ppi_ret is None else raw_ppi_ret
 
@@ -335,20 +306,6 @@ def load_apps_config(
     document_ia_api_key = config.require_secret("document_ia_api_key")
     registry_pull_password = config.require_secret("registry_pull_password")
 
-    if evals_enabled:
-        proconnect_client_id = config.require("proconnect_client_id").strip()
-        proconnect_client_secret: str | pulumi.Output[str] | None = config.require_secret(
-            "proconnect_client_secret"
-        )
-        proconnect_cookie_secret: str | pulumi.Output[str] | None = config.require_secret(
-            "proconnect_cookie_secret"
-        )
-    else:
-        raw_pc_client_id = config.get("proconnect_client_id")
-        proconnect_client_id = "" if raw_pc_client_id is None else raw_pc_client_id.strip()
-        proconnect_client_secret = config.get_secret("proconnect_client_secret")
-        proconnect_cookie_secret = config.get_secret("proconnect_cookie_secret")
-
     return AppsStackConfig(
         openai_api_key=openai_api_key,
         api_key_pepper_hash=api_key_pepper_hash,
@@ -356,8 +313,6 @@ def load_apps_config(
         webhook_secret_encryption_key=webhook_secret_encryption_key,
         document_ia_api_key=document_ia_api_key,
         registry_pull_password=registry_pull_password,
-        proconnect_client_secret=proconnect_client_secret,
-        proconnect_cookie_secret=proconnect_cookie_secret,
         app_env=app_env,
         base_env=base_env,
         network_env=network_env,
@@ -367,15 +322,12 @@ def load_apps_config(
         registry_pull_username=registry_pull_username,
         api_image=_get_optional_stripped(config, "api_image"),
         worker_image=_get_optional_stripped(config, "worker_image"),
-        evals_image=_get_optional_stripped(config, "evals_image"),
         remove_ppi_image=_get_optional_stripped(config, "remove_ppi_image"),
         replicate_analytics_image=_get_optional_stripped(config, "replicate_analytics_image"),
         base_domain=base_domain,
         api_hostname=_get_optional_stripped(config, "api_hostname"),
         base_url=_get_optional_stripped(config, "base_url"),
-        console_hostname=_get_optional_stripped(config, "console_hostname"),
         ingress_enabled=ingress_enabled,
-        evals_enabled=evals_enabled,
         event_consumer_group=event_consumer_group,
         pg_ssl_mode=pg_ssl_mode,
         api_replicas=api_replicas,
@@ -394,9 +346,6 @@ def load_apps_config(
         keda_max_replicas=keda_max_replicas,
         keda_lag_count=keda_lag_count,
         keda_polling_interval=keda_polling_interval,
-        proconnect_client_id=proconnect_client_id,
-        proconnect_metadata_url=proconnect_metadata_url,
-        proconnect_scopes=proconnect_scopes,
         ppi_retention_days=ppi_retention_days,
         ppi_batch_size=ppi_batch_size,
         analytics_event_batch_size=analytics_event_batch_size,
@@ -410,17 +359,6 @@ def validate_non_empty_secret(value: object, field_name: str) -> str:
             f"{field_name} invalide : valeur secrète non vide requise (valeur masquée)."
         )
     return value.strip()
-
-
-def validate_min_length_secret(value: object, field_name: str, min_length: int) -> str:
-    """Valide qu'un secret respecte une longueur minimale sans jamais l'exposer."""
-    stripped = validate_non_empty_secret(value, field_name)
-    if len(stripped) < min_length:
-        raise ValueError(
-            f"{field_name} invalide : longueur minimale de {min_length} caractères "
-            "requise (valeur masquée)."
-        )
-    return stripped
 
 
 def validate_pepper_secret(value: object, field_name: str) -> str:
@@ -620,12 +558,12 @@ def _validate_app_image_version(version: str) -> str:
     if cleaned.lower() == "latest":
         raise ValueError(
             "app_image_version invalide : le tag mutable 'latest' est strictement interdit "
-            "(utilisez un tag versionné explicite, ex. 'v1.0.0')."
+            "(utilisez un tag versionné explicite, ex. 'v1.1.1')."
         )
     if not _OCI_TAG_RE.fullmatch(cleaned):
         raise ValueError(
             f"app_image_version invalide : {version!r} "
-            "(attendu : tag OCI valide sans espaces ni '/', ex. 'v1.0.0')."
+            "(attendu : tag OCI valide sans espaces ni '/', ex. 'v1.1.1')."
         )
     return cleaned
 
@@ -676,24 +614,17 @@ def _validate_image_override(image: str, field_name: str) -> str:
     return cleaned
 
 
-def resolve_hostnames(env: str, cfg: AppsStackConfig) -> tuple[str, str]:
-    """Résout `(api_hostname, console_hostname)` selon `env`, `base_domain` et overrides."""
+def resolve_api_hostname(env: str, cfg: AppsStackConfig) -> str:
+    """Résout `api_hostname` selon `env`, `base_domain` et override éventuel."""
     base_domain = _validate_fqdn(cfg.base_domain, "base_domain")
     is_prod = env.strip().lower() == "prod"
     default_api = f"api.{base_domain}" if is_prod else f"api.{env}.{base_domain}"
-    default_console = f"console.{base_domain}" if is_prod else f"console.{env}.{base_domain}"
 
-    api_host = (
+    return (
         _validate_fqdn(cfg.api_hostname, "api_hostname")
         if cfg.api_hostname is not None
         else _validate_fqdn(default_api, "api_hostname")
     )
-    console_host = (
-        _validate_fqdn(cfg.console_hostname, "console_hostname")
-        if cfg.console_hostname is not None
-        else _validate_fqdn(default_console, "console_hostname")
-    )
-    return api_host, console_host
 
 
 def resolve_workload_image(
@@ -712,10 +643,10 @@ def resolve_workload_image(
     return f"{clean_registry}/{image_name}:{clean_version}"
 
 
-def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, str]:
+def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
     """Valide les garde-fous plan-time fail-closed de `stacks/apps`.
 
-    Retourne `(api_hostname, console_hostname)` normalisés.
+    Retourne `api_hostname` normalisé.
     """
     if ctx.env == "shared":
         raise ValueError(
@@ -754,7 +685,6 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     # Booleans stricts
     for bool_field, bool_val in (
         ("ingress_enabled", cfg.ingress_enabled),
-        ("evals_enabled", cfg.evals_enabled),
         ("api_key_allow_v1", cfg.api_key_allow_v1),
     ):
         if not isinstance(bool_val, bool):
@@ -765,7 +695,6 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     for img_field, img_val in (
         ("api_image", cfg.api_image),
         ("worker_image", cfg.worker_image),
-        ("evals_image", cfg.evals_image),
         ("remove_ppi_image", cfg.remove_ppi_image),
         ("replicate_analytics_image", cfg.replicate_analytics_image),
     ):
@@ -783,12 +712,8 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             "(chaîne non vide sans espaces ni ':')."
         )
 
-    # DNS, URL publique API & Hostnames
-    api_hostname, console_hostname = resolve_hostnames(ctx.env, cfg)
-    if cfg.evals_enabled and api_hostname == console_hostname:
-        raise ValueError(
-            f"api_hostname et console_hostname doivent être distincts ({api_hostname!r})."
-        )
+    # DNS, URL publique API & Hostname
+    api_hostname = resolve_api_hostname(ctx.env, cfg)
     if cfg.base_url is not None:
         validate_https_url(cfg.base_url, "base_url")
 
@@ -801,11 +726,20 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             "(attendu : identifiant alphanumérique [A-Za-z0-9._-])."
         )
 
-    if cfg.pg_ssl_mode is not None and cfg.pg_ssl_mode not in ALLOWED_PG_SSL_MODES:
-        raise ValueError(
-            f"pg_ssl_mode invalide : {cfg.pg_ssl_mode!r} "
-            f"(attendu parmi {sorted(ALLOWED_PG_SSL_MODES)} ou None)."
-        )
+    if cfg.pg_ssl_mode is not None:
+        if cfg.pg_ssl_mode in _UNSUPPORTED_PG_SSL_MODES:
+            raise ValueError(
+                f"pg_ssl_mode non supporté : {cfg.pg_ssl_mode!r} — "
+                "`verify-ca` et `verify-full` ne sont pas encore supportés par `document-ia` "
+                "(`DatabaseSettings.get_ssl_context()` renvoie None silencieusement et la CA "
+                "RDB n'est pas encore exportée/montée depuis `stacks/data`). "
+                f"Utilisez un mode parmi {sorted(ALLOWED_PG_SSL_MODES)} ou None."
+            )
+        if cfg.pg_ssl_mode not in ALLOWED_PG_SSL_MODES:
+            raise ValueError(
+                f"pg_ssl_mode invalide : {cfg.pg_ssl_mode!r} "
+                f"(attendu parmi {sorted(ALLOWED_PG_SSL_MODES)} ou None)."
+            )
 
     # Sizing API (1 réplica autorisé en prod tant que AUTO_MIGRATE=true sans advisory lock, §4.6)
     if not _is_strict_int(cfg.api_replicas) or cfg.api_replicas < 1:
@@ -846,7 +780,8 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
     ):
         raise ValueError(
             f"qrdet_model_size invalide : {cfg.qrdet_model_size!r} "
-            f"(attendu parmi {sorted(ALLOWED_QRDET_MODEL_SIZES)})."
+            f"(attendu parmi {sorted(ALLOWED_QRDET_MODEL_SIZES)} ; "
+            "`document-ia` ne bundle que `qrdet-s.pt`)."
         )
     if (
         not _is_strict_number(cfg.worker_drain_timeout_s)
@@ -912,30 +847,6 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
             "(attendu entier >= 1)."
         )
 
-    # ProConnect OIDC (requis uniquement lorsque evals_enabled=True)
-    if cfg.evals_enabled:
-        if not isinstance(cfg.proconnect_client_id, str) or not cfg.proconnect_client_id.strip():
-            raise ValueError(
-                "proconnect_client_id est requis (non vide) lorsque evals_enabled=True."
-            )
-        validate_https_url(cfg.proconnect_metadata_url, "proconnect_metadata_url")
-        if (
-            not isinstance(cfg.proconnect_scopes, str)
-            or "openid" not in cfg.proconnect_scopes.split()
-        ):
-            raise ValueError(
-                f"proconnect_scopes invalide : {cfg.proconnect_scopes!r} "
-                "(doit inclure le scope 'openid')."
-            )
-        if cfg.proconnect_client_secret is None:
-            raise ValueError(
-                "proconnect_client_secret est requis lorsque evals_enabled=True (valeur masquée)."
-            )
-        if cfg.proconnect_cookie_secret is None:
-            raise ValueError(
-                "proconnect_cookie_secret est requis lorsque evals_enabled=True (valeur masquée)."
-            )
-
     # Validation synchrone des secrets déjà matérialisés en `str` (les `pulumi.Output[str]`
     # sont validés via `.apply(...)` dans `build_apps_stack` pendant preview/up).
     if isinstance(cfg.openai_api_key, str):
@@ -956,14 +867,5 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> tuple[str, 
         validate_document_ia_api_key(cfg.document_ia_api_key, effective_app_env)
     if isinstance(cfg.registry_pull_password, str):
         validate_non_empty_secret(cfg.registry_pull_password, "registry_pull_password")
-    if cfg.evals_enabled:
-        if isinstance(cfg.proconnect_client_secret, str):
-            validate_non_empty_secret(cfg.proconnect_client_secret, "proconnect_client_secret")
-        if isinstance(cfg.proconnect_cookie_secret, str):
-            validate_min_length_secret(
-                cfg.proconnect_cookie_secret,
-                "proconnect_cookie_secret",
-                MIN_COOKIE_SECRET_LENGTH,
-            )
 
-    return api_hostname, console_hostname
+    return api_hostname
