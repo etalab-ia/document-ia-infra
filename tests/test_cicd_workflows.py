@@ -147,7 +147,9 @@ def test_no_expression_interpolation_in_run_blocks(yaml_path: Path) -> None:
 def test_setup_pulumi_env_action_is_non_root_and_sha256_verified() -> None:
     """L'action composite setup-pulumi-env n'utilise jamais sudo et vérifie les SHA-256."""
     raw = SETUP_ACTION_PATH.read_text(encoding="utf-8")
-    assert "sudo" not in raw, "setup-pulumi-env/action.yml ne doit jamais invoquer sudo"
+    assert not re.search(r"(?m)^\s*[^#]*\bsudo\b", raw), (
+        "setup-pulumi-env/action.yml ne doit jamais invoquer sudo"
+    )
     assert "f964ca7f939b6a991ed69708f8635b873bcebdef5b0e4d01f7fcf50a87d89642" in raw
     assert "ccae8d0b4701a8e32f0808b72372c5b8a27fd3a87e268b27bed1b3d02ab9cdf7" in raw
     assert "sha256sum -c -" in raw
@@ -213,7 +215,7 @@ def test_reusable_deploy_env_dag_and_runners() -> None:
 
 
 def test_reusable_deploy_shared_dag_and_runners() -> None:
-    """Vérifie le DAG shared (analytics || observability) et docia-arc-staging par défaut."""
+    """Vérifie le DAG shared pré-prod (analytics || observability -> postgres-analytics)."""
     data = _load_yaml(WORKFLOWS_DIR / "_reusable-deploy-shared.yml")
     triggers = _workflow_triggers(data)
     inputs = triggers["workflow_call"]["inputs"]
@@ -226,7 +228,6 @@ def test_reusable_deploy_shared_dag_and_runners() -> None:
         "analytics",
         "observability",
         "postgres-analytics",
-        "dbt",
     }
     assert "needs" not in jobs["base"]
     assert jobs["base"]["runs-on"] == "ubuntu-latest"
@@ -236,12 +237,10 @@ def test_reusable_deploy_shared_dag_and_runners() -> None:
     assert jobs["observability"]["runs-on"] == "ubuntu-latest"
     assert jobs["postgres-analytics"]["needs"] == ["base", "analytics"]
     assert jobs["postgres-analytics"]["runs-on"] == "${{ inputs.arc_runner }}"
-    assert jobs["dbt"]["needs"] == ["base", "postgres-analytics"]
-    assert jobs["dbt"]["runs-on"] == "ubuntu-latest"
 
 
 def test_caller_workflows_wiring_and_anti_toctou() -> None:
-    """Vérifie le câblage staging, sandbox et prod ainsi que l'anti-TOCTOU verified_sha (SEC-01)."""
+    """Vérifie le câblage staging, sandbox et prod (y compris deploy-dbt) et SEC-01."""
     staging = _load_yaml(WORKFLOWS_DIR / "deploy-staging.yml")
     assert _workflow_triggers(staging)["push"]["branches"] == ["develop"]
     staging_job = staging["jobs"]["deploy-staging"]
@@ -260,6 +259,12 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     )
     assert sbx_verify["outputs"] == {"verified_sha": "${{ steps.verify.outputs.verified_sha }}"}
     assert sbx_verify["steps"][0]["with"]["ref"] == "refs/tags/${{ github.event.release.tag_name }}"
+    sbx_verify_run = sbx_verify["steps"][1]["run"]
+    assert (
+        'git show "refs/remotes/origin/sandbox:scripts/verify_release_tag.sh" '
+        '| bash -s -- sandbox "${RELEASE_TAG}"'
+    ) in sbx_verify_run
+    assert "bash scripts/verify_release_tag.sh" not in sbx_verify_run
     assert sandbox["jobs"]["deploy-sandbox"]["needs"] == ["verify-release-tag"]
     assert sandbox["jobs"]["deploy-sandbox"]["with"]["pulumi_env"] == "sandbox"
     assert sandbox["jobs"]["deploy-sandbox"]["with"]["arc_runner"] == "docia-arc-sandbox"
@@ -279,6 +284,12 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     assert (
         prod_verify["steps"][0]["with"]["ref"] == "refs/tags/${{ github.event.release.tag_name }}"
     )
+    prod_verify_run = prod_verify["steps"][1]["run"]
+    assert (
+        'git show "refs/remotes/origin/main:scripts/verify_release_tag.sh" '
+        '| bash -s -- prod "${RELEASE_TAG}"'
+    ) in prod_verify_run
+    assert "bash scripts/verify_release_tag.sh" not in prod_verify_run
 
     assert prod["jobs"]["deploy-shared"]["needs"] == ["verify-release-tag"]
     assert (
@@ -298,6 +309,25 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     assert (
         prod["jobs"]["deploy-prod"]["with"]["checkout_ref"]
         == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+
+    deploy_dbt = prod["jobs"]["deploy-dbt"]
+    assert deploy_dbt["needs"] == ["verify-release-tag", "deploy-shared", "deploy-prod"]
+    assert deploy_dbt["runs-on"] == "ubuntu-latest"
+    assert deploy_dbt["timeout-minutes"] == 30
+    assert deploy_dbt["environment"] == "production"
+    assert deploy_dbt["permissions"] == {"contents": "read"}
+    assert (
+        deploy_dbt["steps"][0]["with"]["ref"]
+        == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+    assert deploy_dbt["steps"][0]["with"]["persist-credentials"] is False
+    assert deploy_dbt["steps"][1]["uses"] == "./.github/actions/setup-pulumi-env"
+    assert deploy_dbt["steps"][2]["env"]["STACK_NAME"] == "dbt"
+    assert deploy_dbt["steps"][2]["env"]["PULUMI_ENV"] == "shared"
+    assert (
+        deploy_dbt["steps"][2]["run"]
+        == 'bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"'
     )
 
 
@@ -404,7 +434,15 @@ def test_verify_release_tag_annotated_tag_and_github_output(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     "tag",
-    ["v01.0.0", "v1.0.0-sandbox", "v1.0.0-rc1", "1.0.0", "v1.0", "v1.0.0;id"],
+    [
+        "v01.0.0",
+        "v1.0.0-sandbox",
+        "v1.0.0-rc1",
+        "1.0.0",
+        "v1.0",
+        "v1.0.0;id",
+        "v1.0.0\n::notice::injected",
+    ],
 )
 def test_verify_release_tag_prod_invalid_syntax(tmp_path: Path, tag: str) -> None:
     repo = _init_test_git_repo(tmp_path)
@@ -413,6 +451,7 @@ def test_verify_release_tag_prod_invalid_syntax(tmp_path: Path, tag: str) -> Non
     result = _run_verify_tag(repo, "prod", tag)
     assert result.returncode != 0
     assert "::error::" in result.stderr
+    assert len(result.stderr.strip().splitlines()) == 1
 
 
 def test_verify_release_tag_prod_rejects_divergent_branch(tmp_path: Path) -> None:
@@ -500,11 +539,15 @@ def _run_ci_deploy(
     )
 
 
-def _prepare_isolated_deploy_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _prepare_isolated_deploy_workspace(
+    tmp_path: Path,
+    stacks: tuple[str, ...] = ("network", "postgres_main", "postgres_analytics"),
+) -> tuple[Path, Path, Path]:
     """Copie scripts + infra.env dans un workspace isolé (sans .env.local) avec stubs bin."""
     ws = tmp_path / "repo"
     (ws / "scripts").mkdir(parents=True)
-    (ws / "stacks" / "network").mkdir(parents=True)
+    for stack_name in stacks:
+        (ws / "stacks" / stack_name).mkdir(parents=True)
     (ws / ".venv" / "bin").mkdir(parents=True)
     shutil.copy2(CI_DEPLOY_SCRIPT, ws / "scripts" / "ci_pulumi_deploy.sh")
     shutil.copy2(REPO_ROOT / "scripts" / "load_env.sh", ws / "scripts" / "load_env.sh")
@@ -636,5 +679,165 @@ def test_ci_pulumi_deploy_masks_backend_in_github_actions_and_cleans_up(tmp_path
     assert "::add-mask::docia-internal-state-bucket-xyz" in result.stdout
     assert "::add-mask::s3://docia-internal-state-bucket-xyz?" in result.stdout
     assert "stacks/network" in summary_file.read_text(encoding="utf-8")
+    assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
+    assert not (fake_xdg / "document-ia-infra-ciuser").exists()
+
+
+@pytest.mark.parametrize(
+    ("stack", "env_name", "expected_main", "expected_analytics"),
+    [
+        ("postgres_main", "staging", "1", ""),
+        ("postgres_analytics", "shared", "", "1"),
+        ("network", "staging", "", ""),
+    ],
+)
+def test_ci_pulumi_deploy_sets_direct_connect_env_for_postgres_stacks(
+    tmp_path: Path,
+    stack: str,
+    env_name: str,
+    expected_main: str,
+    expected_analytics: str,
+) -> None:
+    """Exporte MAIN_DB_DIRECT_CONNECT / ANALYTICS_DIRECT_CONNECT uniquement pour les stacks DB."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+
+    env_capture_file = tmp_path / "pulumi_env_capture.txt"
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "version" ]; then echo "v3.280.0"; exit 0; fi\n'
+        f'printf "MAIN=%s\\nANALYTICS=%s\\n" "${{MAIN_DB_DIRECT_CONNECT:-}}" '
+        f'"${{ANALYTICS_DIRECT_CONNECT:-}}" > "{env_capture_file}"\n'
+        "exit 0\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        [stack, env_name],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    captured = env_capture_file.read_text(encoding="utf-8").splitlines()
+    assert captured == [
+        f"MAIN={expected_main}",
+        f"ANALYTICS={expected_analytics}",
+    ]
+
+
+def test_ci_pulumi_deploy_passes_expected_pulumi_arguments(tmp_path: Path) -> None:
+    """Vérifie les arguments exacts passés à pulumi (stack select puis up non-interactif durci)."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+
+    args_log_file = tmp_path / "pulumi_args.log"
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "version" ]; then echo "v3.280.0"; exit 0; fi\n'
+        f'printf "%s\\n" "$*" >> "{args_log_file}"\n'
+        "exit 0\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    expected_stack_dir = ws / "stacks" / "network"
+    invocations = args_log_file.read_text(encoding="utf-8").splitlines()
+    assert invocations == [
+        f"-C {expected_stack_dir} stack select staging",
+        (
+            f"-C {expected_stack_dir} up --stack staging --yes --non-interactive "
+            "--diff --suppress-outputs --color=never"
+        ),
+    ]
+
+
+def test_ci_pulumi_deploy_fails_closed_when_passphrase_missing(tmp_path: Path) -> None:
+    """Échoue fail-closed si PULUMI_STATE_BUCKET est présent sans PULUMI_CONFIG_PASSPHRASE."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode != 0
+    assert "::error::PULUMI_CONFIG_PASSPHRASE_FILE" in result.stderr
     assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
     assert not (fake_xdg / "document-ia-infra-ciuser").exists()

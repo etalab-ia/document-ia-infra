@@ -33,8 +33,9 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          # Anonymous git fetch works after persist-credentials: false because this repository is public.
           git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-          bash scripts/verify_release_tag.sh prod "${RELEASE_TAG}"
+          git show "refs/remotes/origin/main:scripts/verify_release_tag.sh" | bash -s -- prod "${RELEASE_TAG}"
 
   deploy-shared:
     name: Deploy Shared Stacks
@@ -58,3 +59,30 @@ jobs:
       github_environment: production
       arc_runner: docia-arc-prod
       checkout_ref: ${{ needs.verify-release-tag.outputs.verified_sha }}
+
+  deploy-dbt:
+    name: Deploy dbt (shared)
+    needs: [verify-release-tag, deploy-shared, deploy-prod]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify-release-tag.outputs.verified_sha }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack dbt
+        env:
+          STACK_NAME: dbt
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"

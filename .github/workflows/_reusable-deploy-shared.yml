@@ -128,30 +128,3 @@ jobs:
           SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
           SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
         run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
-
-  dbt:
-    name: Deploy dbt (shared)
-    needs: [base, postgres-analytics]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: ${{ inputs.github_environment }}
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.checkout_ref }}
-          persist-credentials: false
-
-      - name: Setup Pulumi Environment
-        uses: ./.github/actions/setup-pulumi-env
-
-      - name: Deploy stack dbt
-        env:
-          STACK_NAME: dbt
-          PULUMI_ENV: shared
-          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
-          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
-          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
-        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"

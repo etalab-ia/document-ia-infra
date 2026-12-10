@@ -10,7 +10,7 @@
 #   - Credentials Scaleway requis (SCW_ACCESS_KEY, SCW_SECRET_KEY, SCW_DEFAULT_PROJECT_ID)
 #   - Chargement du backend S3 et de la passphrase via scripts/load_env.sh (fail-closed)
 #   - Masquage GitHub Actions (::add-mask::) de PULUMI_STATE_BUCKET et PULUMI_BACKEND_URL
-#   - Nettoyage garanti de DOCIA_INFRA_RUNTIME_DIR via trap EXIT
+#   - Nettoyage garanti de DOCIA_INFRA_RUNTIME_DIR via trap EXIT / INT / TERM
 #   - Connexion directe VPC activée pour postgres_main et postgres_analytics (runners ARC)
 # =============================================================================
 set -euo pipefail
@@ -60,10 +60,13 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # shellcheck source=scripts/load_env.sh
 source "${PROJECT_ROOT}/scripts/load_env.sh"
 
+# Le secret Scaleway /pulumi/config ne doit contenir que PULUMI_STATE_BUCKET et PULUMI_CONFIG_PASSPHRASE.
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   if [ -n "${PULUMI_STATE_BUCKET:-}" ]; then
     printf '::add-mask::%s\n' "${PULUMI_STATE_BUCKET}"
