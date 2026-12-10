@@ -23,12 +23,14 @@ class NetworkStackOutput(TypedDict):
     lb_reserved_ip_id: str
     lb_public_ip: str
     cockpit_loki_url: str
+    cockpit_metrics_url: str
 
 
 class NetworkStackSecrets(TypedDict):
     """Contrat d'outputs sensibles exportés par `stacks/network` sous `stack_secrets`."""
 
     cockpit_loki_token: str
+    cockpit_metrics_token: str
 
 
 def get_network_stack_output(boundary: str) -> pulumi.Output[NetworkStackOutput]:

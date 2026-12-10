@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import stat
@@ -10,6 +11,7 @@ from typing import Any, cast
 import pulumi
 import pytest
 import yaml
+from pulumi.runtime.rpc import is_rpc_secret, unwrap_rpc_secret
 
 from cluster import (
     ClusterStackOutput,
@@ -28,7 +30,7 @@ from cluster.__main__ import (
     validate_cluster_config,
 )
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
-from network import NetworkStackOutput
+from network import NetworkStackOutput, NetworkStackSecrets
 from pulumi_mocks import (
     DocumentIAMocks,
     get_exported_outputs,
@@ -74,6 +76,14 @@ def _mock_network_output(
         "lb_reserved_ip_id": lb_reserved_ip_id or f"{zone}/{_LB_IP_UUID}",
         "lb_public_ip": lb_public_ip,
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
+    }
+
+
+def _mock_network_secrets(env: str = "staging") -> NetworkStackSecrets:
+    return {
+        "cockpit_loki_token": f"mock-cockpit-token-loki-push-documentia-{env}",
+        "cockpit_metrics_token": f"mock-cockpit-token-metrics-push-documentia-{env}",
     }
 
 
@@ -116,6 +126,12 @@ async def _await_cluster_resources(resources: ClusterStackResources) -> None:
     if resources["cluster_issuer_staging"] is not None:
         await resolve_output(resources["cluster_issuer_staging"].id)
     await resolve_output(resources["keda_release"].id)
+    if resources["monitoring_namespace"] is not None:
+        await resolve_output(resources["monitoring_namespace"].id)
+    if resources["cockpit_metrics_secret"] is not None:
+        await resolve_output(resources["cockpit_metrics_secret"].id)
+    if resources["k8s_monitoring_release"] is not None:
+        await resolve_output(resources["k8s_monitoring_release"].id)
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +437,13 @@ def test_build_cluster_stack_staging_nominal() -> None:
 
         pulumi.runtime.register_stack_transformation(_capture_options)
 
-        resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
+        net_sec = _mock_network_secrets("staging")
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
 
         # Vérification protect=False en staging sur toutes les ressources protégées en prod
         assert resources["kapsule_cluster"]._protect is False
@@ -525,16 +547,17 @@ def test_build_cluster_stack_staging_nominal() -> None:
             {"key": "workload", "value": "worker", "effect": "NoSchedule"}
         ]
 
-        # 3. Namespace applicatif
+        # 3. Namespaces applicatif + monitoring
         ns_resources = mocks.resources_by_type("kubernetes:core/v1:Namespace")
-        assert len(ns_resources) == 1
-        ns_meta = ns_resources[0].inputs["metadata"]
-        assert ns_meta["name"] == "docia-staging"
-        assert ns_meta["labels"] == ctx.k8s_labels("namespace")
+        assert len(ns_resources) == 2
+        ns_by_name = {ns.inputs["metadata"]["name"]: ns.inputs["metadata"] for ns in ns_resources}
+        assert set(ns_by_name) == {"docia-staging", "monitoring"}
+        assert ns_by_name["docia-staging"]["labels"] == ctx.k8s_labels("namespace")
+        assert ns_by_name["monitoring"]["labels"] == ctx.k8s_labels("monitoring")
 
-        # 4. Helm Releases (Traefik, cert-manager, KEDA)
+        # 4. Helm Releases (Traefik, cert-manager, KEDA, k8s-monitoring)
         releases = mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
-        assert len(releases) == 3
+        assert len(releases) == 4
         releases_by_chart = {r.inputs["chart"]: r.inputs for r in releases}
 
         traefik = releases_by_chart["traefik"]
@@ -648,10 +671,22 @@ def test_build_cluster_stack_prod_nominal_and_protect_enabled() -> None:
 
         pulumi.runtime.register_stack_transformation(_capture_options)
 
-        resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
+        net_sec = _mock_network_secrets("prod")
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
         await _await_cluster_resources(resources)
 
         # Vérification protect=True sur les ressources critiques et opérateurs plateforme en prod
+        assert resources["monitoring_namespace"] is not None
+        assert resources["monitoring_namespace"]._protect is True
+        assert resources["cockpit_metrics_secret"] is not None
+        assert resources["cockpit_metrics_secret"]._protect is False
+        assert resources["k8s_monitoring_release"] is not None
+        assert resources["k8s_monitoring_release"]._protect is True
         assert resources["kapsule_cluster"]._protect is True
         assert resources["api_system_pool"]._protect is True
         assert resources["workers_pool"]._protect is True
@@ -726,7 +761,12 @@ def test_build_cluster_stack_optional_staging_issuer_and_multi_namespaces() -> N
     net_out = _mock_network_output("staging")
 
     async def _check() -> None:
-        resources = build_cluster_stack(ctx, cfg, pulumi.Output.from_input(net_out))
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(_mock_network_secrets("staging")),
+        )
         assert resources["cluster_issuer_staging"] is not None
         assert resources["cluster_issuer_staging"]._protect is False
         await _await_cluster_resources(resources)
@@ -745,7 +785,7 @@ def test_build_cluster_stack_optional_staging_issuer_and_multi_namespaces() -> N
             r.inputs["metadata"]["name"]: r.inputs["metadata"]["labels"]
             for r in mocks.resources_by_type("kubernetes:core/v1:Namespace")
         }
-        assert set(namespaces.keys()) == {"docia-staging", "docia-sandbox"}
+        assert set(namespaces.keys()) == {"docia-staging", "docia-sandbox", "monitoring"}
         assert namespaces["docia-staging"]["docia.beta.gouv.fr/env"] == "staging"
         assert namespaces["docia-sandbox"]["docia.beta.gouv.fr/env"] == "sandbox"
 
@@ -783,6 +823,7 @@ def test_build_cluster_stack_rejects_invalid_upstream_network_output(
             ctx,
             cfg,
             pulumi.Output.from_input(cast(NetworkStackOutput, bad_net_out)),
+            network_secrets=pulumi.Output.from_input(_mock_network_secrets("staging")),
         )
         await _await_cluster_resources(resources)
         await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
@@ -1077,3 +1118,289 @@ def test_kubeconfig_script_rejects_symlinks_dirs_dash_names_and_cleans_up_on_err
         )
         assert res_bad_json.returncode != 0
         assert list(bad_json_out_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Collecte des métriques Kubernetes (`grafana/k8s-monitoring` -> Cockpit)
+# ---------------------------------------------------------------------------
+
+
+def test_build_cluster_stack_metrics_enabled_invariants_and_zero_secret_in_helm_values() -> None:
+    """Vérifie Secret K8s, absence de token en clair dans Helm values et scheduling api-system."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = load_cluster_config(cast(pulumi.Config, _FakeConfig({})), env="staging", is_prod=False)
+    net_out = _mock_network_output("staging")
+    net_sec = _mock_network_secrets("staging")
+
+    async def _check() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+
+        def _capture_options(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_options)
+
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
+        await _await_cluster_resources(resources)
+
+        assert resources["monitoring_namespace"] is not None
+        assert resources["cockpit_metrics_secret"] is not None
+        assert resources["k8s_monitoring_release"] is not None
+
+        # Dépendances explicites Namespace -> Secret -> Helm Release
+        assert recorded_depends_on.get("cockpit-metrics-secret-documentia-staging") == [
+            resources["monitoring_namespace"],
+        ]
+        assert recorded_depends_on.get("k8s-monitoring-documentia-staging") == [
+            resources["monitoring_namespace"],
+            resources["cockpit_metrics_secret"],
+        ]
+
+        # Secret K8s Opaque dans `monitoring` avec `bearerToken`
+        secrets = mocks.resources_by_type("kubernetes:core/v1:Secret")
+        assert len(secrets) == 1
+        sec = secrets[0].inputs
+        assert sec["metadata"]["name"] == "cockpit-metrics-push-secret"
+        assert sec["metadata"]["namespace"] == "monitoring"
+        assert sec["metadata"]["labels"] == ctx.k8s_labels("monitoring")
+        assert sec["type"] == "Opaque"
+        assert is_rpc_secret(sec["stringData"]) is True
+        assert unwrap_rpc_secret(sec["stringData"]) == {
+            "bearerToken": net_sec["cockpit_metrics_token"]
+        }
+
+        # Release Helm `k8s-monitoring`
+        releases = {
+            r.inputs["chart"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
+        }
+        assert "k8s-monitoring" in releases
+        km = releases["k8s-monitoring"]
+        assert km["name"] == "k8s-monitoring"
+        assert km["version"] == "4.6.2"
+        assert km["namespace"] == "monitoring"
+        assert km["createNamespace"] is False
+        assert km["atomic"] is True
+        assert km["cleanupOnFail"] is True
+        assert km["timeout"] == 600
+        assert km["repositoryOpts"]["repo"] == "https://grafana.github.io/helm-charts"
+
+        vals = km["values"]
+        assert vals["cluster"] == {"name": "docia-staging"}
+        assert vals["global"] == {"scrapeInterval": "60s"}
+
+        dest = vals["destinations"]["cockpitMetrics"]
+        assert dest["type"] == "prometheus"
+        assert dest["url"] == "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push"
+        assert dest["auth"] == {"type": "bearerToken", "bearerTokenKey": "bearerToken"}
+        assert dest["secret"] == {
+            "create": False,
+            "name": "cockpit-metrics-push-secret",
+            "namespace": "monitoring",
+        }
+        assert dest["extraLabels"] == {"env": "staging"}
+
+        # Schéma Helm v4.6.2 : empreinte minimale, 0 DaemonSet sur workers, scheduling api-system
+        cm = vals["clusterMetrics"]
+        assert cm == {
+            "enabled": True,
+            "collector": "alloy-metrics",
+        }
+        for forbidden_v3_key in (
+            "node-exporter",
+            "windows-exporter",
+            "opencost",
+            "kepler",
+            "kube-state-metrics",
+        ):
+            assert forbidden_v3_key not in cm
+        assert "alloy-metrics" not in vals
+        assert "podLogs" not in vals
+
+        assert vals["collectors"] == {
+            "alloy-metrics": {
+                "presets": ["clustered", "statefulset"],
+                "controller": {
+                    "nodeSelector": {"workload": "api-system"},
+                },
+            }
+        }
+        assert vals["telemetryServices"] == {
+            "kube-state-metrics": {
+                "deploy": True,
+                "nodeSelector": {"workload": "api-system"},
+            },
+            "node-exporter": {"deploy": False},
+            "windows-exporter": {"deploy": False},
+            "opencost": {"deploy": False},
+            "kepler": {"deploy": False},
+        }
+        assert vals["alloy-operator"] == {
+            "deploy": True,
+            "nodeSelector": {"workload": "api-system"},
+            "waitForAlloyRemoval": {
+                "nodeSelector": {
+                    "kubernetes.io/os": "linux",
+                    "workload": "api-system",
+                },
+            },
+        }
+        assert vals["hostMetrics"] == {"enabled": False}
+        assert vals["costMetrics"] == {"enabled": False}
+        assert vals["podLogsViaLoki"] == {"enabled": False}
+        assert vals["podLogsViaOpenTelemetry"] == {"enabled": False}
+        assert vals["podLogsViaKubernetesApi"] == {"enabled": False}
+        assert vals["podLogsObjects"] == {"enabled": False}
+        assert vals["clusterEvents"] == {"enabled": False}
+        assert vals["applicationObservability"] == {"enabled": False}
+        assert vals["autoInstrumentation"] == {"enabled": False}
+
+        # Zéro fuite de token en clair dans les Helm values
+        serialized_values = json.dumps(vals)
+        assert net_sec["cockpit_metrics_token"] not in serialized_values
+        assert net_sec["cockpit_loki_token"] not in serialized_values
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_build_cluster_stack_metrics_disabled_skips_monitoring_resources() -> None:
+    """Lorsque `metrics_enabled=False`, aucune ressource monitoring n'est provisionnée."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging", metrics_enabled=False)
+    net_out = _mock_network_output("staging")
+
+    async def _check() -> None:
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=None,
+        )
+        await _await_cluster_resources(resources)
+
+        assert resources["monitoring_namespace"] is None
+        assert resources["cockpit_metrics_secret"] is None
+        assert resources["k8s_monitoring_release"] is None
+
+        ns_names = {
+            ns.inputs["metadata"]["name"]
+            for ns in mocks.resources_by_type("kubernetes:core/v1:Namespace")
+        }
+        assert ns_names == {"docia-staging"}
+        assert mocks.resources_by_type("kubernetes:core/v1:Secret") == []
+        charts = {
+            r.inputs["chart"] for r in mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
+        }
+        assert charts == {"traefik", "cert-manager", "keda"}
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_build_cluster_stack_metrics_enabled_requires_network_secrets_fail_closed() -> None:
+    """`metrics_enabled=True` sans `network_secrets` échoue immédiatement (fail-closed)."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging", metrics_enabled=True)
+    net_out = _mock_network_output("staging")
+
+    def _check() -> None:
+        with pytest.raises(ValueError, match="network_secrets est requis"):
+            build_cluster_stack(
+                ctx,
+                cfg,
+                pulumi.Output.from_input(net_out),
+                network_secrets=None,
+            )
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+@pytest.mark.parametrize(
+    ("bad_url", "match"),
+    [
+        ("http://metrics.cockpit.fr-par.scw.cloud/api/v1/push", "HTTPS strict"),
+        ("https://user:pass@metrics.cockpit.fr-par.scw.cloud/api/v1/push", "identifiants"),
+        ("", "URL HTTPS Cockpit non vide"),
+        ("https://evil.example.com/api/v1/push", "anti-SSRF"),
+        ("https://metrics.cockpit.nl-ams.scw.cloud/api/v1/push", "anti-SSRF"),
+        ("https://metrics.cockpit.fr-par.scw.cloud:8443/api/v1/push", "port HTTPS standard"),
+        ("https://metrics.cockpit.fr-par.scw.cloud/api/v1/push?token=abc", "query string"),
+        ("https://metrics.cockpit.fr-par.scw.cloud/%2e%2e/secret", "Chemin invalide"),
+    ],
+)
+def test_build_cluster_stack_rejects_invalid_cockpit_metrics_url(
+    bad_url: str,
+    match: str,
+) -> None:
+    """Rejette toute URL `cockpit_metrics_url` non HTTPS, vide ou hors allowlist anti-SSRF."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging", metrics_enabled=True)
+    bad_net_out: dict[str, Any] = dict(_mock_network_output("staging"))
+    bad_net_out["cockpit_metrics_url"] = bad_url
+
+    async def _check() -> None:
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(cast(NetworkStackOutput, bad_net_out)),
+            network_secrets=pulumi.Output.from_input(_mock_network_secrets("staging")),
+        )
+        await _await_cluster_resources(resources)
+
+    with pytest.raises(ValueError, match=match):
+        run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_build_cluster_stack_rejects_empty_cockpit_metrics_token() -> None:
+    """Rejette un `cockpit_metrics_token` vide dans `NetworkStackSecrets` sans écho."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging", metrics_enabled=True)
+    bad_sec: NetworkStackSecrets = {
+        "cockpit_loki_token": "mock-loki-token",
+        "cockpit_metrics_token": "   ",
+    }
+
+    async def _check() -> None:
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_network_output("staging")),
+            network_secrets=pulumi.Output.from_input(bad_sec),
+        )
+        await _await_cluster_resources(resources)
+
+    with pytest.raises(ValueError, match="cockpit_metrics_token.*valeur masquée"):
+        run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"k8s_monitoring_chart_version": "latest"}, "Version Helm invalide.*k8s-monitoring"),
+        ({"k8s_monitoring_chart_version": ""}, "Version Helm invalide.*k8s-monitoring"),
+        ({"metrics_enabled": "yes"}, "metrics_enabled doit être un booléen"),
+    ],
+)
+def test_validate_cluster_config_rejects_invalid_metrics_config(
+    overrides: dict[str, Any],
+    match: str,
+) -> None:
+    """`validate_cluster_config` rejette une version Helm `k8s-monitoring` ou un flag invalide."""
+    ctx = _cluster_context("staging")
+    cfg = ClusterStackConfig(network_env="staging", **overrides)
+    with pytest.raises(ValueError, match=match):
+        validate_cluster_config(ctx, cfg)

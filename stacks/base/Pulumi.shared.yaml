@@ -5,4 +5,5 @@ config:
     sandbox: "172.16.8.0/22"
     prod: "172.16.12.0/22"
   base:cockpit_logs_retention_days: "30"
+  base:cockpit_metrics_retention_days: "30"
 encryptionsalt: v1:QoPq3fRmsu0=:v1:LpqM8HxZQ23FoFi6:bk+S+R5k4FrmzPHT2UixLqarS2nF0A==

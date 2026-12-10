@@ -130,6 +130,8 @@ sequenceDiagram
 | `cert_manager_chart_version` | `"v1.21.3"` | `"v1.21.3"` | `"v1.21.3"` |
 | `cert_manager_enable_staging_issuer` | `false` | `false` | `false` |
 | `keda_chart_version` | `"2.21.1"` | `"2.21.1"` | `"2.21.1"` |
+| `metrics_enabled` | `true` | `true` | `true` |
+| `k8s_monitoring_chart_version` | `"4.6.2"` | `"4.6.2"` | `"4.6.2"` |
 | Pulumi `protect` (Cluster, Pools, Namespace, Operators, `letsencrypt-prod`) | `false` | `false` | **`true`** |
 
 ---
@@ -208,3 +210,13 @@ Remove the ephemeral kubeconfig file after finishing operations:
 ```bash
 rm -f "${KUBECONFIG}"
 ```
+
+
+---
+
+## Kubernetes Metrics Collection (`grafana/k8s-monitoring` → Scaleway Cockpit Metrics)
+
+When `cluster:metrics_enabled` is `true` (default across all environments), `stacks/cluster` deploys a lightweight metrics-only collector into a dedicated `monitoring` namespace:
+- **Kubernetes Secret (`cockpit-metrics-push-secret`)**: stores `NetworkStackSecrets.cockpit_metrics_token` (`write_metrics=True` only) under key `bearerToken` (`pulumi.Output.secret`), referenced by the chart via `secret.create=false` so **zero token ever appears in Helm values**.
+- **Helm Release (`grafana/k8s-monitoring`, pinned to `4.6.2`)**: uses the v4.x schema with `clusterMetrics.enabled=true` (`collector="alloy-metrics"`), `collectors.alloy-metrics` (`presets=["clustered", "statefulset"]`), `telemetryServices.kube-state-metrics` (`deploy=true`), and `alloy-operator` (+ `waitForAlloyRemoval`) all pinned exclusively to the `api-system` pool (`nodeSelector: {"workload": "api-system"}`), while `telemetryServices.{node-exporter,windows-exporter,opencost,kepler}.deploy=false` and `hostMetrics`, `costMetrics`, `podLogsVia*`, `clusterEvents`, `applicationObservability`, `autoInstrumentation` are disabled (**zero DaemonSet on `workers`**).
+- **Multi-Cluster Labeling**: attaches `cluster.name="docia-<env>"` and `extraLabels: {"env": "<env>"}` on all remote-written series so Cockpit Grafana dashboards can filter across `staging`, `sandbox`, `prod`, and `docia-dbt` (`shared`).

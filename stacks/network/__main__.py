@@ -299,6 +299,7 @@ class NetworkStackResources(TypedDict):
     bastion_host_key: BastionHostKey | None
     lb_ip: scaleway.loadbalancers.Ip
     cockpit_token: scaleway.observability.Token
+    cockpit_metrics_token: scaleway.observability.Token
     stack_data: dict[str, Any]
     stack_secrets: dict[str, Any]
 
@@ -481,6 +482,9 @@ def build_network_stack(
     vpc_id = base_output.apply(lambda out: _resolve_base_str(out, "vpc_id"))
     subnet_cidr = base_output.apply(lambda out: _resolve_boundary_subnet_cidr(out, ctx.env))
     cockpit_loki_url = base_output.apply(lambda out: _resolve_base_str(out, "cockpit_loki_url"))
+    cockpit_metrics_url = base_output.apply(
+        lambda out: _resolve_base_str(out, "cockpit_metrics_url")
+    )
 
     private_network = scaleway.network.PrivateNetwork(
         ctx.resource_name("pn"),
@@ -573,6 +577,25 @@ def build_network_stack(
         opts=ctx.protect_options(protect=False),
     )
 
+    cockpit_metrics_token = scaleway.observability.Token(
+        ctx.resource_name("metrics-push"),
+        name=ctx.resource_name("metrics-push"),
+        project_id=project_id,
+        region=ctx.region,
+        scopes=scaleway.observability.TokenScopesArgs(
+            write_logs=False,
+            query_logs=False,
+            write_metrics=True,
+            query_metrics=False,
+            write_traces=False,
+            query_traces=False,
+            setup_logs_rules=False,
+            setup_metrics_rules=False,
+            setup_alerts=False,
+        ),
+        opts=ctx.protect_options(protect=False),
+    )
+
     stack_data: dict[str, Any] = {
         "boundary": ctx.env,
         "region": ctx.region,
@@ -589,6 +612,7 @@ def build_network_stack(
         "lb_reserved_ip_id": lb_ip.id,
         "lb_public_ip": lb_ip.ip_address,
         "cockpit_loki_url": cockpit_loki_url,
+        "cockpit_metrics_url": cockpit_metrics_url,
     }
     if frozenset(stack_data) != _EXPECTED_OUTPUT_KEYS:
         raise RuntimeError(
@@ -598,6 +622,7 @@ def build_network_stack(
 
     stack_secrets: dict[str, Any] = {
         "cockpit_loki_token": cockpit_token.secret_key,
+        "cockpit_metrics_token": cockpit_metrics_token.secret_key,
     }
     if frozenset(stack_secrets) != _EXPECTED_SECRET_KEYS:
         raise RuntimeError(
@@ -616,6 +641,7 @@ def build_network_stack(
         "bastion_host_key": bastion_host_key_res,
         "lb_ip": lb_ip,
         "cockpit_token": cockpit_token,
+        "cockpit_metrics_token": cockpit_metrics_token,
         "stack_data": stack_data,
         "stack_secrets": stack_secrets,
     }

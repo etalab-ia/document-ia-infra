@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import pulumi
+from pulumi.runtime.settings import SETTINGS
 
 from infra_lib.stack_output import STACK_DATA_KEY, STACK_SECRETS_KEY
 
@@ -135,9 +137,15 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         if args.token == "scaleway:observability/getSources:getSources":
             region = str(args.args.get("region") or "fr-par")
             project_id = str(args.args.get("projectId") or "mock-project-id")
-            name = str(args.args.get("name") or "logs-documentia-shared")
             source_type = str(args.args.get("type") or "logs")
+            default_name = (
+                "metrics-documentia-shared"
+                if source_type == "metrics"
+                else "logs-documentia-shared"
+            )
+            name = str(args.args.get("name") or default_name)
             source_url = f"https://{source_type}.cockpit.{region}.scw.cloud"
+            push_path = "/api/v1/push" if source_type == "metrics" else "/loki/api/v1/push"
             return {
                 "id": f"{region}/sources",
                 "region": region,
@@ -155,7 +163,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                         "retentionDays": 30,
                         "synchronizedWithGrafana": True,
                         "url": source_url,
-                        "pushUrl": f"{source_url}/loki/api/v1/push",
+                        "pushUrl": f"{source_url}{push_path}",
                         "srn": f"scw:cockpit:{region}:project:{project_id}:source:{name}",
                         "createdAt": "2026-01-01T00:00:00Z",
                         "updatedAt": "2026-01-01T00:00:00Z",
@@ -245,12 +253,19 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
         if args.token == "grafana:oss/getDataSource:getDataSource":
             name = str(args.args.get("name") or "logs-documentia-shared")
             uid = str(args.args.get("uid") or f"mock-ds-uid-{name}")
+            is_metrics = "metrics" in name.lower()
+            ds_type = "prometheus" if is_metrics else "loki"
+            ds_url = (
+                "https://metrics.cockpit.fr-par.scw.cloud"
+                if is_metrics
+                else "https://logs.cockpit.fr-par.scw.cloud"
+            )
             return {
                 "id": f"1:{uid}",
                 "name": name,
                 "uid": uid,
-                "type": "loki",
-                "url": "https://logs.cockpit.fr-par.scw.cloud",
+                "type": ds_type,
+                "url": ds_url,
                 "accessMode": "proxy",
                 "basicAuthEnabled": False,
                 "basicAuthUsername": "",
@@ -376,9 +391,10 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             region = str(state.get("region", "fr-par"))
             source_type = str(state.get("type", "logs"))
             resource_id = f"{region}/{args.name}-id"
+            push_path = "/api/v1/push" if source_type == "metrics" else "/loki/api/v1/push"
             state.setdefault(
                 "pushUrl",
-                f"https://{source_type}.cockpit.{region}.scw.cloud/loki/api/v1/push",
+                f"https://{source_type}.cockpit.{region}.scw.cloud{push_path}",
             )
             state.setdefault("url", f"https://{source_type}.cockpit.{region}.scw.cloud")
             state.setdefault("synchronizedWithGrafana", True)
@@ -618,16 +634,44 @@ def run_with_pulumi_mocks(
     stack: str = "dev",
     preview: bool = False,
 ) -> None:
-    """Exécute `fn` (sync ou async) dans un runtime Pulumi mocké compatible Python 3.14."""
+    """Exécute `fn` (sync ou async) dans un runtime Pulumi mocké isolé par boucle asyncio."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
 
-    @pulumi.runtime.test
-    async def _runner() -> None:
-        configure_pulumi_mocks(mocks, project=project, stack=stack, preview=preview)
-        result = fn()
-        if inspect.isawaitable(result):
-            await result
+    try:
 
-    _runner()
+        @pulumi.runtime.test
+        async def _runner() -> None:
+            configure_pulumi_mocks(mocks, project=project, stack=stack, preview=preview)
+            result = fn()
+            if inspect.isawaitable(result):
+                await result
+
+        _runner()
+    finally:
+        all_tasks = list(asyncio.all_tasks(loop))
+        pending = [task for task in all_tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        for task in all_tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        settings_proxy = cast(Any, SETTINGS)
+        settings_proxy.rpc_manager.clear()
+        settings_proxy.outputs.clear()
+        loop.set_exception_handler(lambda _loop, _context: None)
+        loop.close()
+        # Prépare une boucle vierge pour le test suivant (certains tests instancient
+        # `pulumi.Output.secret(...)` avant d'appeler `run_with_pulumi_mocks`).
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def get_exported_outputs() -> dict[str, Any]:
