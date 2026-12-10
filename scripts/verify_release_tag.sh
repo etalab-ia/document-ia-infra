@@ -37,7 +37,9 @@ case "${MODE}" in
 esac
 
 if [[ ! "${TAG_NAME}" =~ ${TAG_REGEX} ]]; then
-  echo "::error::Tag '${TAG_NAME}' invalide pour le mode '${MODE}' (attendu : ${TAG_REGEX})." >&2
+  safe_tag="${TAG_NAME//$'\n'/ }"
+  safe_tag="${safe_tag//$'\r'/ }"
+  echo "::error::Tag '${safe_tag}' invalide pour le mode '${MODE}' (attendu : ${TAG_REGEX})." >&2
   exit 1
 fi
 

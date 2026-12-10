@@ -33,8 +33,9 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          # Anonymous git fetch works after persist-credentials: false because this repository is public.
           git fetch --no-tags origin "+refs/heads/sandbox:refs/remotes/origin/sandbox"
-          bash scripts/verify_release_tag.sh sandbox "${RELEASE_TAG}"
+          git show "refs/remotes/origin/sandbox:scripts/verify_release_tag.sh" | bash -s -- sandbox "${RELEASE_TAG}"
 
   deploy-sandbox:
     name: Deploy Sandbox Stacks

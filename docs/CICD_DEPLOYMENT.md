@@ -19,7 +19,7 @@ This document describes the automated continuous deployment (CD) architecture fo
    - Zero `sudo` in `.github/actions/setup-pulumi-env/action.yml` (full compatibility with hardened non-root ARC pods: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`).
    - Zero `${{ ... }}` expression interpolation inside `run:` blocks (all dynamic values are passed through `env:`).
    - Strict `concurrency` with **`cancel-in-progress: false`** per environment to prevent orphaned Pulumi S3 state locks.
-   - Ephemeral runtime directory (`$DOCIA_INFRA_RUNTIME_DIR`) wiped on exit via `trap cleanup EXIT`; Pulumi runs with `--non-interactive --suppress-outputs` to prevent secret leakage in CI logs.
+   - Ephemeral runtime directory (`$DOCIA_INFRA_RUNTIME_DIR`) wiped on exit and signals (`EXIT`, `INT`, `TERM`) via `trap`; Pulumi runs with `--non-interactive --suppress-outputs` to prevent secret leakage in CI logs.
 
 ---
 
@@ -30,7 +30,7 @@ This document describes the automated continuous deployment (CD) architecture fo
 | **Pull Request** | `pull_request` → `develop` | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`, `robin`) | None (`ubuntu-latest` only) |
 | **Staging** | `push` → `develop` | Branch `develop` only | `staging` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=staging`) | `docia-arc-staging` (`postgres_main`) |
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
-| **Shared + Prod** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics` → `dbt`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |
+| **Shared + Prod + dbt** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` (`shared`)**: `dbt` (depends on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |
 
 ---
 
@@ -52,10 +52,10 @@ flowchart TD
         BASE["base (ubuntu-latest)"] --> ANA["analytics (ubuntu-latest)"]
         BASE --> OBS["observability (ubuntu-latest)"]
         ANA --> PGA["postgres_analytics (docia-arc-staging)<br/>ANALYTICS_DIRECT_CONNECT=1"]
-        PGA --> DBT["dbt (ubuntu-latest)"]
     end
 
     SHARED_DAG --> PRD_DAG
+    PRD_DAG --> DBT["deploy-dbt: dbt (shared, ubuntu-latest)"]
 
     subgraph STG_DAG["Reusable: _reusable-deploy-env.yml (env=staging)"]
         SN["network (ubuntu-latest)"] --> SD["data (ubuntu-latest)"]
@@ -89,13 +89,13 @@ flowchart TD
 | File | Responsibility |
 | :--- | :--- |
 | `.github/actions/setup-pulumi-env/action.yml` | Shared non-root composite action (zero `sudo`): sets up Python 3.14, `uv`, SHA-256 verified `pulumi v3.280.0` and `scw v2.68.0` into `${RUNNER_TEMP}/docia-bin`, and runs `uv sync --locked`. |
-| `scripts/verify_release_tag.sh` | Fail-closed tag & branch ancestor verifier: enforces strict SemVer regex, verifies `HEAD == refs/tags/<tag>^{commit}`, and checks `git merge-base --is-ancestor` against `origin/main` or `origin/sandbox`. |
-| `scripts/ci_pulumi_deploy.sh` | Fail-closed Pulumi CI runner: validates stack/environment allowlists, sources `scripts/load_env.sh` (ephemeral S3 profile + Secret Manager vault), enforces non-empty `PULUMI_BACKEND_URL` and `PULUMI_CONFIG_PASSPHRASE_FILE`, enables direct private SQL connect for PostgreSQL stacks, runs `pulumi up --yes --non-interactive --diff --suppress-outputs`, writes a clean summary to `$GITHUB_STEP_SUMMARY`, and removes `$DOCIA_INFRA_RUNTIME_DIR` on exit. |
+| `scripts/verify_release_tag.sh` | Fail-closed tag & branch ancestor verifier (executed directly from `origin/main` or `origin/sandbox` via `git show`): enforces strict SemVer regex, verifies `HEAD == refs/tags/<tag>^{commit}`, and checks `git merge-base --is-ancestor` against `origin/main` or `origin/sandbox`. |
+| `scripts/ci_pulumi_deploy.sh` | Fail-closed Pulumi CI runner: validates stack/environment allowlists, sources `scripts/load_env.sh` (ephemeral S3 profile + Secret Manager vault), enforces non-empty `PULUMI_BACKEND_URL` and `PULUMI_CONFIG_PASSPHRASE_FILE`, enables direct private SQL connect for PostgreSQL stacks, runs `pulumi up --yes --non-interactive --diff --suppress-outputs`, writes a clean summary to `$GITHUB_STEP_SUMMARY`, and removes `$DOCIA_INFRA_RUNTIME_DIR` on `EXIT`/`INT`/`TERM`. |
 | `.github/workflows/_reusable-deploy-env.yml` | Reusable parallelized DAG workflow for per-environment stacks (`staging`, `sandbox`, `prod`). |
-| `.github/workflows/_reusable-deploy-shared.yml` | Reusable parallelized DAG workflow for `shared` singleton stacks (`base`, `analytics`, `observability`, `postgres_analytics`, `dbt`). |
+| `.github/workflows/_reusable-deploy-shared.yml` | Reusable parallelized DAG workflow for `shared` pre-production singleton stacks (`base`, `analytics`, `observability`, `postgres_analytics`). |
 | `.github/workflows/deploy-staging.yml` | Staging deployment triggered on `push` to `develop`. |
 | `.github/workflows/deploy-sandbox.yml` | Sandbox deployment triggered on `release` (`published`) with `-sandbox` tag verification. |
-| `.github/workflows/deploy-prod.yml` | Shared + Production deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
+| `.github/workflows/deploy-prod.yml` | Shared (`base`, `analytics`, `observability`, `postgres_analytics`) → Production (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `dbt` (`shared`) deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
 
 ---
 
