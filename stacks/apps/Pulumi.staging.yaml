@@ -4,7 +4,7 @@ config:
   apps:network_env: "staging"
   apps:cluster_env: "staging"
   apps:postgres_analytics_env: "shared"
-  apps:app_image_version: "v1.1.1"
+  apps:app_image_version: "staging-dc61a71"
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:base_url: "https://scw.staging.api.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"

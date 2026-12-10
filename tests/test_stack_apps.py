@@ -1661,7 +1661,12 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         "prod": "https://api.document-ia.beta.gouv.fr",
     }
     assert cfg.app_env == env
-    assert cfg.app_image_version == "v1.1.1"
+    expected_image_versions = {
+        "staging": "staging-dc61a71",
+        "sandbox": "v1.1.1",
+        "prod": "v1.1.1",
+    }
+    assert cfg.app_image_version == expected_image_versions[env]
     assert cfg.base_url == expected_base_urls[env]
     assert cfg.api_key_allow_v1 is False
     assert cfg.qrdet_model_size == "s"

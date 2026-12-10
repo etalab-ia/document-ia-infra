@@ -233,7 +233,7 @@ flowchart LR
 | Parameter | `staging` | `sandbox` | `prod` |
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
-| `apps:app_image_version` | `v1.1.1` | `v1.1.1` | `v1.1.1` |
+| `apps:app_image_version` | `staging-dc61a71` | `v1.1.1` | `v1.1.1` |
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
 | `apps:api_replicas` / `web_concurrency` | `1` / `1` | `1` / `1` | **`1`** *(launch constraint §4.6)* / `1` |
