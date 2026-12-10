@@ -1,0 +1,8 @@
+name: apps
+description: Layer 4 Document IA — Secrets K8s par role, NetworkPolicies Cilium, Deployments (API, Worker), KEDA Redis TLS, CronJobs RGPD/Analytics et Ingress TLS ANSSI
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright
