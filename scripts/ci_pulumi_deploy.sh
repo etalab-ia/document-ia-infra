@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Déploiement non-interactif d'une stack Pulumi en CI/CD.
+# =============================================================================
+# Usage :
+#   scripts/ci_pulumi_deploy.sh <stack> <env>
+#
+# Invariants :
+#   - Allowlist stricte des stacks et de leur cohérence avec <env>
+#   - Credentials Scaleway requis (SCW_ACCESS_KEY, SCW_SECRET_KEY, SCW_DEFAULT_PROJECT_ID)
+#   - Chargement du backend S3 et de la passphrase via scripts/load_env.sh (fail-closed)
+#   - Masquage GitHub Actions (::add-mask::) de PULUMI_STATE_BUCKET et PULUMI_BACKEND_URL
+#   - Nettoyage garanti de DOCIA_INFRA_RUNTIME_DIR via trap EXIT
+#   - Connexion directe VPC activée pour postgres_main et postgres_analytics (runners ARC)
+# =============================================================================
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "::error::Usage: $0 <stack> <env>" >&2
+  exit 1
+fi
+
+STACK="$1"
+ENV="$2"
+
+case "${STACK}" in
+  base|analytics|observability|postgres_analytics|dbt)
+    if [ "${ENV}" != "shared" ]; then
+      echo "::error::La stack '${STACK}' est réservée à l'environnement 'shared' (reçu : '${ENV}')." >&2
+      exit 1
+    fi
+    ;;
+  network|data|cluster|postgres_main|apps)
+    case "${ENV}" in
+      staging|sandbox|prod)
+        ;;
+      *)
+        echo "::error::Environnement invalide '${ENV}' pour la stack '${STACK}' (attendu : staging, sandbox ou prod)." >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "::error::Stack inconnue '${STACK}'." >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "${SCW_ACCESS_KEY:-}" ] || [ -z "${SCW_SECRET_KEY:-}" ] || [ -z "${SCW_DEFAULT_PROJECT_ID:-}" ]; then
+  echo "::error::Variables Scaleway manquantes : SCW_ACCESS_KEY, SCW_SECRET_KEY et SCW_DEFAULT_PROJECT_ID sont requises." >&2
+  exit 1
+fi
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PROJECT_ROOT
+
+cleanup() {
+  if [ -n "${DOCIA_INFRA_RUNTIME_DIR:-}" ] && [ -d "${DOCIA_INFRA_RUNTIME_DIR}" ]; then
+    rm -rf "${DOCIA_INFRA_RUNTIME_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+# shellcheck source=scripts/load_env.sh
+source "${PROJECT_ROOT}/scripts/load_env.sh"
+
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  if [ -n "${PULUMI_STATE_BUCKET:-}" ]; then
+    printf '::add-mask::%s\n' "${PULUMI_STATE_BUCKET}"
+  fi
+  if [ -n "${PULUMI_BACKEND_URL:-}" ]; then
+    printf '::add-mask::%s\n' "${PULUMI_BACKEND_URL}"
+  fi
+fi
+
+if [ -z "${PULUMI_BACKEND_URL:-}" ]; then
+  echo "::error::PULUMI_BACKEND_URL vide après chargement de scripts/load_env.sh (accès Scaleway Secret Manager en échec ?)." >&2
+  exit 1
+fi
+
+if [ -z "${PULUMI_CONFIG_PASSPHRASE_FILE:-}" ] \
+  || [ ! -f "${PULUMI_CONFIG_PASSPHRASE_FILE}" ] \
+  || [ -L "${PULUMI_CONFIG_PASSPHRASE_FILE}" ] \
+  || [ ! -s "${PULUMI_CONFIG_PASSPHRASE_FILE}" ]; then
+  echo "::error::PULUMI_CONFIG_PASSPHRASE_FILE absent ou vide après chargement de scripts/load_env.sh." >&2
+  exit 1
+fi
+
+export PATH="${PROJECT_ROOT}/.venv/bin:${PATH}"
+
+if [ "${STACK}" = "postgres_main" ]; then
+  export MAIN_DB_DIRECT_CONNECT=1
+elif [ "${STACK}" = "postgres_analytics" ]; then
+  export ANALYTICS_DIRECT_CONNECT=1
+fi
+
+STACK_DIR="${PROJECT_ROOT}/stacks/${STACK}"
+if [ ! -d "${STACK_DIR}" ]; then
+  echo "::error::Répertoire de stack introuvable : ${STACK_DIR}" >&2
+  exit 1
+fi
+
+echo "==> Déploiement Pulumi : stacks/${STACK} (env=${ENV})"
+pulumi -C "${STACK_DIR}" stack select "${ENV}"
+pulumi -C "${STACK_DIR}" up --stack "${ENV}" --yes --non-interactive --diff --suppress-outputs --color=never
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  printf -- '- ✅ `stacks/%s` (`%s`) déployée avec succès.\n' "${STACK}" "${ENV}" >> "${GITHUB_STEP_SUMMARY}"
+fi

@@ -1,0 +1,640 @@
+"""Tests unitaires et fonctionnels des pipelines CI/CD Pulumi multi-environnements."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pulumi-env" / "action.yml"
+VERIFY_TAG_SCRIPT = REPO_ROOT / "scripts" / "verify_release_tag.sh"
+CI_DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "ci_pulumi_deploy.sh"
+
+DEPLOY_WORKFLOW_FILES = [
+    WORKFLOWS_DIR / "_reusable-deploy-env.yml",
+    WORKFLOWS_DIR / "_reusable-deploy-shared.yml",
+    WORKFLOWS_DIR / "deploy-staging.yml",
+    WORKFLOWS_DIR / "deploy-sandbox.yml",
+    WORKFLOWS_DIR / "deploy-prod.yml",
+]
+
+CALLER_WORKFLOW_FILES = [
+    WORKFLOWS_DIR / "deploy-staging.yml",
+    WORKFLOWS_DIR / "deploy-sandbox.yml",
+    WORKFLOWS_DIR / "deploy-prod.yml",
+]
+
+PR_WORKFLOW_FILES = [
+    WORKFLOWS_DIR / "document-ia-infra-ci.yml",
+    WORKFLOWS_DIR / "osv-scanner.yml",
+    WORKFLOWS_DIR / "robin.yml",
+]
+
+SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+EXPR_RE = re.compile(r"\$\{\{.*?\}\}")
+
+
+def _load_yaml(path: Path) -> dict[Any, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), f"{path} doit contenir un mapping YAML"
+    return data
+
+
+def _workflow_triggers(data: dict[Any, Any]) -> dict[str, Any]:
+    # PyYAML (YAML 1.1) parse la clé non quotée `on:` en booléen True.
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict), "La section `on:` doit être un mapping"
+    return triggers
+
+
+def _iter_steps(data: dict[Any, Any]) -> list[tuple[str, dict[str, Any]]]:
+    steps: list[tuple[str, dict[str, Any]]] = []
+    if "jobs" in data and isinstance(data["jobs"], dict):
+        for job_id, job in data["jobs"].items():
+            if isinstance(job, dict) and isinstance(job.get("steps"), list):
+                for step in job["steps"]:
+                    if isinstance(step, dict):
+                        steps.append((str(job_id), step))
+    if "runs" in data and isinstance(data["runs"], dict):
+        run_steps = data["runs"].get("steps")
+        if isinstance(run_steps, list):
+            for step in run_steps:
+                if isinstance(step, dict):
+                    steps.append(("composite", step))
+    return steps
+
+
+# =============================================================================
+# 1. Validation structurelle & sécurité (Politique D7 / OWASP)
+# =============================================================================
+
+
+@pytest.mark.parametrize("workflow_path", DEPLOY_WORKFLOW_FILES, ids=lambda p: p.name)
+def test_workflow_permissions_least_privilege(workflow_path: Path) -> None:
+    """permissions: {} au niveau workflow et contents: read minimal sur chaque job."""
+    data = _load_yaml(workflow_path)
+    assert data.get("permissions") == {}, f"{workflow_path.name} doit définir permissions: {{}}"
+
+    jobs = data.get("jobs")
+    assert isinstance(jobs, dict) and jobs, f"{workflow_path.name} doit définir au moins un job"
+    for job_id, job in jobs.items():
+        assert isinstance(job, dict)
+        assert job.get("permissions") == {"contents": "read"}, (
+            f"{workflow_path.name}:{job_id} doit limiter permissions à contents: read"
+        )
+
+
+@pytest.mark.parametrize(
+    "yaml_path",
+    [*DEPLOY_WORKFLOW_FILES, SETUP_ACTION_PATH],
+    ids=lambda p: p.relative_to(REPO_ROOT).as_posix(),
+)
+def test_third_party_actions_pinned_by_40_char_sha(yaml_path: Path) -> None:
+    """Toutes les actions tierces sont épinglées par un SHA Git de 40 caractères."""
+    data = _load_yaml(yaml_path)
+    for scope, step in _iter_steps(data):
+        uses = step.get("uses")
+        if not isinstance(uses, str):
+            continue
+        if uses.startswith("./"):
+            continue
+        assert SHA_PIN_RE.match(uses), (
+            f"{yaml_path.name}:{scope} utilise une action non épinglée par SHA-40 : {uses}"
+        )
+
+
+@pytest.mark.parametrize("workflow_path", DEPLOY_WORKFLOW_FILES, ids=lambda p: p.name)
+def test_checkout_disables_persist_credentials(workflow_path: Path) -> None:
+    """Tous les actions/checkout doivent définir persist-credentials: false."""
+    data = _load_yaml(workflow_path)
+    for job_id, step in _iter_steps(data):
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+            with_cfg = step.get("with")
+            assert isinstance(with_cfg, dict)
+            assert with_cfg.get("persist-credentials") is False, (
+                f"{workflow_path.name}:{job_id} doit définir persist-credentials: false"
+            )
+
+
+@pytest.mark.parametrize(
+    "yaml_path",
+    [*DEPLOY_WORKFLOW_FILES, SETUP_ACTION_PATH],
+    ids=lambda p: p.relative_to(REPO_ROOT).as_posix(),
+)
+def test_no_expression_interpolation_in_run_blocks(yaml_path: Path) -> None:
+    """Aucune interpolation ${{ ... }} directe dans les blocs run: (anti-injection)."""
+    data = _load_yaml(yaml_path)
+    for scope, step in _iter_steps(data):
+        run_block = step.get("run")
+        if isinstance(run_block, str):
+            assert not EXPR_RE.search(run_block), (
+                f"{yaml_path.name}:{scope} contient une interpolation ${{{{ ... }}}} dans run:"
+            )
+
+
+def test_setup_pulumi_env_action_is_non_root_and_sha256_verified() -> None:
+    """L'action composite setup-pulumi-env n'utilise jamais sudo et vérifie les SHA-256."""
+    raw = SETUP_ACTION_PATH.read_text(encoding="utf-8")
+    assert "sudo" not in raw, "setup-pulumi-env/action.yml ne doit jamais invoquer sudo"
+    assert "f964ca7f939b6a991ed69708f8635b873bcebdef5b0e4d01f7fcf50a87d89642" in raw
+    assert "ccae8d0b4701a8e32f0808b72372c5b8a27fd3a87e268b27bed1b3d02ab9cdf7" in raw
+    assert "sha256sum -c -" in raw
+    assert "uv sync --locked" in raw
+
+
+@pytest.mark.parametrize("workflow_path", CALLER_WORKFLOW_FILES, ids=lambda p: p.name)
+def test_deploy_workflows_concurrency_no_pr_and_no_secrets_inherit(workflow_path: Path) -> None:
+    """cancel-in-progress: false, zéro pull_request et zéro secrets: inherit (SEC-03)."""
+    data = _load_yaml(workflow_path)
+    concurrency = data.get("concurrency")
+    assert isinstance(concurrency, dict)
+    assert concurrency.get("cancel-in-progress") is False, (
+        f"{workflow_path.name} doit définir concurrency.cancel-in-progress: false"
+    )
+
+    triggers = _workflow_triggers(data)
+    assert "pull_request" not in triggers
+    assert "pull_request_target" not in triggers
+
+    raw = workflow_path.read_text(encoding="utf-8")
+    assert "secrets: inherit" not in raw, (
+        f"{workflow_path.name} ne doit pas utiliser secrets: inherit (SEC-03)"
+    )
+    for job_id, job in data["jobs"].items():
+        assert "secrets" not in job, f"{workflow_path.name}:{job_id} ne doit pas propager secrets:"
+
+
+@pytest.mark.parametrize("workflow_path", PR_WORKFLOW_FILES, ids=lambda p: p.name)
+def test_pr_workflows_never_reference_scw_secrets_or_arc_runners(workflow_path: Path) -> None:
+    """Les workflows exécutés sur pull_request n'utilisent ni secrets SCW_ ni runners ARC."""
+    raw = workflow_path.read_text(encoding="utf-8")
+    assert "SCW_" not in raw, f"{workflow_path.name} ne doit jamais référencer SCW_"
+    assert "docia-arc-" not in raw, f"{workflow_path.name} ne doit jamais cibler docia-arc-"
+
+
+# =============================================================================
+# 2. Validation des graphes DAG (needs, runners, parallélisme, anti-TOCTOU)
+# =============================================================================
+
+
+def test_reusable_deploy_env_dag_and_runners() -> None:
+    """Vérifie le DAG parallélisé (data || cluster) et l'usage du runner ARC sur postgres-main."""
+    data = _load_yaml(WORKFLOWS_DIR / "_reusable-deploy-env.yml")
+    jobs = data["jobs"]
+
+    assert set(jobs.keys()) == {"network", "data", "cluster", "postgres-main", "apps"}
+    assert "needs" not in jobs["network"]
+    assert jobs["network"]["runs-on"] == "ubuntu-latest"
+
+    assert jobs["data"]["needs"] == ["network"]
+    assert jobs["data"]["runs-on"] == "ubuntu-latest"
+
+    assert jobs["cluster"]["needs"] == ["network"]
+    assert jobs["cluster"]["runs-on"] == "ubuntu-latest"
+    assert jobs["cluster"]["timeout-minutes"] == 45
+
+    assert jobs["postgres-main"]["needs"] == ["data", "cluster"]
+    assert jobs["postgres-main"]["runs-on"] == "${{ inputs.arc_runner }}"
+
+    assert jobs["apps"]["needs"] == ["data", "cluster", "postgres-main"]
+    assert jobs["apps"]["runs-on"] == "ubuntu-latest"
+
+
+def test_reusable_deploy_shared_dag_and_runners() -> None:
+    """Vérifie le DAG shared (analytics || observability) et docia-arc-staging par défaut."""
+    data = _load_yaml(WORKFLOWS_DIR / "_reusable-deploy-shared.yml")
+    triggers = _workflow_triggers(data)
+    inputs = triggers["workflow_call"]["inputs"]
+    assert inputs["github_environment"]["default"] == "production"
+    assert inputs["arc_runner"]["default"] == "docia-arc-staging"
+
+    jobs = data["jobs"]
+    assert set(jobs.keys()) == {
+        "base",
+        "analytics",
+        "observability",
+        "postgres-analytics",
+        "dbt",
+    }
+    assert "needs" not in jobs["base"]
+    assert jobs["base"]["runs-on"] == "ubuntu-latest"
+    assert jobs["analytics"]["needs"] == ["base"]
+    assert jobs["analytics"]["runs-on"] == "ubuntu-latest"
+    assert jobs["observability"]["needs"] == ["base"]
+    assert jobs["observability"]["runs-on"] == "ubuntu-latest"
+    assert jobs["postgres-analytics"]["needs"] == ["base", "analytics"]
+    assert jobs["postgres-analytics"]["runs-on"] == "${{ inputs.arc_runner }}"
+    assert jobs["dbt"]["needs"] == ["base", "postgres-analytics"]
+    assert jobs["dbt"]["runs-on"] == "ubuntu-latest"
+
+
+def test_caller_workflows_wiring_and_anti_toctou() -> None:
+    """Vérifie le câblage staging, sandbox et prod ainsi que l'anti-TOCTOU verified_sha (SEC-01)."""
+    staging = _load_yaml(WORKFLOWS_DIR / "deploy-staging.yml")
+    assert _workflow_triggers(staging)["push"]["branches"] == ["develop"]
+    staging_job = staging["jobs"]["deploy-staging"]
+    assert staging_job["uses"] == "./.github/workflows/_reusable-deploy-env.yml"
+    assert staging_job["with"]["pulumi_env"] == "staging"
+    assert staging_job["with"]["github_environment"] == "staging"
+    assert staging_job["with"]["arc_runner"] == "docia-arc-staging"
+    assert staging_job["with"]["checkout_ref"] == "${{ github.sha }}"
+
+    sandbox = _load_yaml(WORKFLOWS_DIR / "deploy-sandbox.yml")
+    assert _workflow_triggers(sandbox)["release"]["types"] == ["published"]
+    sbx_verify = sandbox["jobs"]["verify-release-tag"]
+    assert (
+        sbx_verify["if"]
+        == "endsWith(github.event.release.tag_name, '-sandbox') && !github.event.release.draft"
+    )
+    assert sbx_verify["outputs"] == {"verified_sha": "${{ steps.verify.outputs.verified_sha }}"}
+    assert sbx_verify["steps"][0]["with"]["ref"] == "refs/tags/${{ github.event.release.tag_name }}"
+    assert sandbox["jobs"]["deploy-sandbox"]["needs"] == ["verify-release-tag"]
+    assert sandbox["jobs"]["deploy-sandbox"]["with"]["pulumi_env"] == "sandbox"
+    assert sandbox["jobs"]["deploy-sandbox"]["with"]["arc_runner"] == "docia-arc-sandbox"
+    assert (
+        sandbox["jobs"]["deploy-sandbox"]["with"]["checkout_ref"]
+        == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+
+    prod = _load_yaml(WORKFLOWS_DIR / "deploy-prod.yml")
+    assert _workflow_triggers(prod)["release"]["types"] == ["published"]
+    prod_verify = prod["jobs"]["verify-release-tag"]
+    assert prod_verify["if"] == (
+        "!endsWith(github.event.release.tag_name, '-sandbox') "
+        "&& !github.event.release.draft && !github.event.release.prerelease"
+    )
+    assert prod_verify["outputs"] == {"verified_sha": "${{ steps.verify.outputs.verified_sha }}"}
+    assert (
+        prod_verify["steps"][0]["with"]["ref"] == "refs/tags/${{ github.event.release.tag_name }}"
+    )
+
+    assert prod["jobs"]["deploy-shared"]["needs"] == ["verify-release-tag"]
+    assert (
+        prod["jobs"]["deploy-shared"]["uses"] == "./.github/workflows/_reusable-deploy-shared.yml"
+    )
+    assert prod["jobs"]["deploy-shared"]["with"]["arc_runner"] == "docia-arc-staging"
+    assert (
+        prod["jobs"]["deploy-shared"]["with"]["checkout_ref"]
+        == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+
+    assert prod["jobs"]["deploy-prod"]["needs"] == ["verify-release-tag", "deploy-shared"]
+    assert prod["jobs"]["deploy-prod"]["uses"] == "./.github/workflows/_reusable-deploy-env.yml"
+    assert prod["jobs"]["deploy-prod"]["with"]["pulumi_env"] == "prod"
+    assert prod["jobs"]["deploy-prod"]["with"]["github_environment"] == "production"
+    assert prod["jobs"]["deploy-prod"]["with"]["arc_runner"] == "docia-arc-prod"
+    assert (
+        prod["jobs"]["deploy-prod"]["with"]["checkout_ref"]
+        == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+
+
+# =============================================================================
+# 3. Tests fonctionnels de scripts/verify_release_tag.sh dans un dépôt Git tmp
+# =============================================================================
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Bot",
+        "GIT_AUTHOR_EMAIL": "bot@example.invalid",
+        "GIT_COMMITTER_NAME": "Test Bot",
+        "GIT_COMMITTER_EMAIL": "bot@example.invalid",
+    }
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_test_git_repo(tmp_path: Path) -> Path:
+    """Crée un dépôt Git local avec origin/main, origin/sandbox et une branche divergente."""
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    _git(tmp_path, "init", "--bare", str(remote))
+    _git(tmp_path, "clone", str(remote), str(work))
+    _git(work, "checkout", "-b", "main")
+    (work / "README.md").write_text("init\n", encoding="utf-8")
+    _git(work, "add", "README.md")
+    _git(work, "commit", "-m", "initial commit on main")
+    _git(work, "push", "-u", "origin", "main")
+
+    # Branche sandbox divergente
+    _git(work, "checkout", "-b", "sandbox")
+    (work / "sandbox.txt").write_text("sandbox\n", encoding="utf-8")
+    _git(work, "add", "sandbox.txt")
+    _git(work, "commit", "-m", "sandbox commit")
+    _git(work, "push", "-u", "origin", "sandbox")
+
+    # Branche rogue non mergée dans main ni sandbox
+    _git(work, "checkout", "main")
+    _git(work, "checkout", "-b", "rogue")
+    (work / "rogue.txt").write_text("rogue\n", encoding="utf-8")
+    _git(work, "add", "rogue.txt")
+    _git(work, "commit", "-m", "rogue commit")
+    _git(work, "push", "-u", "origin", "rogue")
+
+    _git(work, "fetch", "origin")
+    return work
+
+
+def _run_verify_tag(
+    repo: Path,
+    mode: str,
+    tag: str,
+    github_output: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if github_output is not None:
+        env["GITHUB_OUTPUT"] = str(github_output)
+    else:
+        env.pop("GITHUB_OUTPUT", None)
+    return subprocess.run(
+        ["bash", str(VERIFY_TAG_SCRIPT), mode, tag],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("tag", ["v0.0.1", "v1.2.3", "v12.34.56"])
+def test_verify_release_tag_prod_valid(tmp_path: Path, tag: str) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "main")
+    _git(repo, "tag", tag)
+    _git(repo, "checkout", tag)
+
+    result = _run_verify_tag(repo, "prod", tag)
+    assert result.returncode == 0, result.stderr
+
+
+def test_verify_release_tag_annotated_tag_and_github_output(tmp_path: Path) -> None:
+    """Un tag annoté (git tag -a) est déréférencé (^{commit}) et écrit verified_sha."""
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "main")
+    expected_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-a", "v3.1.4", "-m", "Release v3.1.4")
+    _git(repo, "checkout", "refs/tags/v3.1.4")
+
+    gh_output = tmp_path / "github_output.txt"
+    result = _run_verify_tag(repo, "prod", "v3.1.4", github_output=gh_output)
+    assert result.returncode == 0, result.stderr
+    assert gh_output.read_text(encoding="utf-8").strip() == f"verified_sha={expected_sha}"
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["v01.0.0", "v1.0.0-sandbox", "v1.0.0-rc1", "1.0.0", "v1.0", "v1.0.0;id"],
+)
+def test_verify_release_tag_prod_invalid_syntax(tmp_path: Path, tag: str) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "main")
+
+    result = _run_verify_tag(repo, "prod", tag)
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+
+
+def test_verify_release_tag_prod_rejects_divergent_branch(tmp_path: Path) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "rogue")
+    _git(repo, "tag", "v2.0.0")
+    _git(repo, "checkout", "v2.0.0")
+
+    result = _run_verify_tag(repo, "prod", "v2.0.0")
+    assert result.returncode != 0
+    assert "ancêtre" in result.stderr
+
+
+@pytest.mark.parametrize("tag", ["v1.2.3-sandbox", "v0.1.0-sandbox"])
+def test_verify_release_tag_sandbox_valid(tmp_path: Path, tag: str) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "sandbox")
+    _git(repo, "tag", tag)
+    _git(repo, "checkout", tag)
+
+    result = _run_verify_tag(repo, "sandbox", tag)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("tag", ["v1.2.3", "v01.2.3-sandbox", "v1.2.3-sandbox-extra"])
+def test_verify_release_tag_sandbox_invalid_syntax(tmp_path: Path, tag: str) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "sandbox")
+
+    result = _run_verify_tag(repo, "sandbox", tag)
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+
+
+def test_verify_release_tag_sandbox_rejects_non_sandbox_branch(tmp_path: Path) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "rogue")
+    _git(repo, "tag", "v1.0.0-sandbox")
+    _git(repo, "checkout", "v1.0.0-sandbox")
+
+    result = _run_verify_tag(repo, "sandbox", "v1.0.0-sandbox")
+    assert result.returncode != 0
+    assert "ancêtre" in result.stderr
+
+
+def test_verify_release_tag_rejects_invalid_mode_and_head_mismatch(tmp_path: Path) -> None:
+    repo = _init_test_git_repo(tmp_path)
+    _git(repo, "checkout", "main")
+    _git(repo, "tag", "v1.0.0")
+
+    bad_mode = _run_verify_tag(repo, "staging", "v1.0.0")
+    assert bad_mode.returncode != 0
+
+    # HEAD sur rogue alors que v1.0.0 pointe sur main
+    _git(repo, "checkout", "rogue")
+    head_mismatch = _run_verify_tag(repo, "prod", "v1.0.0")
+    assert head_mismatch.returncode != 0
+    assert "HEAD" in head_mismatch.stderr
+
+
+# =============================================================================
+# 4. Tests fonctionnels de scripts/ci_pulumi_deploy.sh (fail-closed, masque, cleanup)
+# =============================================================================
+
+
+def _run_ci_deploy(
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+    script_path: Path = CI_DEPLOY_SCRIPT,
+    cwd: Path = REPO_ROOT,
+) -> subprocess.CompletedProcess[str]:
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+    }
+    if extra_env:
+        clean_env.update(extra_env)
+    return subprocess.run(
+        ["bash", str(script_path), *args],
+        cwd=cwd,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _prepare_isolated_deploy_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Copie scripts + infra.env dans un workspace isolé (sans .env.local) avec stubs bin."""
+    ws = tmp_path / "repo"
+    (ws / "scripts").mkdir(parents=True)
+    (ws / "stacks" / "network").mkdir(parents=True)
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    shutil.copy2(CI_DEPLOY_SCRIPT, ws / "scripts" / "ci_pulumi_deploy.sh")
+    shutil.copy2(REPO_ROOT / "scripts" / "load_env.sh", ws / "scripts" / "load_env.sh")
+    shutil.copy2(REPO_ROOT / "infra.env", ws / "infra.env")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    return ws, ws / "scripts" / "ci_pulumi_deploy.sh", bin_dir
+
+
+def _make_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.parametrize(
+    ("stack", "env_name"),
+    [
+        ("unknown_stack", "staging"),
+        ("network", "invalid_env"),
+        ("base", "prod"),
+        ("postgres_analytics", "staging"),
+        ("network", "shared"),
+        ("postgres_main", "shared"),
+    ],
+)
+def test_ci_pulumi_deploy_rejects_invalid_stack_or_env(stack: str, env_name: str) -> None:
+    result = _run_ci_deploy(
+        [stack, env_name],
+        extra_env={
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+    assert "secret-sentinel-value" not in result.stdout
+    assert "secret-sentinel-value" not in result.stderr
+
+
+def test_ci_pulumi_deploy_rejects_missing_scw_credentials_without_leaking() -> None:
+    sentinel_secret = "super-sensitive-scw-secret-do-not-print"
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        extra_env={
+            "SCW_SECRET_KEY": sentinel_secret,
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+    assert sentinel_secret not in result.stdout
+    assert sentinel_secret not in result.stderr
+
+
+def test_ci_pulumi_deploy_fail_closed_vault_and_cleans_runtime_dir(tmp_path: Path) -> None:
+    """Échoue fail-closed si Scaleway Vault échoue et nettoie DOCIA_INFRA_RUNTIME_DIR."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    _make_executable(bin_dir / "scw", "#!/usr/bin/env bash\nexit 1\n")
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode != 0
+    assert "::error::PULUMI_BACKEND_URL" in result.stderr
+    assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
+    assert not (fake_xdg / "document-ia-infra-ciuser").exists()
+
+
+def test_ci_pulumi_deploy_masks_backend_in_github_actions_and_cleans_up(tmp_path: Path) -> None:
+    """Émet ::add-mask:: pour bucket & backend URL en CI et nettoie le runtime dir en sortie."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+    _make_executable(
+        bin_dir / "pulumi",
+        '#!/usr/bin/env bash\nif [ "${1:-}" = "version" ]; then echo "v3.280.0"; fi\nexit 0\n',
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+    summary_file = tmp_path / "step_summary.md"
+
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "::add-mask::docia-internal-state-bucket-xyz" in result.stdout
+    assert "::add-mask::s3://docia-internal-state-bucket-xyz?" in result.stdout
+    assert "stacks/network" in summary_file.read_text(encoding="utf-8")
+    assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
+    assert not (fake_xdg / "document-ia-infra-ciuser").exists()
