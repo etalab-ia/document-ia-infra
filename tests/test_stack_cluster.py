@@ -902,10 +902,26 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
     assert cfg.arc.min_runners == 0
     assert cfg.arc.max_runners == 2
     if env == "staging":
-        assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/22"
+        assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/24"
     else:
         assert cfg.arc.analytics_subnet_cidr is None
     assert validate_cluster_config(ctx, cfg) == (env,)
+
+
+def test_staging_arc_analytics_subnet_cidr_matches_base_shared_yaml() -> None:
+    """`cluster:arc_analytics_subnet_cidr` en staging doit égaler `base:analytics_subnet_cidr`."""
+    base_yaml = _REPO_ROOT / "stacks" / "base" / "Pulumi.shared.yaml"
+    cluster_yaml = _REPO_ROOT / "stacks" / "cluster" / "Pulumi.staging.yaml"
+
+    base_raw = yaml.safe_load(base_yaml.read_text(encoding="utf-8"))
+    cluster_raw = yaml.safe_load(cluster_yaml.read_text(encoding="utf-8"))
+    assert isinstance(base_raw, dict) and isinstance(base_raw.get("config"), dict)
+    assert isinstance(cluster_raw, dict) and isinstance(cluster_raw.get("config"), dict)
+
+    base_cidr = base_raw["config"].get("base:analytics_subnet_cidr")
+    cluster_cidr = cluster_raw["config"].get("cluster:arc_analytics_subnet_cidr")
+    assert base_cidr == "172.16.0.0/24"
+    assert cluster_cidr == base_cidr
 
 
 # ---------------------------------------------------------------------------
@@ -1492,7 +1508,7 @@ def test_load_arc_config_defaults_and_overrides() -> None:
                         "arc_runner_scale_set_name": "custom-arc-staging",
                         "arc_min_runners": "0",
                         "arc_max_runners": "3",
-                        "arc_analytics_subnet_cidr": "172.16.0.0/22",
+                        "arc_analytics_subnet_cidr": "172.16.0.0/24",
                         "arc_github_app_id": "123456",
                         "arc_github_app_installation_id": "7890123",
                     },
@@ -1503,7 +1519,7 @@ def test_load_arc_config_defaults_and_overrides() -> None:
         assert cfg.enabled is True
         assert cfg.runner_scale_set_name == "custom-arc-staging"
         assert cfg.max_runners == 3
-        assert cfg.analytics_subnet_cidr == "172.16.0.0/22"
+        assert cfg.analytics_subnet_cidr == "172.16.0.0/24"
         assert cfg.github_app_id == "123456"
         assert cfg.github_app_installation_id == "7890123"
         assert cfg.github_app_private_key is not None
@@ -1539,7 +1555,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
             network_env="staging",
             arc=ArcConfig(
                 enabled=True,
-                analytics_subnet_cidr="172.16.0.0/22",
+                analytics_subnet_cidr="172.16.0.0/24",
                 github_app_id="123456",
                 github_app_installation_id="98765432",
                 github_app_private_key=pulumi.Output.secret(pem),
@@ -1677,6 +1693,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
                 "name": "listener",
                 "securityContext": {
                     "allowPrivilegeEscalation": False,
+                    "readOnlyRootFilesystem": True,
                     "capabilities": {"drop": ["ALL"]},
                 },
                 "resources": {
@@ -1758,7 +1775,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
         assert egress[2] == {
-            "to": [{"ipBlock": {"cidr": "172.16.0.0/22"}}],
+            "to": [{"ipBlock": {"cidr": "172.16.0.0/24"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
 
@@ -1891,6 +1908,26 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
             ArcConfig(enabled=False, github_config_url="https://github.com/etalab-ia"),
             "arc_github_config_url invalide",
         ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://github.com/etalab-ia/."),
+            "arc_github_config_url invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://github.com/etalab-ia/.."),
+            "arc_github_config_url invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://github.com/./document-ia-infra"),
+            "arc_github_config_url invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://github.com/../document-ia-infra"),
+            "arc_github_config_url invalide",
+        ),
         ("staging", ArcConfig(enabled=False, min_runners=-1), "Bornes runners ARC"),
         ("staging", ArcConfig(enabled=False, max_runners=0), "Bornes runners ARC"),
         ("staging", ArcConfig(enabled=False, max_runners=6), "Bornes runners ARC"),
@@ -1903,7 +1940,7 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         ),
         (
             "staging",
-            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.1/22"),
+            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.1/24"),
             "arc_analytics_subnet_cidr invalide",
         ),
         (
@@ -1913,7 +1950,7 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         ),
         (
             "prod",
-            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/22"),
+            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/24"),
             "interdit en 'prod'",
         ),
         (
@@ -2033,3 +2070,74 @@ def test_validate_pem_private_key_accepts_pkcs1_pkcs8_and_never_leaks_secret() -
     with pytest.raises(ValueError, match="valeur masquée") as exc_info:
         run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
     assert sentinel not in str(exc_info.value)
+
+
+def test_arc_config_repr_hides_private_key() -> None:
+    """`repr(ArcConfig(...))` masque `github_app_private_key` (défense en profondeur)."""
+    assert "github_app_private_key" not in repr(ArcConfig())
+
+    mocks = DocumentIAMocks()
+    sentinel = "ULTRA_SECRET_REPR_SENTINEL_12345"
+
+    def _check() -> None:
+        cfg = ArcConfig(
+            enabled=True,
+            github_app_id="123456",
+            github_app_installation_id="7890123",
+            github_app_private_key=pulumi.Output.secret(_synthetic_pem(body=sentinel)),
+        )
+        rendered = repr(cfg)
+        assert "github_app_private_key" not in rendered
+        assert sentinel not in rendered
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_arc_config_strips_whitespace_on_scale_set_name_and_github_app_ids() -> None:
+    """`.strip()` est appliqué uniformément sur scale_set_name, app_id et installation_id."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    pem = _synthetic_pem()
+
+    async def _check() -> None:
+        arc_cfg = ArcConfig(
+            enabled=True,
+            runner_scale_set_name="  custom-arc-staging  ",
+            github_app_id="  123456  ",
+            github_app_installation_id="  98765432  ",
+            github_app_private_key=pulumi.Output.secret(pem),
+        )
+        assert validate_arc_config(ctx, arc_cfg) == "custom-arc-staging"
+
+        resources = build_cluster_stack(
+            ctx,
+            ClusterStackConfig(network_env="staging", arc=arc_cfg),
+            pulumi.Output.from_input(_mock_network_output("staging")),
+            network_secrets=pulumi.Output.from_input(_mock_network_secrets("staging")),
+        )
+        await _await_cluster_resources(resources)
+
+        arc = resources["arc"]
+        assert arc is not None
+        assert arc.runner_scale_set_name == "custom-arc-staging"
+
+        secrets_by_name = {
+            s.inputs["metadata"]["name"]: s.inputs
+            for s in mocks.resources_by_type("kubernetes:core/v1:Secret")
+        }
+        arc_secret = secrets_by_name["arc-github-app-secret"]
+        assert is_rpc_secret(arc_secret["stringData"]) is True
+        unwrapped = unwrap_rpc_secret(arc_secret["stringData"])
+        assert unwrapped["github_app_id"] == "123456"
+        assert unwrapped["github_app_installation_id"] == "98765432"
+
+        releases_by_name = {
+            r.inputs["name"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
+        }
+        assert "custom-arc-staging" in releases_by_name
+        assert releases_by_name["custom-arc-staging"]["values"]["runnerScaleSetName"] == (
+            "custom-arc-staging"
+        )
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")

@@ -135,7 +135,7 @@ sequenceDiagram
 | `arc_enabled` | `false` *(opt-in)* | `false` *(opt-in)* | `false` *(opt-in)* |
 | `arc_controller_chart_version` / `arc_scale_set_chart_version` | `"0.15.1"` | `"0.15.1"` | `"0.15.1"` |
 | `arc_min_runners` / `arc_max_runners` | `0` / `2` | `0` / `2` | `0` / `2` |
-| `arc_analytics_subnet_cidr` | `"172.16.0.0/22"` | `None` | `None` *(forbidden in prod)* |
+| `arc_analytics_subnet_cidr` | `"172.16.0.0/24"` | `None` | `None` *(forbidden in prod)* |
 | Pulumi `protect` (Cluster, Pools, Namespaces, Operators, ARC, `letsencrypt-prod`) | `false` | `false` | **`true`** *(Secrets: `false`)* |
 
 ---
@@ -234,7 +234,7 @@ When `cluster:arc_enabled` is `true` (opt-in, `false` by default across all envi
 ### Purpose & DAG Preservation
 
 - **Exclusive scope**: ARC runners in Kapsule execute **only** private PostgreSQL Pulumi stacks (`stacks/postgres_main` with `MAIN_DB_DIRECT_CONNECT=1` on `staging`/`sandbox`/`prod`, and `stacks/postgres_analytics` with `ANALYTICS_DIRECT_CONNECT=1` on `staging` only) without requiring an SSH bastion in CI/CD. External PR jobs are never routed to these runners.
-- **Zero extra stack dependency (`data ∥ cluster` preserved)**: `stacks/cluster` remains strictly dependent on `stacks/network` only. SQL egress uses `NetworkStackOutput.private_subnet_cidr` (`TCP/5432`) for `pg-main`, and an optional explicit CIDR `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/22` in `staging` only; rejected fail-closed in `prod`) for `pg-analytics`.
+- **Zero extra stack dependency (`data ∥ cluster` preserved)**: `stacks/cluster` remains strictly dependent on `stacks/network` only. SQL egress uses `NetworkStackOutput.private_subnet_cidr` (`TCP/5432`) for `pg-main`, and an optional explicit CIDR `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24` in `staging` only; rejected fail-closed in `prod`) for `pg-analytics`.
 - **Zero inbound public exposure**: ARC uses outbound HTTPS (`TCP/443`) long-polling to GitHub via the environment's Scaleway Public Gateway NAT IP. Zero `Ingress` or `LoadBalancer` is created.
 
 ```mermaid
@@ -292,7 +292,7 @@ flowchart TB
 | `arc_runner_scale_set_name` | `None` (`docia-arc-<env>`) | DNS RFC 1123 lowercase slug (`<= 32` chars); used as GitHub Actions `runs-on:` label. |
 | `arc_min_runners` | `0` | Strict integer `>= 0` (`0` recommended for `scale-to-zero`). |
 | `arc_max_runners` | `2` | Strict integer `1 <= max <= 5` and `min <= max`. |
-| `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/22"` in `staging`) | Strict RFC 1918 IPv4 CIDR; forbidden in `prod`. |
+| `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/24"` in `staging`) | Strict RFC 1918 IPv4 CIDR; forbidden in `prod`. |
 | `arc_github_app_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_installation_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_private_key` *(secret)* | `None` | Required when `arc_enabled=true`; loaded via `config.get_secret(...)`, validated PEM PKCS#1/PKCS#8 without leaking content. |

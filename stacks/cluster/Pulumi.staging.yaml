@@ -25,5 +25,5 @@ config:
   cluster:arc_github_config_url: "https://github.com/etalab-ia/document-ia-infra"
   cluster:arc_min_runners: "0"
   cluster:arc_max_runners: "2"
-  cluster:arc_analytics_subnet_cidr: "172.16.0.0/22"
+  cluster:arc_analytics_subnet_cidr: "172.16.0.0/24"
 encryptionsalt: v1:VxFfecqplxY=:v1:7rOCXIw2ohaNgXTE:gttGKymQM8DcUjwZZy6XVkneY36Lsw==
