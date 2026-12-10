@@ -132,14 +132,18 @@ sequenceDiagram
 | `keda_chart_version` | `"2.21.1"` | `"2.21.1"` | `"2.21.1"` |
 | `metrics_enabled` | `true` | `true` | `true` |
 | `k8s_monitoring_chart_version` | `"4.6.2"` | `"4.6.2"` | `"4.6.2"` |
-| Pulumi `protect` (Cluster, Pools, Namespace, Operators, `letsencrypt-prod`) | `false` | `false` | **`true`** |
+| `arc_enabled` | `false` *(opt-in)* | `false` *(opt-in)* | `false` *(opt-in)* |
+| `arc_controller_chart_version` / `arc_scale_set_chart_version` | `"0.15.1"` | `"0.15.1"` | `"0.15.1"` |
+| `arc_min_runners` / `arc_max_runners` | `0` / `2` | `0` / `2` | `0` / `2` |
+| `arc_analytics_subnet_cidr` | `"172.16.0.0/24"` | `None` | `None` *(forbidden in prod)* |
+| Pulumi `protect` (Cluster, Pools, Namespaces, Operators, ARC, `letsencrypt-prod`) | `false` | `false` | **`true`** *(Secrets: `false`)* |
 
 ---
 
 ## 3. Typed Cross-Stack Contracts (`stacks/cluster/outputs.py`)
 
-- **`stack_data` (`ClusterStackOutput` — 9 non-sensitive keys, zero kubeconfig)**:
-  - `boundary`, `kapsule_cluster_id`, `kapsule_version`, `api_system_pool_id`, `workers_pool_id`, `ingress_class_name` (`"traefik"`), `cert_manager_issuer_name` (`"letsencrypt-prod"`), `load_balancer_ip`, `namespaces` (`{env: f"docia-{env}"}`).
+- **`stack_data` (`ClusterStackOutput` — 10 non-sensitive keys, zero kubeconfig / zero ARC secrets)**:
+  - `boundary`, `kapsule_cluster_id`, `kapsule_version`, `api_system_pool_id`, `workers_pool_id`, `ingress_class_name` (`"traefik"`), `cert_manager_issuer_name` (`"letsencrypt-prod"`), `load_balancer_ip`, `namespaces` (`{env: f"docia-{env}"}`), `arc_runner_scale_set_name` (`f"docia-arc-{env}"` when `arc_enabled=true`, `None` otherwise).
 - **`stack_secrets` (`ClusterStackSecrets` — encrypted in Pulumi S3 state)**:
   - `kubeconfig` (cluster admin kubeconfig consumed by `stacks/apps` and `scripts/kubeconfig.sh`).
 - **Helpers**: `get_cluster_stack_output(boundary)` and `get_cluster_stack_secrets(boundary)`.
@@ -220,3 +224,98 @@ When `cluster:metrics_enabled` is `true` (default across all environments), `sta
 - **Kubernetes Secret (`cockpit-metrics-push-secret`)**: stores `NetworkStackSecrets.cockpit_metrics_token` (`write_metrics=True` only) under key `bearerToken` (`pulumi.Output.secret`), referenced by the chart via `secret.create=false` so **zero token ever appears in Helm values**.
 - **Helm Release (`grafana/k8s-monitoring`, pinned to `4.6.2`)**: uses the v4.x schema with `clusterMetrics.enabled=true` (`collector="alloy-metrics"`), `collectors.alloy-metrics` (`presets=["clustered", "statefulset"]`), `telemetryServices.kube-state-metrics` (`deploy=true`), and `alloy-operator` (+ `waitForAlloyRemoval`) all pinned exclusively to the `api-system` pool (`nodeSelector: {"workload": "api-system"}`), while `telemetryServices.{node-exporter,windows-exporter,opencost,kepler}.deploy=false` and `hostMetrics`, `costMetrics`, `podLogsVia*`, `clusterEvents`, `applicationObservability`, `autoInstrumentation` are disabled (**zero DaemonSet on `workers`**).
 - **Multi-Cluster Labeling**: attaches `cluster.name="docia-<env>"` and `extraLabels: {"env": "<env>"}` on all remote-written series so Cockpit Grafana dashboards can filter across `staging`, `sandbox`, `prod`, and `docia-dbt` (`shared`).
+
+---
+
+## GitHub Actions Runner Controller (ARC) — Ephemeral Private CI/CD Runners (`stacks/cluster/arc.py`)
+
+When `cluster:arc_enabled` is `true` (opt-in, `false` by default across all environments), `stacks/cluster` deploys **GitHub Actions Runner Controller (ARC)** in **scale-to-zero ephemeral mode** (`minRunners: 0`, `maxRunners: 2`).
+
+### Purpose & DAG Preservation
+
+- **Exclusive scope**: ARC runners in Kapsule execute **only** private PostgreSQL Pulumi stacks (`stacks/postgres_main` with `MAIN_DB_DIRECT_CONNECT=1` on `staging`/`sandbox`/`prod`, and `stacks/postgres_analytics` with `ANALYTICS_DIRECT_CONNECT=1` on `staging` only) without requiring an SSH bastion in CI/CD. External PR jobs are never routed to these runners.
+- **Zero extra stack dependency (`data ∥ cluster` preserved)**: `stacks/cluster` remains strictly dependent on `stacks/network` only. SQL egress uses `NetworkStackOutput.private_subnet_cidr` (`TCP/5432`) for `pg-main`, and an optional explicit CIDR `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24` in `staging` only; rejected fail-closed in `prod`) for `pg-analytics`.
+- **Zero inbound public exposure**: ARC uses outbound HTTPS (`TCP/443`) long-polling to GitHub via the environment's Scaleway Public Gateway NAT IP. Zero `Ingress` or `LoadBalancer` is created.
+
+```mermaid
+flowchart TB
+    subgraph KAPSULE["Cluster Kapsule (staging | sandbox | prod)"]
+        subgraph NS_SYS["Namespace: arc-systems (nodeSelector: workload=api-system)"]
+            CTRL["gha-runner-scale-set-controller 0.15.1<br/>SA: arc-controller · logLevel=info/json<br/>non-root + readOnlyRootFilesystem"]
+            LIST["AutoscalingListener pod<br/>nodeSelector: workload=api-system<br/>25m/32Mi..100m/128Mi"]
+        end
+
+        subgraph NS_RUN["Namespace: arc-runners (nodeSelector: workload=worker + toleration)"]
+            SEC["Secret: arc-github-app-secret<br/>(github_app_id, installation_id, private_key)<br/>pulumi.Output.secret · protect=False"]
+            POD["Ephemeral Runner Pod (min=0, max=2)<br/>actions-runner:2.338.2@sha256:6d0b...<br/>automountServiceAccountToken: false"]
+            NP["Cilium NetworkPolicies<br/>1. default-deny-all (Ingress+Egress)<br/>2. allow-coredns-egress (:53)<br/>3. netpol-arc-runners"]
+        end
+    end
+
+    PGW["Public Gateway (NAT Egress)"]
+    GH["GitHub API / Scaleway API & S3 / PyPI / Pulumi<br/>(HTTPS :443 public only)"]
+    PG_MAIN[("PG Main (private_subnet_cidr:5432)")]
+    PG_ANA[("PG Analytics (arc_analytics_subnet_cidr:5432)<br/>staging only")]
+
+    CTRL -->|"manages"| LIST
+    CTRL -. "creates/destroys 1 pod per job" .-> POD
+    LIST -->|"HTTPS :443"| PGW
+    POD -->|"HTTPS :443"| PGW --> GH
+    POD -->|"TCP :5432"| PG_MAIN
+    POD -. "TCP :5432 (staging)" .-> PG_ANA
+```
+
+### Security & Isolation Invariants
+
+- **GitHub App authentication only (never personal PATs)**: credentials (`github_app_id`, `github_app_installation_id`, `github_app_private_key`) are stored in a dedicated Kubernetes `Secret` (`arc-github-app-secret` in `arc-runners`, `pulumi.Output.secret(...)`, `protect=False` for rotation) and referenced by name (`githubConfigSecret: "arc-github-app-secret"`). Zero private key ever appears in Helm `values`, exception messages, `stack_data`, or `stack_secrets`.
+- **Hardened ephemeral pods (zero DinD, zero root, zero K8s API access)**:
+  - No `containerMode: dind` or `containerMode: kubernetes`.
+  - `automountServiceAccountToken: false`, `runAsNonRoot: true`, `runAsUser: 1001`, `runAsGroup: 1001`, `fsGroup: 1001`, `seccompProfile.type: RuntimeDefault`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`.
+  - Scheduled strictly on the tainted `workers` pool (`nodeSelector: {"workload": "worker"}` + toleration `workload=worker:NoSchedule`).
+  - Controller and `AutoscalingListener` are pinned to `api-system` (`nodeSelector: {"workload": "api-system"}`) with bounded CPU/RAM and hardened `securityContext`.
+- **Supply-chain pinning**: OCI charts (`oci://ghcr.io/actions/actions-runner-controller-charts/*`) are pinned to SemVer `0.15.1` (never `latest`), and the official runner image is strictly pinned by SHA-256 digest (`ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300`).
+- **Cilium `NetworkPolicy` confinement in `arc-runners`**:
+  1. `default-deny-all`: blocks all Ingress and Egress by default.
+  2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
+  3. `netpol-arc-runners`: `ingress: []`; egress limited to public `TCP/443` (`0.0.0.0/0` excluding RFC 1918, CGNAT `100.64.0.0/10`, and Link-Local/Metadata `169.254.0.0/16`), `private_subnet_cidr:5432`, and (on `staging` only) `arc_analytics_subnet_cidr:5432`.
+- **Fail-closed plan-time validation**: static parameters (chart versions, image digest, GitHub HTTPS repo URL, runner bounds `0 <= min <= max <= 5`, RFC 1918 `arc_analytics_subnet_cidr` forbidden in `prod`, DNS RFC 1123 scale set name) are validated even when `arc_enabled=false`; GitHub App IDs and PEM private key (PKCS#1 or PKCS#8 with matching header/footer) are enforced when `arc_enabled=true`.
+
+### Configuration Reference (`cluster:arc_*`)
+
+| Key (`cluster:*`) | Default | Validation / Notes |
+|---|---|---|
+| `arc_enabled` | `false` | Fail-closed feature flag. When `false`, zero ARC resources are created and `arc_runner_scale_set_name` is `None`. |
+| `arc_controller_chart_version` | `"0.15.1"` | Pinned SemVer OCI chart version (`latest` rejected). |
+| `arc_scale_set_chart_version` | `"0.15.1"` | Pinned SemVer OCI chart version (`latest` rejected). |
+| `arc_runner_image` | `ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b...` | Official `ghcr.io/actions/actions-runner:<semver>@sha256:<64-hex>` (non-zero digest required). |
+| `arc_github_config_url` | `"https://github.com/etalab-ia/document-ia-infra"` | Strict HTTPS GitHub repository URL without trailing slash. |
+| `arc_runner_scale_set_name` | `None` (`docia-arc-<env>`) | DNS RFC 1123 lowercase slug (`<= 32` chars); used as GitHub Actions `runs-on:` label. |
+| `arc_min_runners` | `0` | Strict integer `>= 0` (`0` recommended for `scale-to-zero`). |
+| `arc_max_runners` | `2` | Strict integer `1 <= max <= 5` and `min <= max`. |
+| `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/24"` in `staging`) | Strict RFC 1918 IPv4 CIDR; forbidden in `prod`. |
+| `arc_github_app_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
+| `arc_github_app_installation_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
+| `arc_github_app_private_key` *(secret)* | `None` | Required when `arc_enabled=true`; loaded via `config.get_secret(...)`, validated PEM PKCS#1/PKCS#8 without leaking content. |
+
+### Operational Runbook — GitHub App Setup & Bootstrap
+
+1. **Create a dedicated GitHub App** (e.g. `document-ia-infra-arc`) under the `etalab-ia` organization, installed **only** on `etalab-ia/document-ia-infra`, with minimal repository permissions:
+   - **Administration**: `Read and write`
+   - **Metadata**: `Read-only`
+2. **Download the PEM private key** and configure the encrypted Pulumi stack secrets per environment (never commit plaintext keys):
+   ```bash
+   pulumi -C stacks/cluster config set --stack staging arc_enabled true
+   pulumi -C stacks/cluster config set --stack staging arc_github_app_id "<APP_ID>"
+   pulumi -C stacks/cluster config set --stack staging arc_github_app_installation_id "<INSTALLATION_ID>"
+   pulumi -C stacks/cluster config set --stack staging --secret arc_github_app_private_key < private-key.pem
+   ```
+3. **Bootstrap ARC locally** (repeat for `sandbox` and `prod` once secrets are configured):
+   ```bash
+   make preview stack=cluster env=staging
+   make up stack=cluster env=staging
+   ```
+4. **Verify controller & listener readiness** (with zero idle runner pods in `arc-runners`):
+   ```bash
+   kubectl -n arc-systems get pods -o wide
+   kubectl -n arc-runners get pods,networkpolicy
+   ```
