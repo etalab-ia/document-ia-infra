@@ -19,6 +19,7 @@ from unittest.mock import patch
 import dill
 import pulumi
 import pulumi.dynamic.dynamic as pulumi_dynamic_internal
+import pulumiverse_grafana as grafana
 import pytest
 import yaml
 from pulumi.runtime.rpc import is_rpc_secret, unwrap_rpc_secret
@@ -45,8 +46,10 @@ from observability.cockpit_api import (
 from observability.loaders import (
     LOKI_DATASOURCE_UID_PLACEHOLDER,
     METRICS_DATASOURCE_UID_PLACEHOLDER,
+    REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
     load_alert_rule_groups,
     load_dashboards,
+    render_alert_rule_group_yaml,
     render_dashboard_json,
 )
 from pulumi_mocks import (
@@ -129,6 +132,16 @@ class _FakeConfig:
         if isinstance(val, bool):
             return val
         return str(val).lower() == "true"
+
+    def get_int(self, key: str) -> int | None:
+        val = self._values.get(key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"Configuration {key!r} must be an integer, not bool.")
+        if isinstance(val, int):
+            return val
+        return int(str(val))
 
     def get_object(self, key: str) -> Any:
         return self._values.get(key)
@@ -215,19 +228,233 @@ class _FakeHTTPResponse:
 def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
     """Tous les dashboards réels de `stacks/observability/dashboards/` passent la validation."""
     dashboards = load_dashboards(_OBS_STACK_DIR / "dashboards")
-    assert len(dashboards) >= 1
-    assert [d.uid for d in dashboards] == ["docia-cockpit-logs-overview"]
-    assert dashboards[0].title == "Document IA — Cockpit Logs Overview"
+    assert [d.uid for d in dashboards] == [
+        "docia-api-monitoring",
+        "docia-cockpit-logs-overview",
+        "docia-cronjobs-monitoring",
+        "docia-k8s-resources-autoscaling",
+        "docia-platform-status",
+        "docia-worker-monitoring",
+    ]
+    by_uid = {d.uid: d for d in dashboards}
+    assert by_uid["docia-api-monitoring"].title == "Document IA — API Monitoring"
+    assert by_uid["docia-cockpit-logs-overview"].title == "Document IA — Cockpit Logs Overview"
+    assert by_uid["docia-cronjobs-monitoring"].title == "Document IA — CronJobs Monitoring"
+    assert (
+        by_uid["docia-k8s-resources-autoscaling"].title
+        == "Document IA — K8s Resources & Worker Autoscaling"
+    )
+    assert by_uid["docia-platform-status"].title == "Document IA — Platform Status"
+    assert by_uid["docia-worker-monitoring"].title == "Document IA — Worker Monitoring"
 
-    rendered = render_dashboard_json(dashboards[0], "resolved-loki-uid-123")
-    assert LOKI_DATASOURCE_UID_PLACEHOLDER not in rendered
-    parsed = json.loads(rendered)
-    assert parsed["uid"] == "docia-cockpit-logs-overview"
-    assert len(parsed["panels"]) == 2
-    for panel in parsed["panels"]:
-        assert panel["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
-        for target in panel["targets"]:
-            assert target["datasource"] == {"type": "loki", "uid": "resolved-loki-uid-123"}
+    expected_panel_counts = {
+        "docia-api-monitoring": 16,
+        "docia-cockpit-logs-overview": 9,
+        "docia-cronjobs-monitoring": 11,
+        "docia-k8s-resources-autoscaling": 11,
+        "docia-platform-status": 13,
+        "docia-worker-monitoring": 15,
+    }
+    expected_vars = {
+        "docia-api-monitoring": {"interval", "env"},
+        "docia-cockpit-logs-overview": {"env", "app", "level", "search"},
+        "docia-cronjobs-monitoring": {"env", "job"},
+        "docia-k8s-resources-autoscaling": {"env", "namespace"},
+        "docia-platform-status": {"env"},
+        "docia-worker-monitoring": {"env", "interval", "workflow_id"},
+    }
+    allowed_datasources = {
+        ("loki", "resolved-loki-uid-123"),
+        ("prometheus", "resolved-metrics-uid-456"),
+        ("datasource", "-- Mixed --"),
+    }
+    for uid, dashboard in by_uid.items():
+        rendered = render_dashboard_json(
+            dashboard,
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+        assert LOKI_DATASOURCE_UID_PLACEHOLDER not in rendered
+        assert METRICS_DATASOURCE_UID_PLACEHOLDER not in rendered
+        assert "{job=" not in rendered
+        assert "P8E80F9AEF21F6940" not in rendered
+        assert 'method="POST|PUT|PATCH|DELETE"' not in rendered
+        parsed = json.loads(rendered)
+        assert parsed["uid"] == uid
+        assert len(parsed["panels"]) == expected_panel_counts[uid]
+        templating_vars = {var["name"]: var for var in parsed["templating"]["list"]}
+        assert set(templating_vars.keys()) == expected_vars[uid]
+        for panel in parsed["panels"]:
+            if panel.get("type") == "row":
+                continue
+            p_ds = panel["datasource"]
+            assert (p_ds["type"], p_ds["uid"]) in allowed_datasources
+            for target in panel["targets"]:
+                t_ds = target["datasource"]
+                assert (t_ds["type"], t_ds["uid"]) in {
+                    ("loki", "resolved-loki-uid-123"),
+                    ("prometheus", "resolved-metrics-uid-456"),
+                }
+
+
+def test_cronjobs_monitoring_dashboard_queries_and_cockpit_dbt_selector() -> None:
+    """Vérifie les requêtes clés de `docia-cronjobs-monitoring` et le fix dbt dans Cockpit."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+
+    cronjobs_doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-cronjobs-monitoring"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    assert cronjobs_doc["editable"] is False
+    assert cronjobs_doc["timezone"] == "utc"
+    assert cronjobs_doc["time"] == {"from": "now-7d", "to": "now"}
+    assert cronjobs_doc["refresh"] == "5m"
+
+    templating_vars = {var["name"]: var for var in cronjobs_doc["templating"]["list"]}
+    assert templating_vars["env"]["multi"] is True
+    assert templating_vars["env"]["includeAll"] is True
+    assert templating_vars["env"]["allValue"] == ".+"
+    assert templating_vars["job"]["multi"] is True
+    assert templating_vars["job"]["includeAll"] is True
+    assert templating_vars["job"]["allValue"] == "RemovePPI|ReplicateAnalytics|dbt-transform"
+
+    all_exprs = [
+        target["expr"] for panel in cronjobs_doc["panels"] for target in panel.get("targets", [])
+    ]
+    joined_exprs = "\n".join(all_exprs)
+
+    for required_fragment in (
+        'app="document-ia-task-scheduler"',
+        'service="dbt-transform"',
+        'service=~"$job"',
+        'task_name=~"$job"',
+        "elapsed_time_ms",
+        "duration_s",
+        "pass_count",
+        "warn_count",
+        "error_count",
+        "skip_count",
+        'status="failed"',
+        'level=~"error|warning"',
+        "kube_job_status_failed",
+        "kube_cronjob_status_last_successful_time",
+        "kube_cronjob_spec_suspend",
+    ):
+        assert required_fragment in joined_exprs, f"Fragment manquant : {required_fragment}"
+
+    logs_panels = [panel for panel in cronjobs_doc["panels"] if panel["type"] == "logs"]
+    assert len(logs_panels) == 2
+    for log_panel in logs_panels:
+        opts = log_panel["options"]
+        assert opts["enableLogDetails"] is True
+        assert opts["prettifyLogMessage"] is True
+        assert opts["wrapLogMessage"] is True
+        assert opts["sortOrder"] == "Descending"
+
+    # Vérifie la correction connexe dans `cockpit-logs-overview.json` (panel 8)
+    cockpit_doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-cockpit-logs-overview"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    panel_8 = next(panel for panel in cockpit_doc["panels"] if panel["id"] == 8)
+    target_b = next(target for target in panel_8["targets"] if target["refId"] == "B")
+    assert 'app="dbt-transform"' not in target_b["expr"]
+    assert 'service="dbt-transform"' in target_b["expr"]
+    assert target_b["legendFormat"] == "{{service}} — {{level}} ({{env}})"
+
+
+def test_platform_status_dashboard_structure_and_queries() -> None:
+    """Vérifie la structure, les seuils feux tricolores et requêtes de `docia-platform-status`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    doc = json.loads(
+        render_dashboard_json(
+            dashboards["docia-platform-status"],
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+        )
+    )
+    assert doc["editable"] is False
+    assert doc["timezone"] == "browser"
+    assert doc["refresh"] == "30s"
+    assert doc["time"] == {"from": "now-3h", "to": "now"}
+    assert doc["tags"] == ["document-ia", "status", "overview"]
+    assert doc["links"] == [
+        {
+            "asDropdown": False,
+            "icon": "external link",
+            "includeVars": True,
+            "keepTime": True,
+            "tags": ["document-ia"],
+            "targetBlank": False,
+            "title": "Dashboards Document IA",
+            "type": "dashboards",
+        }
+    ]
+
+    env_var = doc["templating"]["list"][0]
+    assert env_var["name"] == "env"
+    assert env_var["multi"] is False
+    assert env_var["includeAll"] is False
+    assert env_var["current"]["value"] == "staging"
+    assert [opt["value"] for opt in env_var["options"]] == ["staging", "sandbox", "prod"]
+
+    panels_by_id = {panel["id"]: panel for panel in doc["panels"]}
+    assert len(panels_by_id) == 13
+
+    # Row 1 : 6 feux tricolores alignés sur les seuils d'alertes Loki
+    expected_row1_thresholds = {
+        1: [None, 1, 3],
+        2: [None, 0.05, 0.1],
+        3: [None, 50, 150],
+        4: [None, 1, 3],
+        5: [None, 0.1, 0.2],
+        6: [None, 1],
+    }
+    for panel_id, expected_steps in expected_row1_thresholds.items():
+        panel = panels_by_id[panel_id]
+        assert panel["type"] == "stat"
+        assert panel["datasource"]["type"] == "loki"
+        assert panel["options"]["colorMode"] == "background"
+        assert panel["options"]["graphMode"] == "none"
+        steps = [step["value"] for step in panel["fieldConfig"]["defaults"]["thresholds"]["steps"]]
+        assert steps == expected_steps
+
+    # Row 2 : 4 métriques Prometheus K8s
+    expected_row2_metrics = {
+        7: "kube_deployment_status_replicas_available",
+        8: "kube_deployment_status_replicas_available",
+        9: "kube_pod_container_status_restarts_total",
+        10: "kube_job_status_failed",
+    }
+    for panel_id, metric_name in expected_row2_metrics.items():
+        panel = panels_by_id[panel_id]
+        assert panel["type"] == "stat"
+        assert panel["datasource"]["type"] == "prometheus"
+        assert metric_name in panel["targets"][0]["expr"]
+
+    # Row 4 : panel logs unifié à 5 targets
+    logs_panel = panels_by_id[13]
+    assert logs_panel["type"] == "logs"
+    assert logs_panel["options"]["enableLogDetails"] is True
+    assert logs_panel["options"]["prettifyLogMessage"] is True
+    assert logs_panel["options"]["wrapLogMessage"] is True
+    assert logs_panel["options"]["sortOrder"] == "Descending"
+    assert len(logs_panel["targets"]) == 5
+    joined_log_exprs = "\n".join(t["expr"] for t in logs_panel["targets"])
+    for fragment in (
+        'app="document-ia-api"',
+        'app="document-ia-worker"',
+        "moved to DLQ",
+        'app="document-ia-task-scheduler"',
+        'service="dbt-transform"',
+    ):
+        assert fragment in joined_log_exprs
 
 
 def test_load_dashboards_sorts_alphabetically_and_rejects_duplicates(tmp_path: Path) -> None:
@@ -322,15 +549,288 @@ def test_load_dashboards_rejects_embedded_secrets(tmp_path: Path, secret_payload
         load_dashboards(tmp_path)
 
 
+def test_render_dashboard_json_fails_closed_on_unresolved_docia_placeholder(tmp_path: Path) -> None:
+    """`render_dashboard_json` échoue fail-closed sur placeholder `${DOCIA_...}` inconnu."""
+    doc = _valid_dashboard_dict(uid="unknown-placeholder")
+    doc["panels"][0]["title"] = "Broken ${DOCIA_UNKNOWN_SETTING}"
+    (tmp_path / "broken.json").write_text(json.dumps(doc), encoding="utf-8")
+    loaded = load_dashboards(tmp_path)[0]
+
+    with pytest.raises(ValueError, match=r"Placeholder\(s\) non résolu\(s\)"):
+        render_dashboard_json(loaded, "resolved-loki-uid-123")
+
+
+def test_render_dashboard_json_injects_redis_lag_threshold_as_int_in_platform_status() -> None:
+    """Injecte `redis_lag_alert_threshold` en entier JSON dans `platform-status.json`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    platform_dash = dashboards["docia-platform-status"]
+
+    rendered = render_dashboard_json(
+        platform_dash,
+        "resolved-loki-uid-123",
+        metrics_datasource_uid="resolved-metrics-uid-456",
+        redis_lag_alert_threshold=300,
+    )
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered
+    parsed = json.loads(rendered)
+    panel_3 = next(p for p in parsed["panels"] if p["id"] == 3)
+    red_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][2]
+    assert red_step["value"] == 300
+    assert type(red_step["value"]) is int
+    assert "> 300" in panel_3["description"]
+
+    for bad_threshold in (0, -10, True):
+        with pytest.raises(ValueError, match="redis_lag_alert_threshold"):
+            render_dashboard_json(
+                platform_dash,
+                "resolved-loki-uid-123",
+                metrics_datasource_uid="resolved-metrics-uid-456",
+                redis_lag_alert_threshold=cast(Any, bad_threshold),
+            )
+
+
+def test_real_repo_dashboards_have_no_unused_templating_variables() -> None:
+    """Chaque variable Grafana de `templating.list` est référencée dans les panels ou variables."""
+    for dashboard in load_dashboards(_OBS_STACK_DIR / "dashboards"):
+        doc = dashboard.raw_document
+        variables = doc.get("templating", {}).get("list", [])
+        panels_blob = json.dumps(doc["panels"], ensure_ascii=False)
+        for idx, var in enumerate(variables):
+            var_name = var["name"]
+            other_vars_blob = json.dumps(
+                [v for i, v in enumerate(variables) if i != idx],
+                ensure_ascii=False,
+            )
+            haystack = f"{panels_blob}\n{other_vars_blob}"
+            assert f"${var_name}" in haystack or f"${{{var_name}}}" in haystack, (
+                f"Variable Grafana morte {var_name!r} dans le dashboard {dashboard.uid!r}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # 2. Chargeur Règles Loki YAML (`loaders.load_alert_rule_groups`)
 # ---------------------------------------------------------------------------
 
 
 def test_real_repo_alerts_dir_loads_cleanly() -> None:
-    """Le dossier `stacks/observability/alerts/` charge proprement (prêt pour #22)."""
+    """Le dossier `stacks/observability/alerts/` charge et valide les groupes réels du dépôt."""
     groups = load_alert_rule_groups(_OBS_STACK_DIR / "alerts")
-    assert groups == []
+    assert [g.name for g in groups] == [
+        "document-ia-api-alerts",
+        "document-ia-cronjobs-alerts",
+        "document-ia-redis-pipeline-alerts",
+        "document-ia-worker-alerts",
+    ]
+    by_name = {g.name: g for g in groups}
+
+    # 1. Groupe API (`api-alerts.yaml`)
+    api_group = by_name["document-ia-api-alerts"]
+    assert api_group.rule_count == 2
+    api_parsed = yaml.safe_load(api_group.canonical_yaml)
+    assert api_parsed["name"] == "document-ia-api-alerts"
+    assert api_parsed["interval"] == "1m"
+    api_rules_by_name = {rule["alert"]: rule for rule in api_parsed["rules"]}
+    assert list(api_rules_by_name.keys()) == [
+        "DocumentIAApiHigh5xxRate",
+        "DocumentIAApiHealthDegraded",
+    ]
+    api_rule = api_rules_by_name["DocumentIAApiHigh5xxRate"]
+    expected_api_expr = (
+        "(sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", status_code=~"5..", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) '
+        "/ sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m]))) >= 0.1 '
+        "and sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", status_code=~"5..", '
+        'normalized_path=~"/api/.*", normalized_path!="/api/v1/health"}[5m])) >= 5'
+    )
+    assert api_rule["expr"] == expected_api_expr
+    assert api_rule["for"] == "2m"
+    assert api_rule["labels"] == {"severity": "critical", "component": "api"}
+    assert (
+        api_rule["annotations"]["summary"]
+        == "Taux d'erreurs HTTP 5xx élevé sur document-ia-api ({{ $labels.env }})"
+    )
+    assert "{{ $value | humanizePercentage }}" in api_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in api_rule["annotations"]["description"]
+    assert "Document IA — API Monitoring" in api_rule["annotations"]["description"]
+
+    health_rule = api_rules_by_name["DocumentIAApiHealthDegraded"]
+    expected_health_expr = (
+        "sum by (env) (count_over_time("
+        '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health", '
+        'status_code=~"5.."}[5m])) >= 3'
+    )
+    assert health_rule["expr"] == expected_health_expr
+    assert health_rule["for"] == "1m"
+    assert health_rule["labels"] == {"severity": "critical", "component": "api"}
+    assert (
+        health_rule["annotations"]["summary"]
+        == "Healthcheck /api/v1/health en erreur sur document-ia-api ({{ $labels.env }})"
+    )
+    assert "{{ $value }}" in health_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in health_rule["annotations"]["description"]
+    assert "/api/v1/health" in health_rule["annotations"]["description"]
+    assert "Document IA — API Monitoring" in health_rule["annotations"]["description"]
+
+    # 2. Groupe CronJobs (`cronjobs-alerts.yaml`)
+    group = by_name["document-ia-cronjobs-alerts"]
+    assert group.rule_count == 3
+
+    parsed = yaml.safe_load(group.canonical_yaml)
+    assert parsed["name"] == "document-ia-cronjobs-alerts"
+    assert parsed["interval"] == "1m"
+
+    rules_by_name = {rule["alert"]: rule for rule in parsed["rules"]}
+    assert list(rules_by_name.keys()) == [
+        "DocumentIACronJobTaskFailed",
+        "DocumentIADbtTransformFailed",
+        "DocumentIADbtFreshnessWarning",
+    ]
+
+    expected_rules = {
+        "DocumentIACronJobTaskFailed": (
+            "sum by (env, task_name) (count_over_time("
+            '{app="document-ia-task-scheduler", logger="aggregator", status="failed"}[5m])) > 0',
+            "critical",
+        ),
+        "DocumentIADbtTransformFailed": (
+            "sum by (env, service) (count_over_time("
+            '{service="dbt-transform", level="error"}[5m])) > 0',
+            "critical",
+        ),
+        "DocumentIADbtFreshnessWarning": (
+            "sum by (env, service) (count_over_time("
+            '{service="dbt-transform", level="warning"}'
+            ' | json | event="freshness_guard_failed" [5m])) > 0',
+            "warning",
+        ),
+    }
+    for alert_name, (expected_expr, expected_severity) in expected_rules.items():
+        rule = rules_by_name[alert_name]
+        assert rule["expr"] == expected_expr
+        assert rule["for"] == "0s"
+        assert rule["labels"] == {"severity": expected_severity, "component": "cronjobs"}
+        assert (
+            isinstance(rule["annotations"]["summary"], str)
+            and rule["annotations"]["summary"].strip()
+        )
+        assert (
+            isinstance(rule["annotations"]["description"], str)
+            and rule["annotations"]["description"].strip()
+        )
+        assert "Document IA — CronJobs Monitoring" in rule["annotations"]["description"]
+        assert "{{ $labels.env }}" in rule["annotations"]["summary"]
+        assert "{{ $labels.env }}" in rule["annotations"]["description"]
+        assert "{{ $value }}" in rule["annotations"]["description"]
+        assert "5 dernières minutes" in rule["annotations"]["description"]
+
+    assert (
+        "{{ $labels.task_name }}"
+        in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["summary"]
+    )
+    assert (
+        "{{ $labels.task_name }}"
+        in rules_by_name["DocumentIACronJobTaskFailed"]["annotations"]["description"]
+    )
+
+    # 3. Groupe Redis Pipeline (`redis-pipeline-alerts.yaml`)
+    redis_group = by_name["document-ia-redis-pipeline-alerts"]
+    assert redis_group.rule_count == 2
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER in redis_group.canonical_yaml
+
+    rendered_150, sha_150 = render_alert_rule_group_yaml(
+        redis_group,
+        redis_lag_alert_threshold=150,
+    )
+    rendered_300, sha_300 = render_alert_rule_group_yaml(
+        redis_group,
+        redis_lag_alert_threshold=300,
+    )
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered_150
+    assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered_300
+    assert sha_150 != sha_300
+
+    redis_parsed = yaml.safe_load(rendered_150)
+    assert redis_parsed["name"] == "document-ia-redis-pipeline-alerts"
+    assert redis_parsed["interval"] == "1m"
+    redis_rules_by_name = {rule["alert"]: rule for rule in redis_parsed["rules"]}
+    assert list(redis_rules_by_name.keys()) == [
+        "DocumentIARedisStreamHighLag",
+        "DocumentIARedisDlqGrowth",
+    ]
+    redis_rule = redis_rules_by_name["DocumentIARedisStreamHighLag"]
+    expected_redis_expr = (
+        "max by (env) (last_over_time("
+        '{app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} '
+        '| json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" '
+        '| unwrap metrics_nb_execution_undelivered | __error__="" [5m])) > 150'
+    )
+    assert redis_rule["expr"] == expected_redis_expr
+    assert '| unwrap metrics_nb_execution_undelivered | __error__=""' in redis_rule["expr"]
+    assert redis_rule["for"] == "5m"
+    assert redis_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
+    assert (
+        redis_rule["annotations"]["summary"]
+        == "Lag Redis Streams élevé sur document-ia ({{ $labels.env }})"
+    )
+    assert "> 150" in redis_rule["annotations"]["description"]
+    assert "{{ $value }}" in redis_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in redis_rule["annotations"]["description"]
+    assert (
+        "Document IA — K8s Resources & Worker Autoscaling"
+        in redis_rule["annotations"]["description"]
+    )
+    assert "> 300" in rendered_300
+
+    dlq_rule = redis_rules_by_name["DocumentIARedisDlqGrowth"]
+    expected_dlq_expr = (
+        "sum by (env) (count_over_time("
+        '{app="document-ia-worker", logger!="aggregator", level="WARNING"} '
+        '|= "moved to DLQ" [10m])) >= 3'
+    )
+    assert dlq_rule["expr"] == expected_dlq_expr
+    assert dlq_rule["for"] == "0s"
+    assert dlq_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
+    assert (
+        dlq_rule["annotations"]["summary"]
+        == "Messages envoyés en DLQ Redis sur document-ia-worker ({{ $labels.env }})"
+    )
+    assert "{{ $value }}" in dlq_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in dlq_rule["annotations"]["description"]
+    assert "moved to DLQ" in dlq_rule["annotations"]["description"]
+
+    # 4. Groupe Worker (`worker-alerts.yaml`)
+    worker_group = by_name["document-ia-worker-alerts"]
+    assert worker_group.rule_count == 1
+    worker_parsed = yaml.safe_load(worker_group.canonical_yaml)
+    assert worker_parsed["name"] == "document-ia-worker-alerts"
+    assert worker_parsed["interval"] == "1m"
+    assert len(worker_parsed["rules"]) == 1
+    worker_rule = worker_parsed["rules"][0]
+    assert worker_rule["alert"] == "DocumentIAWorkflowHighFailureRate"
+    expected_worker_expr = (
+        "(sum by (env, workflow_id) (count_over_time("
+        '{app="document-ia-worker", logger="aggregator", status="failed", '
+        'workflow_id=~".+"}[10m])) / sum by (env, workflow_id) (count_over_time('
+        '{app="document-ia-worker", logger="aggregator", '
+        'workflow_id=~".+"}[10m]))) >= 0.2 and sum by (env, workflow_id) ('
+        'count_over_time({app="document-ia-worker", logger="aggregator", '
+        'status="failed", workflow_id=~".+"}[10m])) >= 5'
+    )
+    assert worker_rule["expr"] == expected_worker_expr
+    assert worker_rule["for"] == "1m"
+    assert worker_rule["labels"] == {"severity": "critical", "component": "worker"}
+    assert (
+        worker_rule["annotations"]["summary"]
+        == "Taux d'échec élevé sur le workflow {{ $labels.workflow_id }} ({{ $labels.env }})"
+    )
+    assert "{{ $labels.workflow_id }}" in worker_rule["annotations"]["description"]
+    assert "{{ $labels.env }}" in worker_rule["annotations"]["description"]
+    assert "{{ $value | humanizePercentage }}" in worker_rule["annotations"]["description"]
+    assert "Document IA — Worker Monitoring" in worker_rule["annotations"]["description"]
 
 
 def test_load_alert_rule_groups_sorts_and_computes_deterministic_sha256(tmp_path: Path) -> None:
@@ -405,6 +905,40 @@ def test_load_alert_rule_groups_rejects_duplicates_empty_rules_and_secrets(tmp_p
 
 
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("bad_threshold", [0, -1, True, False, "150"])
+def test_render_alert_rule_group_yaml_rejects_invalid_threshold(
+    tmp_path: Path,
+    bad_threshold: Any,
+) -> None:
+    """`render_alert_rule_group_yaml` rejette tout seuil non-entier, booléen ou < 1."""
+    (tmp_path / "redis.yaml").write_text(
+        _valid_rule_group_yaml(
+            name="docia-redis",
+            expr=f'count_over_time({{app="api"}}[5m]) > {REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER}',
+        ),
+        encoding="utf-8",
+    )
+    group = load_alert_rule_groups(tmp_path)[0]
+    with pytest.raises(ValueError, match="redis_lag_alert_threshold"):
+        render_alert_rule_group_yaml(group, redis_lag_alert_threshold=bad_threshold)
+
+
+def test_render_alert_rule_group_yaml_fails_closed_on_unresolved_placeholder(
+    tmp_path: Path,
+) -> None:
+    """`render_alert_rule_group_yaml` échoue si un placeholder `${DOCIA_...}` reste non résolu."""
+    (tmp_path / "bad-ph.yaml").write_text(
+        _valid_rule_group_yaml(
+            name="docia-unknown-ph",
+            expr='count_over_time({app="api"}[5m]) > ${DOCIA_UNKNOWN_THRESHOLD}',
+        ),
+        encoding="utf-8",
+    )
+    group = load_alert_rule_groups(tmp_path)[0]
+    with pytest.raises(ValueError, match=r"Placeholder\(s\) non résolu\(s\)"):
+        render_alert_rule_group_yaml(group, redis_lag_alert_threshold=150)
+
+
 # 3. Configuration, `Pulumi.shared.yaml`, Guards & Validation URL/SSRF
 # ---------------------------------------------------------------------------
 
@@ -444,6 +978,7 @@ def test_pulumi_shared_yaml_loads_and_validates_without_secrets_or_emails() -> N
     assert cfg.webhook_type == "slack"
     assert cfg.webhook_send_resolved is True
     assert cfg.webhook_url is None
+    assert cfg.redis_lag_alert_threshold == 150
 
     validate_observability_config(_shared_context(), cfg)
 
@@ -455,6 +990,12 @@ def test_load_observability_config_defaults_and_type_checks() -> None:
     assert cfg.webhook_type == "slack"
     assert cfg.webhook_send_resolved is True
     assert cfg.webhook_url is None
+    assert cfg.redis_lag_alert_threshold == 150
+
+    cfg_override = load_observability_config(
+        cast(pulumi.Config, _FakeConfig({"redis_lag_alert_threshold": 300}))
+    )
+    assert cfg_override.redis_lag_alert_threshold == 300
 
     with pytest.raises(ValueError, match="liste de chaînes"):
         load_observability_config(
@@ -492,6 +1033,26 @@ def test_load_observability_config_defaults_and_type_checks() -> None:
             "shared",
             ObservabilityStackConfig(preconfigured_alert_products=cast(Any, "Redis")),
             "pas une chaîne brute",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=0),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=-1),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=True),
+            "redis_lag_alert_threshold",
+        ),
+        (
+            "shared",
+            ObservabilityStackConfig(redis_lag_alert_threshold=cast(Any, "150")),
+            "redis_lag_alert_threshold",
         ),
     ],
 )
@@ -659,18 +1220,28 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert getattr(resources["grafana_folder"], "_protect", None) is False
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        assert len(dashboards) == 1
-        assert dashboards[0].name == "dashboard-docia-cockpit-logs-overview"
-        assert dashboards[0].inputs["folder"] == "document-ia"
-        assert dashboards[0].inputs["overwrite"] is True
-        config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert config_json["uid"] == "docia-cockpit-logs-overview"
-        assert LOKI_DATASOURCE_UID_PLACEHOLDER not in dashboards[0].inputs["configJson"]
-        assert (
-            config_json["panels"][0]["datasource"]["uid"]
-            == "mock-ds-uid-logs-documentia-shared - fr-par"
-        )
-        assert getattr(resources["dashboards"][0], "_protect", None) is False
+        assert sorted(d.name for d in dashboards) == [
+            "dashboard-docia-api-monitoring",
+            "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-cronjobs-monitoring",
+            "dashboard-docia-k8s-resources-autoscaling",
+            "dashboard-docia-platform-status",
+            "dashboard-docia-worker-monitoring",
+        ]
+        for idx, dash in enumerate(dashboards):
+            assert dash.inputs["folder"] == "document-ia"
+            assert dash.inputs["overwrite"] is True
+            config_json = json.loads(dash.inputs["configJson"])
+            assert LOKI_DATASOURCE_UID_PLACEHOLDER not in dash.inputs["configJson"]
+            assert METRICS_DATASOURCE_UID_PLACEHOLDER not in dash.inputs["configJson"]
+            first_data_panel = next(
+                panel for panel in config_json["panels"] if panel.get("type") != "row"
+            )
+            assert first_data_panel["datasource"]["uid"] in {
+                "mock-ds-uid-logs-documentia-shared - fr-par",
+                "mock-ds-uid-metrics-documentia-shared - fr-par",
+            }
+            assert getattr(resources["dashboards"][idx], "_protect", None) is False
 
         # 4. AlertManager Scaleway : 0 email (`contactPoints=[]`), 4 produits filtrés & triés
         am_list = mocks.resources_by_type("scaleway:observability/alertManager:AlertManager")
@@ -704,10 +1275,30 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         }
         assert getattr(resources["cockpit_rules_token"], "_protect", None) is False
 
-        # 6. Aucune ressource dynamique Webhook ni RuleGroup instanciée sans config/fichiers
+        # 6. Aucun Webhook sans config, mais les RuleGroups réels du dépôt sont provisionnés
         assert resources["alertmanager_webhook"] is None
-        assert resources["rule_groups"] == []
-        assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+        expected_rule_group_names = [
+            "loki-rule-group-document-ia-api-alerts",
+            "loki-rule-group-document-ia-cronjobs-alerts",
+            "loki-rule-group-document-ia-redis-pipeline-alerts",
+            "loki-rule-group-document-ia-worker-alerts",
+        ]
+        assert len(resources["rule_groups"]) == 4
+        for rg in resources["rule_groups"]:
+            await resolve_output(rg.id)
+            assert getattr(rg, "_protect", None) is False
+        assert [getattr(rg, "_name", "") for rg in resources["rule_groups"]] == (
+            expected_rule_group_names
+        )
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert sorted(r.name for r in dynamic_resources) == expected_rule_group_names
+        redis_rg = next(
+            r
+            for r in dynamic_resources
+            if r.name == "loki-rule-group-document-ia-redis-pipeline-alerts"
+        )
+        assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in redis_rg.inputs["canonical_yaml"]
+        assert "> 150" in redis_rg.inputs["canonical_yaml"]
 
         # 7. Contrat ObservabilityStackOutput exact (5 clés, 100 % non sensible)
         expected_keys = set(ObservabilityStackOutput.__annotations__)
@@ -716,7 +1307,14 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert resolved_data == {
             "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
             "grafana_folder_uid": "document-ia",
-            "dashboard_uids": ["docia-cockpit-logs-overview"],
+            "dashboard_uids": [
+                "docia-api-monitoring",
+                "docia-cockpit-logs-overview",
+                "docia-cronjobs-monitoring",
+                "docia-k8s-resources-autoscaling",
+                "docia-platform-status",
+                "docia-worker-monitoring",
+            ],
             "alert_manager_enabled": True,
             "alert_manager_webhook_configured": False,
         }
@@ -939,7 +1537,14 @@ def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
     expected: ObservabilityStackOutput = {
         "grafana_url": f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud",
         "grafana_folder_uid": "document-ia",
-        "dashboard_uids": ["docia-cockpit-logs-overview"],
+        "dashboard_uids": [
+            "docia-api-monitoring",
+            "docia-cockpit-logs-overview",
+            "docia-cronjobs-monitoring",
+            "docia-k8s-resources-autoscaling",
+            "docia-platform-status",
+            "docia-worker-monitoring",
+        ],
         "alert_manager_enabled": True,
         "alert_manager_webhook_configured": False,
     }
@@ -950,6 +1555,49 @@ def test_get_observability_stack_output_reads_shared_stack_reference() -> None:
         assert resolved == expected
 
     run_with_pulumi_mocks(mocks, _scenario, project="apps", stack="staging")
+
+
+def test_build_observability_stack_injects_custom_redis_lag_alert_threshold() -> None:
+    """`ObservabilityStackConfig(redis_lag_alert_threshold=300)` propage `300` à Loki et Grafana."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig(redis_lag_alert_threshold=300)
+
+    async def _scenario() -> None:
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+        for dash in resources["dashboards"]:
+            await resolve_output(dash.config_json)
+        for rg in resources["rule_groups"]:
+            await resolve_output(rg.id)
+
+        dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        redis_rg = next(
+            r
+            for r in dynamic_resources
+            if r.name == "loki-rule-group-document-ia-redis-pipeline-alerts"
+        )
+        canonical_yaml = redis_rg.inputs["canonical_yaml"]
+        assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in canonical_yaml
+        assert "> 300" in canonical_yaml
+        assert "> 150" not in canonical_yaml
+
+        dash_resources = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
+        platform_dash = next(
+            d for d in dash_resources if d.name == "dashboard-docia-platform-status"
+        )
+        parsed_dash = json.loads(platform_dash.inputs["configJson"])
+        panel_3 = next(p for p in parsed_dash["panels"] if p["id"] == 3)
+        red_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][2]
+        assert red_step["value"] == 300
+        assert type(red_step["value"]) is int
+        assert "> 300" in panel_3["description"]
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
 
 
 # ---------------------------------------------------------------------------
@@ -982,15 +1630,56 @@ def test_render_alertmanager_webhook_yaml_produces_valid_zero_email_yaml(webhook
 
     inner = yaml.safe_load(outer["alertmanager_config"])
     assert inner["route"]["receiver"] == "document-ia-webhook"
-    receivers = inner["receivers"]
-    assert len(receivers) == 1
-    assert "email_configs" not in receivers[0]
-    if webhook_type == "slack":
-        assert receivers[0]["slack_configs"][0]["api_url"] == _MOCK_WEBHOOK_URL
-        assert receivers[0]["slack_configs"][0]["send_resolved"] is True
-    else:
-        assert receivers[0]["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
-        assert receivers[0]["webhook_configs"][0]["send_resolved"] is True
+    routes = inner["route"]["routes"]
+    assert len(routes) == 1
+    assert routes[0]["matchers"] == ['component="cronjobs"']
+    assert routes[0]["receiver"] == "document-ia-webhook-no-resolved"
+    assert routes[0]["group_by"] == ["alertname", "env", "task_name", "service"]
+    assert routes[0]["group_wait"] == "10s"
+    assert routes[0]["group_interval"] == "1m"
+    assert routes[0]["repeat_interval"] == "4h"
+
+    receivers = {r["name"]: r for r in inner["receivers"]}
+    assert list(receivers.keys()) == [
+        "document-ia-webhook",
+        "document-ia-webhook-no-resolved",
+    ]
+    for receiver_name, expected_resolved in (
+        ("document-ia-webhook", True),
+        ("document-ia-webhook-no-resolved", False),
+    ):
+        receiver = receivers[receiver_name]
+        assert "email_configs" not in receiver
+        if webhook_type == "slack":
+            assert receiver["slack_configs"][0]["api_url"] == _MOCK_WEBHOOK_URL
+            assert receiver["slack_configs"][0]["send_resolved"] is expected_resolved
+        else:
+            assert receiver["webhook_configs"][0]["url"] == _MOCK_WEBHOOK_URL
+            assert receiver["webhook_configs"][0]["send_resolved"] is expected_resolved
+
+
+@pytest.mark.parametrize("webhook_type", ["slack", "generic"])
+def test_render_alertmanager_webhook_yaml_send_resolved_false_applies_to_both_receivers(
+    webhook_type: str,
+) -> None:
+    """Avec `send_resolved=False`, les deux receivers désactivent `send_resolved`."""
+    raw = render_alertmanager_webhook_yaml(
+        webhook_url=_MOCK_WEBHOOK_URL,
+        webhook_type=webhook_type,
+        send_resolved=False,
+    )
+    outer = yaml.safe_load(raw)
+    inner = yaml.safe_load(outer["alertmanager_config"])
+    receivers = {r["name"]: r for r in inner["receivers"]}
+    assert list(receivers.keys()) == [
+        "document-ia-webhook",
+        "document-ia-webhook-no-resolved",
+    ]
+    for receiver in receivers.values():
+        if webhook_type == "slack":
+            assert receiver["slack_configs"][0]["send_resolved"] is False
+        else:
+            assert receiver["webhook_configs"][0]["send_resolved"] is False
 
 
 def test_alertmanager_provider_full_crud_diff_and_404_delete() -> None:
@@ -1447,7 +2136,18 @@ def test_dynamic_providers_read_handles_reformatted_remote_yaml_without_false_dr
         "        - send_resolved: true\n"
         f"          url: '{_MOCK_WEBHOOK_URL}'\n"
         "      name: 'document-ia-webhook'\n"
+        "    - webhook_configs:\n"
+        "        - send_resolved: false\n"
+        f"          url: '{_MOCK_WEBHOOK_URL}'\n"
+        "      name: 'document-ia-webhook-no-resolved'\n"
         "  route:\n"
+        "    routes:\n"
+        "      - repeat_interval: 4h\n"
+        "        group_interval: 1m\n"
+        "        group_wait: 10s\n"
+        "        group_by: [alertname, env, task_name, service]\n"
+        "        receiver: document-ia-webhook-no-resolved\n"
+        "        matchers: ['component=\"cronjobs\"']\n"
         "    repeat_interval: 4h\n"
         "    group_interval: 5m\n"
         "    group_wait: 30s\n"
@@ -1700,8 +2400,13 @@ def test_build_observability_stack_supports_custom_grafana_loki_datasource_name(
         assert all(call.args.get("name") is None for call in src_calls)
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-Custom Loki DS"
+        loki_panel_uids = {
+            p["datasource"]["uid"]
+            for dash in dashboards
+            for p in json.loads(dash.inputs["configJson"])["panels"]
+            if p.get("type") != "row" and p.get("datasource", {}).get("type") == "loki"
+        }
+        assert loki_panel_uids == {"mock-ds-uid-Custom Loki DS"}
 
     run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
 
@@ -1801,11 +2506,13 @@ def test_build_observability_stack_discovers_arbitrary_loki_source_by_push_url(
         }
 
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
-        config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert (
-            config_json["panels"][0]["datasource"]["uid"]
-            == "mock-ds-uid-custom-loki-source - fr-par"
-        )
+        loki_panel_uids = {
+            p["datasource"]["uid"]
+            for dash in dashboards
+            for p in json.loads(dash.inputs["configJson"])["panels"]
+            if p.get("type") != "row" and p.get("datasource", {}).get("type") == "loki"
+        }
+        assert loki_panel_uids == {"mock-ds-uid-custom-loki-source - fr-par"}
 
         rg_res = mocks.find_resource("loki-rule-group-docia-api")
         assert rg_res is not None
@@ -2358,7 +3065,7 @@ def test_build_observability_stack_resolves_metrics_ds_and_sets_delete_before_re
         assert len(dashboards) == 1
         config_json = json.loads(dashboards[0].inputs["configJson"])
         assert (
-            config_json["panels"][0]["datasource"]["uid"]
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
             == "mock-ds-uid-metrics-documentia-shared - fr-par"
         )
 
@@ -2475,7 +3182,10 @@ def test_build_observability_stack_supports_custom_grafana_metrics_datasource_na
         dashboards = mocks.resources_by_type("grafana:oss/dashboard:Dashboard")
         assert len(dashboards) == 1
         config_json = json.loads(dashboards[0].inputs["configJson"])
-        assert config_json["panels"][0]["datasource"]["uid"] == "mock-ds-uid-Custom Metrics DS"
+        assert (
+            next(p for p in config_json["panels"] if p.get("type") != "row")["datasource"]["uid"]
+            == "mock-ds-uid-Custom Metrics DS"
+        )
 
         metrics_source_calls = [
             call
@@ -2515,3 +3225,44 @@ def test_build_observability_stack_rejects_invalid_cockpit_metrics_url(
 
     with pytest.raises(ValueError, match=error_fragment):
         run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_dashboard_resources_set_delete_before_replace() -> None:
+    """`grafana.oss.Dashboard` active `delete_before_replace=True` (anti-suppression UID fixe)."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    captured_opts: dict[str, pulumi.ResourceOptions | None] = {}
+    orig_dashboard_init = grafana.oss.Dashboard.__init__
+
+    def _spy_dashboard_init(
+        self: grafana.oss.Dashboard,
+        resource_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        captured_opts[resource_name] = kwargs.get("opts")
+        orig_dashboard_init(self, resource_name, *args, **kwargs)
+
+    async def _scenario() -> None:
+        with patch.object(grafana.oss.Dashboard, "__init__", _spy_dashboard_init):
+            resources = build_observability_stack(
+                ctx,
+                ObservabilityStackConfig(),
+                pulumi.Output.from_input(_mock_base_output()),
+                scw_secret_key=_MOCK_SCW_SECRET,
+            )
+        assert len(resources["dashboards"]) >= 1
+        await resolve_output(resources["dashboards"][0].id)
+        for dash_name in (
+            "dashboard-docia-api-monitoring",
+            "dashboard-docia-cockpit-logs-overview",
+            "dashboard-docia-cronjobs-monitoring",
+            "dashboard-docia-k8s-resources-autoscaling",
+            "dashboard-docia-platform-status",
+            "dashboard-docia-worker-monitoring",
+        ):
+            dash_opts = captured_opts.get(dash_name)
+            assert dash_opts is not None
+            assert dash_opts.delete_before_replace is True
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")

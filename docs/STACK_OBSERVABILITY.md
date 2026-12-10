@@ -8,16 +8,16 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 
 `stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
 
-- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`.
+- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`, `cockpit_metrics_url` (optional Cockpit Prometheus Metrics source used by 4 dashboards).
 - **Downstream consumers**: None required in the core infra DAG (optional consumption via `get_observability_stack_output("shared")`).
 - **Stateless reproducibility**: All resources provisioned in `stacks/observability` are 100 % declarative and stateless (`protect=False` across the stack), enabling clean teardowns and deterministic rebuilds from Git.
-- **Scope split with Issue #22**: Issue #10 delivers the complete declarative observability engine plus a generic validation dashboard (`dashboards/cockpit-logs-overview.json`). Domain-specific dashboards (`api-workers-overview.json`, `redis-pipeline-metrics.json`) and application LogQL alert rules (`5xx`, Redis DLQ, `event_stream` lag, CronJobs) are tracked in **Issue #22** once `stacks/apps` (#13) is live in `staging`.
+- **Declarative catalog**: `stacks/observability` provisions 6 thematic Grafana dashboards (`dashboards/*.json`) and 4 Loki Ruler alert rule groups (`alerts/*.yaml`) covering API HTTP 5xx/health, worker workflows & LLM/OCR latencies, Redis Streams lag & DLQ, CronJobs (`RemovePPI`, `ReplicateAnalytics`, `dbt-transform`), K8s resources/KEDA autoscaling, and unified platform status.
 
 ### Intra-Stack Resource Dependency Graph
 
 ```mermaid
 flowchart LR
-    REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url"]]
+    REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url, cockpit_metrics_url"]]
     CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, rule_namespace,<br/>webhook_type + optional secure: webhook_url"]
     ENV["Env: SCW_SECRET_KEY<br/>(Personal IAM Key — never in Git)"]
 
@@ -73,7 +73,7 @@ Scaleway's managed `scaleway.observability.AlertManager` resource only supports 
 
 ### 2.4 Custom Application Alerting — 100 % Loki Ruler (LogQL)
 
-Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) exclusively to Scaleway Cockpit Loki (`logs-documentia-shared`); no custom Prometheus/Mimir metrics source is provisioned. Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are already monitored by Scaleway's `preconfigured_alert_ids`.
+Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) to Scaleway Cockpit Loki (`logs-documentia-shared`), while Kubernetes cluster and workload metrics (`k8s-monitoring` / `kube-state-metrics`) are scraped into Scaleway Cockpit Prometheus Metrics (`cockpit_metrics_url`) and queried by 4 Grafana dashboards (`platform-status`, `worker-monitoring`, `cronjobs-monitoring`, `k8s-resources-autoscaling`). Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are monitored by Scaleway's `preconfigured_alert_ids`.
 
 Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 - The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_alerts=True`, and all other 7 scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`, `setup_metrics_rules`) set to `False`.
@@ -103,7 +103,9 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 | `observability:grafana_folder_title` | `str` | `"Document IA"` | Grafana folder title |
 | `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
 | `observability:grafana_loki_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Loki datasource name |
+| `observability:grafana_metrics_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Prometheus Metrics datasource name |
 | `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
+| `observability:redis_lag_alert_threshold` | `int` | `150` | Threshold (`>= 1`) injected into `${DOCIA_REDIS_LAG_ALERT_THRESHOLD}` for `DocumentIARedisStreamHighLag` and `platform-status.json` |
 | `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
 | `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
 | `observability:preconfigured_alert_exclude_names` | `list[str]` | `[]` | Optional rule `name` or `display_name` values to exclude |
@@ -133,14 +135,32 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 ### 6.1 Adding a Grafana Dashboard (`stacks/observability/dashboards/*.json`)
 1. Drop a valid JSON file into `stacks/observability/dashboards/` (files are loaded in deterministic alphabetical order).
 2. Required fields: unique `uid` (`[a-z0-9_-]{1,40}`), non-empty `title`, non-empty `panels`, positive integer `schemaVersion`.
-3. Reference the Loki datasource exclusively with:
+3. Reference Grafana datasources exclusively via placeholders (never hardcoded UUIDs):
    ```json
    "datasource": {
      "type": "loki",
      "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
    }
    ```
+   and for Cockpit Prometheus Metrics (`k8s-monitoring` / `kube-state-metrics`):
+   ```json
+   "datasource": {
+     "type": "prometheus",
+     "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+   }
+   ```
 4. Run `make check && make gitleaks` (automatically validates JSON structure, UID uniqueness, and absence of secrets/hardcoded UUIDs).
+
+#### Versioned Dashboards Catalog (`stacks/observability/dashboards/`)
+
+| File | Grafana UID | Datasources | Scope |
+|---|---|---|---|
+| `api-monitoring.json` | `docia-api-monitoring` | Loki | HTTP request volume, status codes (2xx/4xx/5xx), latencies, error paths for `document-ia-api` |
+| `cockpit-logs-overview.json` | `docia-cockpit-logs-overview` | Loki | Cross-service log volume, severity breakdown, scheduled tasks summary (`document-ia-task-scheduler` & `service="dbt-transform"`), live log stream |
+| `cronjobs-monitoring.json` | `docia-cronjobs-monitoring` | Loki + Prometheus | Scheduled jobs monitoring (`remove-ppi` / `RemovePPI`, `replicate-analytics` / `ReplicateAnalytics`, `dbt-transform`): executions, success/failure/freshness-warning breakdown, execution durations (`elapsed_time_ms` / `duration_s`), K8s `kube-state-metrics` health (`kube_job_status_failed`, `kube_cronjob_status_last_successful_time`, `kube_cronjob_spec_suspend`), dbt model counts, and dedicated error log panels |
+| `k8s-resources-autoscaling.json` | `docia-k8s-resources-autoscaling` | Prometheus + Loki | Cluster pod CPU/memory, container restarts, KEDA worker HPA scaling & Redis lag |
+| `platform-status.json` | `docia-platform-status` | Loki + Prometheus | Single-pane traffic-light platform health overview aligned 1:1 with all Tchap alert conditions (`/api/v1/health` 5xx, API 5xx rate, Redis lag, Redis DLQ, worst workflow failure rate, CronJobs 24h failures), K8s pod/job health, live trends, unified critical error logs, and quick navigation links |
+| `worker-monitoring.json` | `docia-worker-monitoring` | Loki + Prometheus | Workflow executions, success/error rates, processing latencies, and KEDA worker activity |
 
 ### 6.2 Adding a Loki Alert Rule Group (`stacks/observability/alerts/*.yaml`)
 1. Drop a `.yaml` file into `stacks/observability/alerts/` (loaded in deterministic alphabetical order; `.yml` files are explicitly rejected to prevent silent skips):
@@ -159,6 +179,15 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
    ```
 2. Required fields: unique `name`, valid positive Prometheus `interval`, non-empty `rules` where each rule defines `alert`, delimiter-balanced `expr`, valid `for` duration, `labels.severity` in `{"info", "warning", "critical"}`, and non-empty `annotations.summary` & `annotations.description`.
 3. Run `make check && make gitleaks`.
+
+#### Versioned Loki Alert Rule Groups Catalog (`stacks/observability/alerts/`)
+
+| File | Rule Group (`name`) | Rules | Severity | Scope |
+|---|---|---|---|---|
+| `api-alerts.yaml` | `document-ia-api-alerts` | `DocumentIAApiHigh5xxRate`, `DocumentIAApiHealthDegraded` | `critical` | Sustained HTTP 5xx error ratio (`>= 10 %` and `>= 5` errors over `5m`, `for: 2m`, excluding `/api/v1/health`) and `/api/v1/health` 5xx failures (`>= 3` over `5m`, `for: 1m`) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
+| `cronjobs-alerts.yaml` | `document-ia-cronjobs-alerts` | `DocumentIACronJobTaskFailed`, `DocumentIADbtTransformFailed`, `DocumentIADbtFreshnessWarning` | `critical` / `warning` | Immediate AlertManager/Tchap notification (`for: 0s`, `[5m]` lookback, `1m` eval, routed to `document-ia-webhook-no-resolved` with `send_resolved: false` via `component="cronjobs"` sub-route) on `RemovePPI` & `ReplicateAnalytics` failures (`app="document-ia-task-scheduler", logger="aggregator", status="failed"`), `dbt-transform` errors (`service="dbt-transform", level="error"`), and `dbt-transform` freshness guard warnings (`event="freshness_guard_failed"`) |
+| `redis-pipeline-alerts.yaml` | `document-ia-redis-pipeline-alerts` | `DocumentIARedisStreamHighLag`, `DocumentIARedisDlqGrowth` | `warning` | Sustained Redis Streams backlog (`nb_execution_undelivered > observability:redis_lag_alert_threshold`, default `150`, `for: 5m`) and Redis DLQ growth (`>= 3` `moved to DLQ` warnings over `10m`, `for: 0s`, `logger!="aggregator"`) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
+| `worker-alerts.yaml` | `document-ia-worker-alerts` | `DocumentIAWorkflowHighFailureRate` | `critical` | Per-workflow failure ratio (`>= 20 %` and `>= 5` failed executions over `10m`, `for: 1m`, grouped by `env, workflow_id`) on `document-ia-worker`, routed to `document-ia-webhook` (`send_resolved: true`) |
 
 ---
 
@@ -202,7 +231,7 @@ Verify each Stage Gate criterion:
    scw cockpit test-alert trigger region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
    ```
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
-4. **Loki Ruler API** *(once rules are added under `alerts/*.yaml` in Issue #22)*:
+4. **Loki Ruler API**:
    Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
 5. **Idempotence (0 diff)**:
    Re-run `make preview stack=observability env=shared` and confirm **0 resources to create/update/replace/delete**.

@@ -13,6 +13,9 @@ from infra_lib.cockpit_api import CockpitRuleGroupProvider
 
 LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
 METRICS_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_METRICS_DATASOURCE_UID}"
+REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER = "${DOCIA_REDIS_LAG_ALERT_THRESHOLD}"
+DEFAULT_REDIS_LAG_ALERT_THRESHOLD = 150
+_UNRESOLVED_DOCIA_PLACEHOLDER_RE = re.compile(r"\$\{DOCIA_[^}]*\}")
 
 _DASHBOARD_UID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
 _RULE_GROUP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -105,6 +108,24 @@ def _replace_placeholder(node: Any, placeholder: str, replacement: str) -> Any:
     return node
 
 
+def _replace_int_placeholder(node: Any, placeholder: str, replacement: int) -> Any:
+    """Remplace `placeholder` par un entier JSON si exact, ou par sa forme str dans un texte."""
+    if isinstance(node, str):
+        if node == placeholder:
+            return replacement
+        if placeholder in node:
+            return node.replace(placeholder, str(replacement))
+        return node
+    if isinstance(node, dict):
+        return {
+            key: _replace_int_placeholder(val, placeholder, replacement)
+            for key, val in node.items()
+        }
+    if isinstance(node, list):
+        return [_replace_int_placeholder(item, placeholder, replacement) for item in node]
+    return node
+
+
 def _contains_placeholder(node: Any, placeholder: str) -> bool:
     """Indique récursivement si `placeholder` apparaît dans une chaîne d'un objet JSON."""
     if isinstance(node, str):
@@ -188,8 +209,9 @@ def render_dashboard_json(
     loki_datasource_uid: str,
     *,
     metrics_datasource_uid: str | None = None,
+    redis_lag_alert_threshold: int = DEFAULT_REDIS_LAG_ALERT_THRESHOLD,
 ) -> str:
-    """Injecte les UIDs Grafana des datasources Loki et Metrics et sérialise en JSON canonique."""
+    """Injecte les UIDs Grafana et seuils configurables puis sérialise en JSON canonique."""
     clean_uid = loki_datasource_uid.strip()
     if not clean_uid:
         raise ValueError(
@@ -215,7 +237,29 @@ def render_dashboard_json(
             METRICS_DATASOURCE_UID_PLACEHOLDER,
             clean_metrics_uid,
         )
-    return json.dumps(rendered, sort_keys=True, ensure_ascii=False)
+    if _contains_placeholder(rendered, REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER):
+        if (
+            isinstance(redis_lag_alert_threshold, bool)
+            or not isinstance(redis_lag_alert_threshold, int)
+            or redis_lag_alert_threshold < 1
+        ):
+            raise ValueError(
+                "redis_lag_alert_threshold doit être un entier strict >= 1 "
+                f"(reçu : {redis_lag_alert_threshold!r})."
+            )
+        rendered = _replace_int_placeholder(
+            rendered,
+            REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
+            redis_lag_alert_threshold,
+        )
+    rendered_json = json.dumps(rendered, sort_keys=True, ensure_ascii=False)
+    unresolved = _UNRESOLVED_DOCIA_PLACEHOLDER_RE.findall(rendered_json)
+    if unresolved:
+        raise ValueError(
+            f"Placeholder(s) non résolu(s) dans le dashboard {dashboard.uid!r} : "
+            f"{sorted(set(unresolved))} (fail-closed)."
+        )
+    return rendered_json
 
 
 def _is_valid_prometheus_duration(value: Any, *, allow_zero: bool = False) -> bool:
@@ -432,3 +476,52 @@ def load_alert_rule_groups(alerts_dir: Path) -> list[LoadedRuleGroup]:
         )
 
     return loaded
+
+
+def render_alert_rule_group_yaml(
+    rule_group: LoadedRuleGroup,
+    *,
+    redis_lag_alert_threshold: int,
+) -> tuple[str, str]:
+    """Substitue les placeholders `${DOCIA_...}` d'un groupe Loki et recalcule le SHA-256."""
+    if (
+        isinstance(redis_lag_alert_threshold, bool)
+        or not isinstance(redis_lag_alert_threshold, int)
+        or redis_lag_alert_threshold < 1
+    ):
+        raise ValueError(
+            "redis_lag_alert_threshold doit être un entier strict >= 1 "
+            f"(reçu : {redis_lag_alert_threshold!r})."
+        )
+
+    rendered_yaml = rule_group.canonical_yaml.replace(
+        REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
+        str(redis_lag_alert_threshold),
+    )
+
+    unresolved = _UNRESOLVED_DOCIA_PLACEHOLDER_RE.findall(rendered_yaml)
+    if unresolved:
+        raise ValueError(
+            f"Placeholder(s) non résolu(s) dans le groupe d'alertes {rule_group.name!r} : "
+            f"{sorted(set(unresolved))} (fail-closed)."
+        )
+
+    try:
+        parsed = yaml.safe_load(rendered_yaml)
+    except yaml.YAMLError as exc:
+        raise ValueError(
+            f"YAML invalide après rendu du groupe d'alertes {rule_group.name!r} : {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Le groupe d'alertes {rule_group.name!r} doit rester un mapping YAML après rendu."
+        )
+
+    canonical_yaml = yaml.safe_dump(
+        parsed,
+        sort_keys=True,
+        allow_unicode=True,
+        default_flow_style=False,
+    )
+    content_sha256 = CockpitRuleGroupProvider._canonical_rule_group_sha256(canonical_yaml)
+    return canonical_yaml, content_sha256

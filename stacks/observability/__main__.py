@@ -29,6 +29,7 @@ from base import BaseStackOutput, get_base_stack_output  # noqa: E402
 from observability.loaders import (  # noqa: E402
     load_alert_rule_groups,
     load_dashboards,
+    render_alert_rule_group_yaml,
     render_dashboard_json,
 )
 from observability.outputs import ObservabilityStackOutput  # noqa: E402
@@ -37,6 +38,7 @@ _DEFAULT_BASE_ENV = "shared"
 _DEFAULT_GRAFANA_FOLDER_TITLE = "Document IA"
 _DEFAULT_GRAFANA_FOLDER_UID = "document-ia"
 _DEFAULT_RULE_NAMESPACE = "document-ia"
+_DEFAULT_REDIS_LAG_ALERT_THRESHOLD = 150
 _DEFAULT_PRECONFIGURED_ALERT_PRODUCTS: tuple[str, ...] = (
     "Kubernetes",
     "PostgreSQL",
@@ -72,6 +74,7 @@ class ObservabilityStackConfig:
     webhook_type: str = _DEFAULT_WEBHOOK_TYPE
     webhook_url: pulumi.Output[str] | None = field(default=None, repr=False)
     webhook_send_resolved: bool = True
+    redis_lag_alert_threshold: int = _DEFAULT_REDIS_LAG_ALERT_THRESHOLD
 
 
 class ObservabilityStackResources(TypedDict):
@@ -163,6 +166,13 @@ def load_observability_config(config: pulumi.Config) -> ObservabilityStackConfig
     raw_send_resolved = config.get_bool("webhook_send_resolved")
     webhook_send_resolved = True if raw_send_resolved is None else raw_send_resolved
 
+    raw_redis_lag_threshold = config.get_int("redis_lag_alert_threshold")
+    redis_lag_alert_threshold = (
+        _DEFAULT_REDIS_LAG_ALERT_THRESHOLD
+        if raw_redis_lag_threshold is None
+        else raw_redis_lag_threshold
+    )
+
     return ObservabilityStackConfig(
         base_env=base_env,
         grafana_folder_title=grafana_folder_title,
@@ -176,6 +186,7 @@ def load_observability_config(config: pulumi.Config) -> ObservabilityStackConfig
         webhook_type=webhook_type,
         webhook_url=webhook_url,
         webhook_send_resolved=webhook_send_resolved,
+        redis_lag_alert_threshold=redis_lag_alert_threshold,
     )
 
 
@@ -258,6 +269,16 @@ def validate_observability_config(ctx: InfraContext, cfg: ObservabilityStackConf
     if not isinstance(cfg.webhook_send_resolved, bool):
         raise ValueError(
             f"webhook_send_resolved doit être un booléen (reçu : {cfg.webhook_send_resolved!r})."
+        )
+
+    if (
+        isinstance(cfg.redis_lag_alert_threshold, bool)
+        or not isinstance(cfg.redis_lag_alert_threshold, int)
+        or cfg.redis_lag_alert_threshold < 1
+    ):
+        raise ValueError(
+            "redis_lag_alert_threshold doit être un entier strict >= 1 "
+            f"(reçu : {cfg.redis_lag_alert_threshold!r})."
         )
 
 
@@ -597,6 +618,7 @@ def build_observability_stack(
                 d,
                 pair[0],
                 metrics_datasource_uid=pair[1],
+                redis_lag_alert_threshold=cfg.redis_lag_alert_threshold,
             )
         )
         dashboard_resource = grafana.oss.Dashboard(
@@ -686,13 +708,17 @@ def build_observability_stack(
     # 7. Déploiement des groupes de règles Loki Ruler sur la source Loki découverte dynamiquement
     rule_groups: list[CockpitRuleGroup] = []
     for loaded_group in loaded_rule_groups:
+        rendered_yaml, _ = render_alert_rule_group_yaml(
+            loaded_group,
+            redis_lag_alert_threshold=cfg.redis_lag_alert_threshold,
+        )
         rule_group_resource = CockpitRuleGroup(
             f"loki-rule-group-{loaded_group.name}",
             ruler_base_url=loki_ruler_url,
             region=ctx.region,
             namespace=cfg.rule_namespace,
             group_name=loaded_group.name,
-            canonical_yaml=loaded_group.canonical_yaml,
+            canonical_yaml=rendered_yaml,
             token=cockpit_rules_token.secret_key,
             opts=ctx.protect_options(
                 protect=False,

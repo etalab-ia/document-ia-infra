@@ -1,0 +1,990 @@
+{
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": true,
+      "keepTime": true,
+      "tags": [
+        "document-ia"
+      ],
+      "targetBlank": false,
+      "title": "Dashboards Document IA",
+      "type": "dashboards"
+    }
+  ],
+  "panels": [
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre de réponses HTTP 5xx sur /api/v1/health au cours des 5 dernières minutes (alerte DocumentIAApiHealthDegraded >= 3).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 3
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=\"/api/v1/health\", status_code=~\"5..\"}[5m])) or vector(0)",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Santé /api/v1/health (5xx · 5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Taux d'erreurs HTTP 5xx API (hors /api/v1/health) sur les 5 dernières minutes (plancher >= 5 erreurs ; alerte DocumentIAApiHigh5xxRate >= 10 %).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0%",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.05
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 4,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "((sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", status_code=~\"5..\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m])) / sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m]))) and sum(count_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", status_code=~\"5..\", normalized_path=~\"/api/.*\", normalized_path!=\"/api/v1/health\"}[5m])) >= 5) or vector(0)",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Taux 5xx API (5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Pic de lag Redis Streams (`nb_execution_undelivered`) observé sur `/api/v1/health` (alerte DocumentIARedisStreamHighLag > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 50
+              },
+              {
+                "color": "red",
+                "value": "${DOCIA_REDIS_LAG_ALERT_THRESHOLD}"
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max(last_over_time({app=\"document-ia-api\", logger=\"aggregator\", env=\"$env\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [5m])) or vector(0)",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Lag Redis (undelivered)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre de messages déplacés en DLQ Redis (`moved to DLQ`) sur les 10 dernières minutes (alerte DocumentIARedisDlqGrowth >= 3).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 3
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 12,
+        "y": 0
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({app=\"document-ia-worker\", env=\"$env\", logger!=\"aggregator\", level=\"WARNING\"} |= \"moved to DLQ\" [10m])) or vector(0)",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "DLQ Redis (10m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Pire taux d'échec par `workflow_id` sur 10 minutes (avec plancher >= 5 échecs ; alerte DocumentIAWorkflowHighFailureRate >= 20 %).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0%",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 0.2
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 16,
+        "y": 0
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max((sum by (workflow_id) (count_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"failed\", workflow_id=~\".+\"}[10m])) / sum by (workflow_id) (count_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", workflow_id=~\".+\"}[10m]))) and sum by (workflow_id) (count_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"failed\", workflow_id=~\".+\"}[10m])) >= 5) or vector(0)",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "Pire taux échec Workflow (10m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Nombre d'échecs CronJobs sur 24h (`RemovePPI` / `ReplicateAnalytics` dans `$env` + `dbt-transform` dans `shared`).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "(sum(count_over_time({app=\"document-ia-task-scheduler\", env=\"$env\", logger=\"aggregator\", status=\"failed\"}[24h])) or vector(0)) + (sum(count_over_time({service=\"dbt-transform\", env=\"shared\", level=\"error\"}[24h])) or vector(0))",
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ],
+      "title": "CronJobs en échec (24h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Nombre de pods `document-ia-api` disponibles dans le namespace `docia-$env`.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 5
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"docia-$env\", deployment=\"document-ia-api\"})",
+          "instant": true,
+          "legendFormat": "API ready",
+          "refId": "A"
+        }
+      ],
+      "title": "Pods API Ready",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Nombre de pods `document-ia-worker` disponibles (scalés par KEDA) dans `docia-$env`.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 5
+      },
+      "id": 8,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"docia-$env\", deployment=\"document-ia-worker\"})",
+          "instant": true,
+          "legendFormat": "Workers ready",
+          "refId": "A"
+        }
+      ],
+      "title": "Pods Worker Ready (KEDA)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Nombre total de redémarrages de conteneurs sur les 15 dernières minutes dans `docia-$env`.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 3
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 5
+      },
+      "id": 9,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(increase(kube_pod_container_status_restarts_total{namespace=\"docia-$env\"}[15m])) or vector(0)",
+          "instant": true,
+          "legendFormat": "Restarts 15m",
+          "refId": "A"
+        }
+      ],
+      "title": "Redémarrages conteneurs (15m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+      },
+      "description": "Nombre de Jobs Kubernetes en échec dans `docia-$env` et `docia-dbt`.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 5
+      },
+      "id": 10,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
+          },
+          "expr": "sum(kube_job_status_failed{namespace=~\"docia-$env|docia-dbt\"}) or vector(0)",
+          "instant": true,
+          "legendFormat": "Jobs K8s échoués",
+          "refId": "A"
+        }
+      ],
+      "title": "Jobs K8s en échec",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Évolution du lag Redis Streams (`nb_execution_undelivered`) et des workflows en cours (`nb_execution_being_processed`).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_undelivered=\"metrics.nb_execution_undelivered\" | unwrap metrics_nb_execution_undelivered | __error__=\"\" [$__interval]))",
+          "legendFormat": "Lag Redis (undelivered)",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max(last_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", normalized_path=\"/api/v1/health\"} | json metrics_nb_execution_being_processed=\"metrics.nb_execution_being_processed\" | unwrap metrics_nb_execution_being_processed | __error__=\"\" [$__interval]))",
+          "legendFormat": "Workflows en cours (being_processed)",
+          "refId": "B"
+        }
+      ],
+      "title": "Lag Redis & Workflows en cours",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Tendances temps réel des erreurs API 5xx, des workflows en échec et des messages déplacés en DLQ Redis.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "API HTTP 5xx"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Workflows failed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "DLQ Redis (moved to DLQ)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "purple",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "id": 12,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", status_code=~\"5..\"}[$__auto]))",
+          "legendFormat": "API HTTP 5xx",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"failed\"}[$__auto]))",
+          "legendFormat": "Workflows failed",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum(count_over_time({app=\"document-ia-worker\", env=\"$env\", logger!=\"aggregator\", level=\"WARNING\"} |= \"moved to DLQ\" [$__auto]))",
+          "legendFormat": "DLQ Redis (moved to DLQ)",
+          "refId": "C"
+        }
+      ],
+      "title": "Erreurs API 5xx, Workflows en échec & DLQ",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Flux unifié des dernières erreurs critiques (API 5xx, workflows en échec, DLQ Redis, CronJobs task-scheduler et dbt-transform).",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "id": 13,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": true,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-api\", env=\"$env\", logger=\"aggregator\", status_code=~\"5..\"}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"failed\"}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-worker\", env=\"$env\", logger!=\"aggregator\", level=\"WARNING\"} |= \"moved to DLQ\"",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{app=\"document-ia-task-scheduler\", env=\"$env\", logger=\"aggregator\", status=\"failed\"}",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "{service=\"dbt-transform\", env=\"shared\", level=\"error\"}",
+          "refId": "E"
+        }
+      ],
+      "title": "Dernières erreurs critiques (API 5xx, Workflows, DLQ, CronJobs)",
+      "type": "logs"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "document-ia",
+    "status",
+    "overview"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": true,
+          "text": "staging",
+          "value": "staging"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Environnement",
+        "multi": false,
+        "name": "env",
+        "options": [
+          {
+            "selected": true,
+            "text": "staging",
+            "value": "staging"
+          },
+          {
+            "selected": false,
+            "text": "sandbox",
+            "value": "sandbox"
+          },
+          {
+            "selected": false,
+            "text": "prod",
+            "value": "prod"
+          }
+        ],
+        "query": "staging,sandbox,prod",
+        "skipUrlSync": false,
+        "type": "custom"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Document IA — Platform Status",
+  "uid": "docia-platform-status"
+}

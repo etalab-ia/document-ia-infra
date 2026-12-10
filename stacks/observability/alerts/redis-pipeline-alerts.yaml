@@ -1,0 +1,22 @@
+name: document-ia-redis-pipeline-alerts
+interval: 1m
+rules:
+  - alert: DocumentIARedisStreamHighLag
+    expr: 'max by (env) (last_over_time({app="document-ia-api", logger="aggregator", normalized_path="/api/v1/health"} | json metrics_nb_execution_undelivered="metrics.nb_execution_undelivered" | unwrap metrics_nb_execution_undelivered | __error__="" [5m])) > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}'
+    for: 5m
+    labels:
+      severity: warning
+      component: redis-pipeline
+    annotations:
+      summary: "Lag Redis Streams élevé sur document-ia ({{ $labels.env }})"
+      description: "Le nombre d'exécutions en attente dans Redis Streams (nb_execution_undelivered) est actuellement de {{ $value }} (seuil configuré : > ${DOCIA_REDIS_LAG_ALERT_THRESHOLD}) depuis plus de 5 minutes dans l'environnement {{ $labels.env }}. Vérifier l'autoscaling KEDA et les pods worker dans le dashboard Grafana « Document IA — K8s Resources & Worker Autoscaling »."
+
+  - alert: DocumentIARedisDlqGrowth
+    expr: 'sum by (env) (count_over_time({app="document-ia-worker", logger!="aggregator", level="WARNING"} |= "moved to DLQ" [10m])) >= 3'
+    for: 0s
+    labels:
+      severity: warning
+      component: redis-pipeline
+    annotations:
+      summary: "Messages envoyés en DLQ Redis sur document-ia-worker ({{ $labels.env }})"
+      description: "{{ $value }} message(s) ont été déplacés en Dead Letter Queue Redis (moved to DLQ) au cours des 10 dernières minutes dans l'environnement {{ $labels.env }} (seuil : >= 3). Vérifier les erreurs worker et la DLQ Redis."

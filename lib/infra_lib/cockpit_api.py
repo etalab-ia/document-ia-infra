@@ -223,28 +223,32 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
         send_resolved = raw_send_resolved
 
         quoted_url = json.dumps(webhook_url)
-        resolved_str = "true" if send_resolved else "false"
-        if webhook_type == "slack":
-            receiver_block = (
-                "      slack_configs:\n"
-                f"        - api_url: {quoted_url}\n"
-                f"          send_resolved: {resolved_str}\n"
-                "          title: '[{{ .Status | toUpper }}] "
-                "{{ if .CommonLabels.alertname }}{{ .CommonLabels.alertname }}"
-                "{{ else }}Scaleway Cockpit Alert{{ end }}'\n"
-                "          text: '{{ range .Alerts }}"
-                "{{ if .Labels.severity }}*{{ .Labels.severity | toUpper }}*: {{ end }}"
-                "{{ if .Annotations.summary }}{{ .Annotations.summary }}"
-                "{{ else }}{{ .Labels.SortedPairs }}{{ end }}"
-                "{{ if .Annotations.description }} - {{ .Annotations.description }}{{ end }}"
-                '{{ "\\n" }}{{ end }}\'\n'
-            )
-        else:
-            receiver_block = (
+
+        def _build_receiver_block(resolved: bool) -> str:
+            resolved_str = "true" if resolved else "false"
+            if webhook_type == "slack":
+                return (
+                    "      slack_configs:\n"
+                    f"        - api_url: {quoted_url}\n"
+                    f"          send_resolved: {resolved_str}\n"
+                    "          title: '[{{ .Status | toUpper }}] "
+                    "{{ if .CommonLabels.alertname }}{{ .CommonLabels.alertname }}"
+                    "{{ else }}Scaleway Cockpit Alert{{ end }}'\n"
+                    "          text: '{{ range .Alerts }}"
+                    "{{ if .Labels.severity }}*{{ .Labels.severity | toUpper }}*: {{ end }}"
+                    "{{ if .Annotations.summary }}{{ .Annotations.summary }}"
+                    "{{ else }}{{ .Labels.SortedPairs }}{{ end }}"
+                    "{{ if .Annotations.description }} - {{ .Annotations.description }}{{ end }}"
+                    '{{ "\\n" }}{{ end }}\'\n'
+                )
+            return (
                 "      webhook_configs:\n"
                 f"        - url: {quoted_url}\n"
                 f"          send_resolved: {resolved_str}\n"
             )
+
+        default_receiver_block = _build_receiver_block(send_resolved)
+        no_resolved_receiver_block = _build_receiver_block(False)
 
         body = (
             "alertmanager_config: |\n"
@@ -258,9 +262,23 @@ class CockpitAlertmanagerConfigProvider(pulumi.dynamic.ResourceProvider):
             "    group_wait: 30s\n"
             "    group_interval: 5m\n"
             "    repeat_interval: 4h\n"
+            "    routes:\n"
+            "      - matchers:\n"
+            "          - 'component=\"cronjobs\"'\n"
+            "        receiver: document-ia-webhook-no-resolved\n"
+            "        group_by:\n"
+            "          - alertname\n"
+            "          - env\n"
+            "          - task_name\n"
+            "          - service\n"
+            "        group_wait: 10s\n"
+            "        group_interval: 1m\n"
+            "        repeat_interval: 4h\n"
             "  receivers:\n"
             "    - name: document-ia-webhook\n"
-            f"{receiver_block}"
+            f"{default_receiver_block}"
+            "    - name: document-ia-webhook-no-resolved\n"
+            f"{no_resolved_receiver_block}"
         )
         digest = cls._canonical_alertmanager_sha256(body)
         return body, digest
