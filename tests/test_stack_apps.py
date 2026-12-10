@@ -225,6 +225,7 @@ def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterStack
         "cert_manager_issuer_name": "letsencrypt-prod",
         "load_balancer_ip": "203.0.113.20",
         "namespaces": {env: f"docia-{env}"},
+        "arc_runner_scale_set_name": None,
     }
     base.update(overrides)
     return cast(ClusterStackOutput, base)

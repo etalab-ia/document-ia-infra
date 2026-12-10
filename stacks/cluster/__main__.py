@@ -19,6 +19,13 @@ _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
     sys.path.append(_STACKS_DIR)
 
+from cluster.arc import (  # noqa: E402
+    ArcConfig,
+    ArcResourcesBundle,
+    create_arc_resources,
+    load_arc_config,
+    validate_arc_config,
+)
 from cluster.outputs import ClusterStackOutput, ClusterStackSecrets  # noqa: E402
 from network import (  # noqa: E402
     NetworkStackOutput,
@@ -123,6 +130,7 @@ class ClusterStackConfig:
     metrics_enabled: bool = True
     k8s_monitoring_chart_version: str = _DEFAULT_K8S_MONITORING_CHART_VERSION
     target_envs: Sequence[str] | None = None
+    arc: ArcConfig = ArcConfig()
 
 
 class ClusterStackResources(TypedDict):
@@ -141,6 +149,7 @@ class ClusterStackResources(TypedDict):
     monitoring_namespace: k8s.core.v1.Namespace | None
     cockpit_metrics_secret: k8s.core.v1.Secret | None
     k8s_monitoring_release: k8s.helm.v3.Release | None
+    arc: ArcResourcesBundle | None
     stack_data: dict[str, Any]
     stack_secrets: dict[str, Any]
 
@@ -264,6 +273,8 @@ def load_cluster_config(
             parsed_envs.append(entry.strip())
         target_envs = tuple(parsed_envs)
 
+    arc = load_arc_config(config)
+
     return ClusterStackConfig(
         network_env=network_env,
         kapsule_version=kapsule_version,
@@ -285,6 +296,7 @@ def load_cluster_config(
         metrics_enabled=metrics_enabled,
         k8s_monitoring_chart_version=k8s_monitoring_chart_version,
         target_envs=target_envs,
+        arc=arc,
     )
 
 
@@ -424,6 +436,8 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
         email_domain.endswith(f".{disallowed}") for disallowed in _DISALLOWED_EMAIL_DOMAINS
     ):
         raise ValueError(f"acme_email invalide : domaine placeholder interdit ({email_domain!r}).")
+
+    validate_arc_config(ctx, cfg.arc)
 
     if cfg.target_envs is None:
         return (ctx.env,)
@@ -1031,6 +1045,16 @@ def build_cluster_stack(
             ),
         )
 
+    # 8c. Runners GitHub Actions éphémères (ARC scale-to-zero)
+    arc_resources: ArcResourcesBundle | None = None
+    if cfg.arc.enabled:
+        arc_resources = create_arc_resources(
+            ctx,
+            cfg.arc,
+            private_subnet_cidr=private_subnet_cidr,
+            k8s_provider=k8s_provider,
+        )
+
     # 9. Contrats typés exportés (`stack_data` 100 % non sensible, `stack_secrets` chiffré)
     stack_data: dict[str, Any] = {
         "boundary": ctx.env,
@@ -1042,6 +1066,9 @@ def build_cluster_stack(
         "cert_manager_issuer_name": _CERT_MANAGER_ISSUER_PROD,
         "load_balancer_ip": load_balancer_ip,
         "namespaces": pulumi.Output.all(**namespace_outputs),
+        "arc_runner_scale_set_name": (
+            arc_resources.runner_scale_set_name if arc_resources is not None else None
+        ),
     }
     if "kubeconfig" in stack_data:
         raise RuntimeError(
@@ -1079,6 +1106,7 @@ def build_cluster_stack(
         "monitoring_namespace": monitoring_namespace,
         "cockpit_metrics_secret": cockpit_metrics_secret,
         "k8s_monitoring_release": k8s_monitoring_release,
+        "arc": arc_resources,
         "stack_data": stack_data,
         "stack_secrets": stack_secrets,
     }

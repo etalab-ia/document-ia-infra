@@ -18,4 +18,12 @@ config:
   cluster:keda_chart_version: "2.21.1"
   cluster:metrics_enabled: "true"
   cluster:k8s_monitoring_chart_version: "4.6.2"
+  cluster:arc_enabled: "false"
+  cluster:arc_controller_chart_version: "0.15.1"
+  cluster:arc_scale_set_chart_version: "0.15.1"
+  cluster:arc_runner_image: "ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300"
+  cluster:arc_github_config_url: "https://github.com/etalab-ia/document-ia-infra"
+  cluster:arc_min_runners: "0"
+  cluster:arc_max_runners: "2"
+  cluster:arc_analytics_subnet_cidr: "172.16.0.0/22"
 encryptionsalt: v1:VxFfecqplxY=:v1:7rOCXIw2ohaNgXTE:gttGKymQM8DcUjwZZy6XVkneY36Lsw==

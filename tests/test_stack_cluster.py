@@ -29,6 +29,16 @@ from cluster.__main__ import (
     load_cluster_config,
     validate_cluster_config,
 )
+from cluster.arc import (
+    DEFAULT_ARC_CHART_VERSION,
+    DEFAULT_ARC_GITHUB_CONFIG_URL,
+    DEFAULT_ARC_RUNNER_IMAGE,
+    PRIVATE_EGRESS_EXCEPT_CIDRS,
+    ArcConfig,
+    _validate_pem_private_key,
+    load_arc_config,
+    validate_arc_config,
+)
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackOutput, NetworkStackSecrets
 from pulumi_mocks import (
@@ -90,8 +100,13 @@ def _mock_network_secrets(env: str = "staging") -> NetworkStackSecrets:
 class _FakeConfig:
     """Stub minimal de `pulumi.Config` pour tester `load_cluster_config` hors runtime."""
 
-    def __init__(self, values: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        values: dict[str, Any],
+        secrets: dict[str, str] | None = None,
+    ) -> None:
         self._values = values
+        self._secrets = secrets or {}
 
     def get(self, key: str) -> str | None:
         val = self._values.get(key)
@@ -111,6 +126,12 @@ class _FakeConfig:
 
     def get_object(self, key: str) -> Any:
         return self._values.get(key)
+
+    def get_secret(self, key: str) -> pulumi.Output[str] | None:
+        val = self._secrets.get(key)
+        if val is None:
+            return None
+        return pulumi.Output.secret(val)
 
 
 async def _await_cluster_resources(resources: ClusterStackResources) -> None:
@@ -132,6 +153,15 @@ async def _await_cluster_resources(resources: ClusterStackResources) -> None:
         await resolve_output(resources["cockpit_metrics_secret"].id)
     if resources["k8s_monitoring_release"] is not None:
         await resolve_output(resources["k8s_monitoring_release"].id)
+    if resources["arc"] is not None:
+        arc = resources["arc"]
+        await resolve_output(arc.systems_namespace.id)
+        await resolve_output(arc.runners_namespace.id)
+        await resolve_output(arc.github_app_secret.id)
+        for netpol in arc.network_policies.all_policies():
+            await resolve_output(netpol.id)
+        await resolve_output(arc.controller_release.id)
+        await resolve_output(arc.scale_set_release.id)
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +522,8 @@ def test_build_cluster_stack_staging_nominal() -> None:
         assert stack_data["cert_manager_issuer_name"] == "letsencrypt-prod"
         assert stack_data["load_balancer_ip"] == "203.0.113.20"
         assert stack_data["namespaces"] == {"staging": "docia-staging"}
+        assert stack_data["arc_runner_scale_set_name"] is None
+        assert resources["arc"] is None
 
         assert set(stack_secrets.keys()) == set(ClusterStackSecrets.__annotations__)
         assert "apiVersion: v1" in stack_secrets["kubeconfig"]
@@ -862,6 +894,17 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
     assert cfg.acme_email == "document.ia.admin@beta.gouv.fr"
     if ctx.is_prod:
         assert cfg.traefik_replicas == 2
+    assert cfg.arc.enabled is False
+    assert cfg.arc.controller_chart_version == DEFAULT_ARC_CHART_VERSION
+    assert cfg.arc.scale_set_chart_version == DEFAULT_ARC_CHART_VERSION
+    assert cfg.arc.runner_image == DEFAULT_ARC_RUNNER_IMAGE
+    assert cfg.arc.github_config_url == DEFAULT_ARC_GITHUB_CONFIG_URL
+    assert cfg.arc.min_runners == 0
+    assert cfg.arc.max_runners == 2
+    if env == "staging":
+        assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/22"
+    else:
+        assert cfg.arc.analytics_subnet_cidr is None
     assert validate_cluster_config(ctx, cfg) == (env,)
 
 
@@ -883,6 +926,7 @@ def test_cluster_stack_reference_helpers_resolve_data_and_secret() -> None:
         "cert_manager_issuer_name": "letsencrypt-prod",
         "load_balancer_ip": "203.0.113.20",
         "namespaces": {"staging": "docia-staging"},
+        "arc_runner_scale_set_name": "docia-arc-staging",
     }
     expected_secrets: ClusterStackSecrets = {
         "kubeconfig": "apiVersion: v1\nkind: Config\n",
@@ -1404,3 +1448,588 @@ def test_validate_cluster_config_rejects_invalid_metrics_config(
     cfg = ClusterStackConfig(network_env="staging", **overrides)
     with pytest.raises(ValueError, match=match):
         validate_cluster_config(ctx, cfg)
+
+
+# ---------------------------------------------------------------------------
+# 7. Runners GitHub Actions éphémères (ARC scale-to-zero)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_pem(kind: str = "RSA PRIVATE KEY", body: str = "MIIEpAIBAAKCAQEAtest") -> str:
+    """Construit un bloc PEM synthétique de test sans embarquer de clé réelle."""
+    dashes = "-" * 5
+    return f"{dashes}BEGIN {kind}{dashes}\n{body}\n{dashes}END {kind}{dashes}\n"
+
+
+def test_load_arc_config_defaults_and_overrides() -> None:
+    """`load_arc_config` applique les valeurs épinglées par défaut et lit les overrides/secrets."""
+    default_cfg = load_arc_config(cast(pulumi.Config, _FakeConfig({})))
+    assert default_cfg.enabled is False
+    assert default_cfg.controller_chart_version == DEFAULT_ARC_CHART_VERSION
+    assert default_cfg.scale_set_chart_version == DEFAULT_ARC_CHART_VERSION
+    assert default_cfg.runner_image == DEFAULT_ARC_RUNNER_IMAGE
+    assert default_cfg.github_config_url == DEFAULT_ARC_GITHUB_CONFIG_URL
+    assert default_cfg.runner_scale_set_name is None
+    assert default_cfg.min_runners == 0
+    assert default_cfg.max_runners == 2
+    assert default_cfg.analytics_subnet_cidr is None
+    assert default_cfg.github_app_id is None
+    assert default_cfg.github_app_installation_id is None
+    assert default_cfg.github_app_private_key is None
+
+    mocks = DocumentIAMocks()
+    pem = _synthetic_pem()
+
+    async def _check() -> None:
+        cfg = load_arc_config(
+            cast(
+                pulumi.Config,
+                _FakeConfig(
+                    {
+                        "arc_enabled": "true",
+                        "arc_controller_chart_version": "0.15.1",
+                        "arc_scale_set_chart_version": "0.15.1",
+                        "arc_runner_scale_set_name": "custom-arc-staging",
+                        "arc_min_runners": "0",
+                        "arc_max_runners": "3",
+                        "arc_analytics_subnet_cidr": "172.16.0.0/22",
+                        "arc_github_app_id": "123456",
+                        "arc_github_app_installation_id": "7890123",
+                    },
+                    secrets={"arc_github_app_private_key": pem},
+                ),
+            )
+        )
+        assert cfg.enabled is True
+        assert cfg.runner_scale_set_name == "custom-arc-staging"
+        assert cfg.max_runners == 3
+        assert cfg.analytics_subnet_cidr == "172.16.0.0/22"
+        assert cfg.github_app_id == "123456"
+        assert cfg.github_app_installation_id == "7890123"
+        assert cfg.github_app_private_key is not None
+        assert await is_output_secret(cfg.github_app_private_key) is True
+        assert await resolve_output(cfg.github_app_private_key) == pem
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_build_cluster_stack_arc_staging_nominal() -> None:
+    """Vérifie ARC complet sur `staging` (OCI, Secret chiffré, hardening, worker taint, NetPols)."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+    pem_sentinel = "SYNTHETIC_PEM_BODY_STAGING_SENTINEL_12345"
+    pem = _synthetic_pem("RSA PRIVATE KEY", pem_sentinel)
+    net_out = _mock_network_output("staging", zone="fr-par-1", private_subnet_cidr="172.16.4.0/22")
+    net_sec = _mock_network_secrets("staging")
+
+    async def _check() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+
+        def _capture_options(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_options)
+
+        cfg = ClusterStackConfig(
+            network_env="staging",
+            arc=ArcConfig(
+                enabled=True,
+                analytics_subnet_cidr="172.16.0.0/22",
+                github_app_id="123456",
+                github_app_installation_id="98765432",
+                github_app_private_key=pulumi.Output.secret(pem),
+            ),
+        )
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
+        await _await_cluster_resources(resources)
+
+        arc = resources["arc"]
+        assert arc is not None
+        assert arc.runner_scale_set_name == "docia-arc-staging"
+
+        # protect=False en staging
+        assert arc.systems_namespace._protect is False
+        assert arc.runners_namespace._protect is False
+        assert arc.github_app_secret._protect is False
+        assert arc.controller_release._protect is False
+        assert arc.scale_set_release._protect is False
+        for netpol in arc.network_policies.all_policies():
+            assert netpol._protect is False
+
+        # Dépendances explicites
+        assert recorded_depends_on.get("arc-github-app-secret-documentia-staging") == [
+            arc.runners_namespace,
+        ]
+        assert recorded_depends_on.get("arc-controller-documentia-staging") == [
+            arc.systems_namespace,
+        ]
+        assert recorded_depends_on.get("arc-scale-set-documentia-staging") == [
+            arc.runners_namespace,
+            arc.github_app_secret,
+            arc.controller_release,
+            arc.network_policies.default_deny_all,
+            arc.network_policies.allow_coredns_egress,
+            arc.network_policies.arc_runners,
+        ]
+
+        # 1. Namespaces `arc-systems` et `arc-runners`
+        ns_by_name = {
+            ns.inputs["metadata"]["name"]: ns.inputs["metadata"]
+            for ns in mocks.resources_by_type("kubernetes:core/v1:Namespace")
+        }
+        assert {"arc-systems", "arc-runners"}.issubset(ns_by_name.keys())
+        assert ns_by_name["arc-systems"]["labels"] == ctx.k8s_labels("arc-systems")
+        assert ns_by_name["arc-runners"]["labels"] == ctx.k8s_labels("arc-runners")
+
+        # 2. Secret K8s `arc-github-app-secret` chiffré via Output.secret
+        secrets_by_name = {
+            s.inputs["metadata"]["name"]: s.inputs
+            for s in mocks.resources_by_type("kubernetes:core/v1:Secret")
+        }
+        assert "arc-github-app-secret" in secrets_by_name
+        arc_secret = secrets_by_name["arc-github-app-secret"]
+        assert arc_secret["metadata"]["namespace"] == "arc-runners"
+        assert arc_secret["type"] == "Opaque"
+        assert is_rpc_secret(arc_secret["stringData"]) is True
+        unwrapped = unwrap_rpc_secret(arc_secret["stringData"])
+        assert unwrapped["github_app_id"] == "123456"
+        assert unwrapped["github_app_installation_id"] == "98765432"
+        assert unwrapped["github_app_private_key"] == pem
+
+        # 3. Releases Helm OCI (sans `repositoryOpts`, 0 secret en clair dans `values`)
+        releases_by_name = {
+            r.inputs["name"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:helm.sh/v3:Release")
+        }
+        ctrl = releases_by_name["arc-controller"]
+        assert ctrl["chart"] == (
+            "oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set-controller"
+        )
+        assert ctrl["version"] == "0.15.1"
+        assert ctrl["namespace"] == "arc-systems"
+        assert ctrl["createNamespace"] is False
+        assert ctrl["atomic"] is True
+        assert ctrl["cleanupOnFail"] is True
+        assert ctrl["timeout"] == 600
+        assert ctrl.get("repositoryOpts") is None
+        ctrl_vals = ctrl["values"]
+        assert ctrl_vals["replicaCount"] == 1
+        assert ctrl_vals["serviceAccount"] == {"create": True, "name": "arc-controller"}
+        assert ctrl_vals["nodeSelector"] == {"workload": "api-system"}
+        assert ctrl_vals["flags"] == {"logLevel": "info", "logFormat": "json"}
+        assert ctrl_vals["podSecurityContext"] == {
+            "runAsNonRoot": True,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        assert ctrl_vals["securityContext"] == {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        }
+        assert ctrl_vals["resources"] == {
+            "requests": {"cpu": "50m", "memory": "64Mi"},
+            "limits": {"cpu": "250m", "memory": "256Mi"},
+        }
+
+        ss = releases_by_name["docia-arc-staging"]
+        assert ss["chart"] == (
+            "oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set"
+        )
+        assert ss["version"] == "0.15.1"
+        assert ss["namespace"] == "arc-runners"
+        assert ss["createNamespace"] is False
+        assert ss["atomic"] is True
+        assert ss["cleanupOnFail"] is True
+        assert ss["timeout"] == 600
+        assert ss.get("repositoryOpts") is None
+
+        ss_vals = ss["values"]
+        assert ss_vals["githubConfigUrl"] == DEFAULT_ARC_GITHUB_CONFIG_URL
+        assert ss_vals["githubConfigSecret"] == "arc-github-app-secret"
+        assert ss_vals["runnerScaleSetName"] == "docia-arc-staging"
+        assert ss_vals["minRunners"] == 0
+        assert ss_vals["maxRunners"] == 2
+        assert ss_vals["controllerServiceAccount"] == {
+            "namespace": "arc-systems",
+            "name": "arc-controller",
+        }
+        assert "containerMode" not in ss_vals
+
+        # ListenerTemplate sur `api-system`
+        listener_spec = ss_vals["listenerTemplate"]["spec"]
+        assert listener_spec["nodeSelector"] == {"workload": "api-system"}
+        assert listener_spec["securityContext"] == {
+            "runAsNonRoot": True,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        assert listener_spec["containers"] == [
+            {
+                "name": "listener",
+                "securityContext": {
+                    "allowPrivilegeEscalation": False,
+                    "capabilities": {"drop": ["ALL"]},
+                },
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "32Mi"},
+                    "limits": {"cpu": "100m", "memory": "128Mi"},
+                },
+            }
+        ]
+
+        # Pod runner éphémère sur `workload=worker` + toleration + hardening D7
+        runner_spec = ss_vals["template"]["spec"]
+        assert runner_spec["automountServiceAccountToken"] is False
+        assert runner_spec["nodeSelector"] == {"workload": "worker"}
+        assert runner_spec["tolerations"] == [
+            {
+                "key": "workload",
+                "operator": "Equal",
+                "value": "worker",
+                "effect": "NoSchedule",
+            }
+        ]
+        assert runner_spec["securityContext"] == {
+            "runAsNonRoot": True,
+            "runAsUser": 1001,
+            "runAsGroup": 1001,
+            "fsGroup": 1001,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        runner_container = runner_spec["containers"][0]
+        assert runner_container["name"] == "runner"
+        assert runner_container["image"] == DEFAULT_ARC_RUNNER_IMAGE
+        assert runner_container["securityContext"] == {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+        }
+        assert runner_container["resources"] == {
+            "requests": {"cpu": "250m", "memory": "512Mi"},
+            "limits": {"cpu": "1000m", "memory": "2Gi"},
+        }
+
+        # Zéro fuite de clé privée dans les Helm values
+        assert pem_sentinel not in json.dumps(ctrl_vals)
+        assert pem_sentinel not in json.dumps(ss_vals)
+
+        # 4. 3 NetworkPolicies Cilium dans `arc-runners`
+        netpols = {
+            np.inputs["metadata"]["name"]: np.inputs
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+        }
+        assert set(netpols.keys()) == {
+            "default-deny-all",
+            "allow-coredns-egress",
+            "netpol-arc-runners",
+        }
+        for np_inputs in netpols.values():
+            assert np_inputs["metadata"]["namespace"] == "arc-runners"
+
+        assert netpols["default-deny-all"]["spec"]["policyTypes"] == ["Ingress", "Egress"]
+        assert netpols["allow-coredns-egress"]["spec"]["policyTypes"] == ["Egress"]
+
+        runners_spec = netpols["netpol-arc-runners"]["spec"]
+        assert runners_spec["policyTypes"] == ["Ingress", "Egress"]
+        assert runners_spec["ingress"] == []
+        egress = runners_spec["egress"]
+        assert len(egress) == 3
+        assert egress[0] == {
+            "to": [
+                {
+                    "ipBlock": {
+                        "cidr": "0.0.0.0/0",
+                        "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 443}],
+        }
+        assert egress[1] == {
+            "to": [{"ipBlock": {"cidr": "172.16.4.0/22"}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }
+        assert egress[2] == {
+            "to": [{"ipBlock": {"cidr": "172.16.0.0/22"}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }
+
+        # 5. Exports stack_data & stack_secrets
+        exported = get_exported_outputs()
+        stack_data_out = pulumi.Output.from_input(exported[STACK_DATA_KEY])
+        stack_secrets_out = cast(pulumi.Output[dict[str, Any]], exported[STACK_SECRETS_KEY])
+        assert await is_output_secret(stack_data_out) is False
+        stack_data = await resolve_output(stack_data_out)
+        stack_secrets = await resolve_output(stack_secrets_out)
+        assert stack_data["arc_runner_scale_set_name"] == "docia-arc-staging"
+        assert pem_sentinel not in json.dumps(stack_data)
+        assert set(stack_secrets.keys()) == {"kubeconfig"}
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
+    """Vérifie ARC en `prod` (sans analytics CIDR, `protect=True` sauf Secret, PKCS#8 PEM)."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("prod")
+    pem = _synthetic_pem("PRIVATE KEY", "SYNTHETIC_PEM_BODY_PROD_TEST")
+    net_out = _mock_network_output("prod", zone="fr-par-1", private_subnet_cidr="172.16.12.0/22")
+    net_sec = _mock_network_secrets("prod")
+
+    async def _check() -> None:
+        cfg = ClusterStackConfig(
+            network_env="prod",
+            pool_zone="fr-par-2",
+            api_system_node_type="PRO2-XXS",
+            api_system_size=2,
+            workers_node_type="PRO2-XXS",
+            workers_size=1,
+            workers_min_size=1,
+            workers_max_size=5,
+            lb_type="LB-GP-M",
+            traefik_replicas=2,
+            arc=ArcConfig(
+                enabled=True,
+                analytics_subnet_cidr=None,
+                github_app_id="654321",
+                github_app_installation_id="11223344",
+                github_app_private_key=pulumi.Output.secret(pem),
+            ),
+        )
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
+        await _await_cluster_resources(resources)
+
+        arc = resources["arc"]
+        assert arc is not None
+        assert arc.runner_scale_set_name == "docia-arc-prod"
+
+        # protect=True en prod sur namespaces, releases Helm et NetPols ; protect=False sur Secret
+        assert arc.systems_namespace._protect is True
+        assert arc.runners_namespace._protect is True
+        assert arc.github_app_secret._protect is False
+        assert arc.controller_release._protect is True
+        assert arc.scale_set_release._protect is True
+        for netpol in arc.network_policies.all_policies():
+            assert netpol._protect is True
+
+        # Egress `:5432` uniquement vers `private_subnet_cidr` (0 analytics CIDR en prod)
+        netpol_runners = next(
+            np.inputs
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+            if np.inputs["metadata"]["name"] == "netpol-arc-runners"
+        )
+        egress = netpol_runners["spec"]["egress"]
+        assert len(egress) == 2
+        assert egress[1] == {
+            "to": [{"ipBlock": {"cidr": "172.16.12.0/22"}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }
+
+        exported = get_exported_outputs()
+        stack_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+        assert stack_data["arc_runner_scale_set_name"] == "docia-arc-prod"
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="prod")
+
+
+@pytest.mark.parametrize(
+    ("env", "arc_cfg", "match"),
+    [
+        (
+            "staging",
+            ArcConfig(enabled=False, controller_chart_version="latest"),
+            "Version Helm ARC",
+        ),
+        ("staging", ArcConfig(enabled=False, controller_chart_version=""), "Version Helm ARC"),
+        ("staging", ArcConfig(enabled=False, scale_set_chart_version="latest"), "Version Helm ARC"),
+        (
+            "staging",
+            ArcConfig(enabled=False, runner_image="ghcr.io/actions/actions-runner:2.338.2"),
+            "arc_runner_image invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(
+                enabled=False,
+                runner_image="ghcr.io/actions/actions-runner:2.338.2@sha256:" + "0" * 64,
+            ),
+            "arc_runner_image invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(
+                enabled=False,
+                runner_image="docker.io/evil/actions-runner:2.338.2@sha256:" + "a" * 64,
+            ),
+            "arc_runner_image invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="http://github.com/etalab-ia/repo"),
+            "arc_github_config_url invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://gitlab.com/etalab-ia/repo"),
+            "arc_github_config_url invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, github_config_url="https://github.com/etalab-ia"),
+            "arc_github_config_url invalide",
+        ),
+        ("staging", ArcConfig(enabled=False, min_runners=-1), "Bornes runners ARC"),
+        ("staging", ArcConfig(enabled=False, max_runners=0), "Bornes runners ARC"),
+        ("staging", ArcConfig(enabled=False, max_runners=6), "Bornes runners ARC"),
+        ("staging", ArcConfig(enabled=False, min_runners=3, max_runners=2), "Bornes runners ARC"),
+        ("staging", ArcConfig(enabled=False, min_runners=True), "Bornes runners ARC"),
+        (
+            "staging",
+            ArcConfig(enabled=False, analytics_subnet_cidr="203.0.113.0/24"),
+            "RFC 1918",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.1/22"),
+            "arc_analytics_subnet_cidr invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, analytics_subnet_cidr="not-a-cidr"),
+            "arc_analytics_subnet_cidr invalide",
+        ),
+        (
+            "prod",
+            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/22"),
+            "interdit en 'prod'",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, runner_scale_set_name="INVALID_NAME"),
+            "arc_runner_scale_set_name invalide",
+        ),
+        (
+            "staging",
+            ArcConfig(enabled=False, runner_scale_set_name=""),
+            "arc_runner_scale_set_name invalide",
+        ),
+    ],
+)
+def test_validate_arc_config_enforces_static_guardrails_even_when_disabled(
+    env: str,
+    arc_cfg: ArcConfig,
+    match: str,
+) -> None:
+    """Les paramètres statiques ARC sont validés fail-closed même lorsque `arc_enabled=False`."""
+    with pytest.raises(ValueError, match=match):
+        validate_arc_config(_cluster_context(env), arc_cfg)
+
+
+def test_validate_arc_config_skips_github_app_credentials_when_disabled() -> None:
+    """Lorsque `arc_enabled=False`, les identifiants GitHub App ne sont ni exigés ni validés."""
+    cfg = ArcConfig(
+        enabled=False,
+        github_app_id="not-a-number",
+        github_app_installation_id="",
+        github_app_private_key=None,
+    )
+    assert validate_arc_config(_cluster_context("staging"), cfg) is None
+
+
+@pytest.mark.parametrize(
+    ("app_id", "install_id", "has_key", "match"),
+    [
+        (None, "12345", True, "arc_github_app_id requis"),
+        ("", "12345", True, "arc_github_app_id requis"),
+        ("0", "12345", True, "arc_github_app_id requis"),
+        ("abc", "12345", True, "arc_github_app_id requis"),
+        ("12345", None, True, "arc_github_app_installation_id requis"),
+        ("12345", "0", True, "arc_github_app_installation_id requis"),
+        ("12345", "xyz", True, "arc_github_app_installation_id requis"),
+        ("12345", "67890", False, "arc_github_app_private_key.*requis"),
+    ],
+)
+def test_validate_arc_config_requires_valid_github_app_credentials_when_enabled(
+    app_id: str | None,
+    install_id: str | None,
+    has_key: bool,
+    match: str,
+) -> None:
+    """Lorsque `arc_enabled=True`, les identifiants GitHub App invalides ou absents échouent."""
+    mocks = DocumentIAMocks()
+
+    def _check() -> None:
+        cfg = ArcConfig(
+            enabled=True,
+            github_app_id=app_id,
+            github_app_installation_id=install_id,
+            github_app_private_key=pulumi.Output.secret(_synthetic_pem()) if has_key else None,
+        )
+        with pytest.raises(ValueError, match=match):
+            validate_arc_config(_cluster_context("staging"), cfg)
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+
+
+def test_validate_pem_private_key_accepts_pkcs1_pkcs8_and_never_leaks_secret() -> None:
+    """`_validate_pem_private_key` accepte PKCS#1/PKCS#8 et ne fuit jamais la valeur en erreur."""
+    pkcs1 = _synthetic_pem("RSA PRIVATE KEY", "LINE1\r\nLINE2")
+    pkcs8 = _synthetic_pem("PRIVATE KEY", "LINE1\nLINE2")
+    assert _validate_pem_private_key(pkcs1).endswith("\n")
+    assert _validate_pem_private_key(pkcs8).endswith("\n")
+
+    sentinel = "ULTRA_SECRET_PEM_SENTINEL_DO_NOT_LEAK_999"
+    dashes = "-" * 5
+    invalid_pems: list[Any] = [
+        None,
+        "",
+        "   ",
+        sentinel,
+        f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n{sentinel}\n{dashes}END PRIVATE KEY{dashes}",
+        f"{dashes}BEGIN PRIVATE KEY{dashes}\n{sentinel}\n{dashes}END RSA PRIVATE KEY{dashes}",
+        f"{dashes}BEGIN CERTIFICATE{dashes}\n{sentinel}\n{dashes}END CERTIFICATE{dashes}",
+        f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n{dashes}END RSA PRIVATE KEY{dashes}",
+    ]
+    for bad in invalid_pems:
+        with pytest.raises(ValueError) as exc_info:
+            _validate_pem_private_key(bad)
+        assert sentinel not in str(exc_info.value)
+
+    # Validation également déclenchée dans build_cluster_stack via `.apply(...)` sans fuite
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("staging")
+
+    async def _check() -> None:
+        cfg = ClusterStackConfig(
+            network_env="staging",
+            arc=ArcConfig(
+                enabled=True,
+                github_app_id="123456",
+                github_app_installation_id="98765432",
+                github_app_private_key=pulumi.Output.secret(sentinel),
+            ),
+        )
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_network_output("staging")),
+            network_secrets=pulumi.Output.from_input(_mock_network_secrets("staging")),
+        )
+        await _await_cluster_resources(resources)
+
+    with pytest.raises(ValueError, match="valeur masquée") as exc_info:
+        run_with_pulumi_mocks(mocks, _check, project="cluster", stack="staging")
+    assert sentinel not in str(exc_info.value)
