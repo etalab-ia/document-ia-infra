@@ -26,10 +26,11 @@ DEFAULT_FRESHNESS_MAX_AGE_HOURS = 24
 MIN_FRESHNESS_MAX_AGE_HOURS = 1
 MAX_FRESHNESS_MAX_AGE_HOURS = 168
 
-# "disable" est strictement interdit : chiffrement TLS requis vers pg-analytics.
-ALLOWED_DBT_SSL_MODES: frozenset[str] = frozenset(
-    {"allow", "prefer", "require", "verify-ca", "verify-full"}
-)
+# Seul "require" est autorisé : chiffrement TLS obligatoire (zéro repli clair
+# "disable"/"allow"/"prefer"), et la CA Scaleway RDB n'est pas encore
+# exportée/montée dans le pod (PGSSLROOTCERT absent).
+ALLOWED_DBT_SSL_MODES: frozenset[str] = frozenset({"require"})
+_UNSUPPORTED_DBT_SSL_MODES: frozenset[str] = frozenset({"verify-ca", "verify-full"})
 
 _DISALLOWED_DOMAINS: frozenset[str] = frozenset(
     {"example.com", "example.org", "example.net", "localhost", "invalid", "test", "local"}
@@ -411,10 +412,18 @@ def validate_dbt_config(ctx: InfraContext, cfg: DbtStackConfig) -> None:
     if not isinstance(cfg.registry_pull_password, pulumi.Output):
         validate_non_empty_secret(cfg.registry_pull_password, "registry_pull_password")
 
+    if isinstance(cfg.dbt_ssl_mode, str) and cfg.dbt_ssl_mode in _UNSUPPORTED_DBT_SSL_MODES:
+        raise ValueError(
+            f"dbt_ssl_mode non supporté : {cfg.dbt_ssl_mode!r} "
+            "(la CA Scaleway RDB n'est pas encore exportée/montée dans le pod : "
+            "PGSSLROOTCERT absent ; utilisez 'require')."
+        )
+
     if not isinstance(cfg.dbt_ssl_mode, str) or cfg.dbt_ssl_mode not in ALLOWED_DBT_SSL_MODES:
         raise ValueError(
             f"dbt_ssl_mode invalide : {cfg.dbt_ssl_mode!r} "
-            f"(autorisés : {sorted(ALLOWED_DBT_SSL_MODES)} ; 'disable' est interdit)."
+            f"(autorisés : {sorted(ALLOWED_DBT_SSL_MODES)} ; "
+            "'disable', 'allow' et 'prefer' sont interdits)."
         )
 
     if not _is_strict_int(cfg.dbt_threads) or not (

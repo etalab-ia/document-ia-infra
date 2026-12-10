@@ -21,6 +21,8 @@ from cluster import ClusterStackSecrets
 from dbt import DbtStackOutput, get_dbt_stack_output
 from dbt.__main__ import (
     CRON_ACTIVE_DEADLINE_SECONDS,
+    CRON_STARTING_DEADLINE_SECONDS,
+    CRON_TERMINATION_GRACE_PERIOD_SECONDS,
     CRON_TIME_ZONE,
     DBT_COMPONENT_NAME,
     DBT_CRONJOB_NAME,
@@ -205,9 +207,9 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
         "metabase_db_password": "mock-metabase-password",
         "dbt_db_password": "mock-dbt-password",
         "env_db_passwords": {
-            "staging": "analytics-p@ss:staging/#1",
-            "sandbox": "analytics-p@ss:sandbox/#2",
-            "prod": "analytics-p@ss:prod/#3",
+            "staging": "mock-analytics-password-staging",
+            "sandbox": "mock-analytics-password-sandbox",
+            "prod": "mock-analytics-password-prod",
         },
     }
     base.update(overrides)
@@ -477,13 +479,21 @@ def test_validate_dbt_config_rejects_empty_registry_password_without_echo() -> N
 
 @pytest.mark.parametrize("ssl_mode", sorted(ALLOWED_DBT_SSL_MODES))
 def test_validate_dbt_config_accepts_allowed_ssl_modes(ssl_mode: str) -> None:
+    assert set(ALLOWED_DBT_SSL_MODES) == {"require"}
     validate_dbt_config(_dbt_context("shared"), _valid_dbt_config(dbt_ssl_mode=ssl_mode))
 
 
-@pytest.mark.parametrize("bad_ssl", ["disable", "", "REQUIRE", "invalid"])
+@pytest.mark.parametrize("bad_ssl", ["disable", "allow", "prefer", "", "REQUIRE", "invalid"])
 def test_validate_dbt_config_rejects_disallowed_ssl_mode(bad_ssl: str) -> None:
     cfg = _valid_dbt_config(dbt_ssl_mode=bad_ssl)
     with pytest.raises(ValueError, match="dbt_ssl_mode"):
+        validate_dbt_config(_dbt_context("shared"), cfg)
+
+
+@pytest.mark.parametrize("unsupported_ssl", ["verify-ca", "verify-full"])
+def test_validate_dbt_config_rejects_unsupported_ca_ssl_modes(unsupported_ssl: str) -> None:
+    cfg = _valid_dbt_config(dbt_ssl_mode=unsupported_ssl)
+    with pytest.raises(ValueError, match="PGSSLROOTCERT"):
         validate_dbt_config(_dbt_context("shared"), cfg)
 
 
@@ -798,6 +808,7 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
     cj_spec = cj_inputs["spec"]
     assert cj_spec["schedule"] == DBT_TRANSFORM_SCHEDULE
     assert cj_spec["timeZone"] == CRON_TIME_ZONE
+    assert cj_spec["startingDeadlineSeconds"] == CRON_STARTING_DEADLINE_SECONDS
     assert cj_spec["concurrencyPolicy"] == "Forbid"
     assert cj_spec["successfulJobsHistoryLimit"] == 3
     assert cj_spec["failedJobsHistoryLimit"] == 3
@@ -818,6 +829,7 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
 
     pod_spec = job_spec["template"]["spec"]
     assert pod_spec["restartPolicy"] == "Never"
+    assert pod_spec["terminationGracePeriodSeconds"] == CRON_TERMINATION_GRACE_PERIOD_SECONDS
     assert pod_spec["automountServiceAccountToken"] is False
     assert pod_spec["imagePullSecrets"] == [{"name": REGISTRY_PULL_SECRET_NAME}]
     assert pod_spec["nodeSelector"] == {"workload": "api-system"}
@@ -873,6 +885,7 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
         "DBT_FRESHNESS_MAX_AGE_HOURS": "24",
         "LOKI_URL": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
         "LOKI_LOGGING_ENABLED": "true",
+        "LOKI_SERVICE_NAME": DBT_CRONJOB_NAME,
     }
 
 
