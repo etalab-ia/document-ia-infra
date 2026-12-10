@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeIs
 
 import pulumi
@@ -53,7 +53,7 @@ _HELM_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 _RUNNER_IMAGE_RE = re.compile(
     r"^ghcr\.io/actions/actions-runner:[0-9]+\.[0-9]+\.[0-9]+@sha256:([0-9a-f]{64})$"
 )
-_GITHUB_CONFIG_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_CONFIG_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _DNS_RFC1123_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _POSITIVE_INT_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 
@@ -85,7 +85,7 @@ class ArcConfig:
     analytics_subnet_cidr: str | None = None
     github_app_id: str | None = None
     github_app_installation_id: str | None = None
-    github_app_private_key: pulumi.Output[str] | None = None
+    github_app_private_key: pulumi.Output[str] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +141,7 @@ def _validate_analytics_subnet_cidr(raw_cidr: object, *, is_prod: bool) -> str:
     if not isinstance(raw_cidr, str) or not raw_cidr.strip() or "/" not in raw_cidr:
         raise ValueError(
             f"arc_analytics_subnet_cidr invalide : {raw_cidr!r} "
-            "(attendu : CIDR IPv4 RFC 1918 strict, ex. '172.16.0.0/22')."
+            "(attendu : CIDR IPv4 RFC 1918 strict, ex. '172.16.0.0/24')."
         )
     try:
         network = ipaddress.IPv4Network(raw_cidr.strip(), strict=True)
@@ -279,8 +279,14 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
             "pinnée par digest @sha256 non nul)."
         )
 
-    if not isinstance(cfg.github_config_url, str) or not _GITHUB_CONFIG_URL_RE.fullmatch(
-        cfg.github_config_url.strip()
+    if not isinstance(cfg.github_config_url, str):
+        raise ValueError(
+            f"arc_github_config_url invalide : {cfg.github_config_url!r} "
+            "(attendu : URL HTTPS GitHub 'https://github.com/<owner>/<repo>')."
+        )
+    github_url_match = _GITHUB_CONFIG_URL_RE.fullmatch(cfg.github_config_url.strip())
+    if github_url_match is None or any(
+        segment in {".", ".."} for segment in github_url_match.groups()
     ):
         raise ValueError(
             f"arc_github_config_url invalide : {cfg.github_config_url!r} "
@@ -304,21 +310,23 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
     if cfg.analytics_subnet_cidr is not None:
         _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, is_prod=ctx.is_prod)
 
-    if cfg.runner_scale_set_name is not None and (
-        not isinstance(cfg.runner_scale_set_name, str)
-        or not _DNS_RFC1123_RE.fullmatch(cfg.runner_scale_set_name)
-    ):
-        raise ValueError(
-            f"arc_runner_scale_set_name invalide : {cfg.runner_scale_set_name!r} "
-            "(attendu : label DNS RFC 1123 minuscule [a-z0-9-], 1 à 32 caractères)."
-        )
+    normalized_scale_set_name: str | None = None
+    if cfg.runner_scale_set_name is not None:
+        if not isinstance(cfg.runner_scale_set_name, str) or not _DNS_RFC1123_RE.fullmatch(
+            cfg.runner_scale_set_name.strip()
+        ):
+            raise ValueError(
+                f"arc_runner_scale_set_name invalide : {cfg.runner_scale_set_name!r} "
+                "(attendu : label DNS RFC 1123 minuscule [a-z0-9-], 1 à 32 caractères)."
+            )
+        normalized_scale_set_name = cfg.runner_scale_set_name.strip()
 
     if not cfg.enabled:
         return None
 
     resolved_scale_set_name = (
-        cfg.runner_scale_set_name
-        if cfg.runner_scale_set_name is not None
+        normalized_scale_set_name
+        if normalized_scale_set_name is not None
         else f"docia-arc-{ctx.env}"
     )
     if not _DNS_RFC1123_RE.fullmatch(resolved_scale_set_name):
@@ -328,7 +336,7 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
         )
 
     if not isinstance(cfg.github_app_id, str) or not _POSITIVE_INT_ID_RE.fullmatch(
-        cfg.github_app_id
+        cfg.github_app_id.strip()
     ):
         raise ValueError(
             "arc_github_app_id requis et doit être un entier positif lorsque arc_enabled=True "
@@ -336,7 +344,7 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
         )
 
     if not isinstance(cfg.github_app_installation_id, str) or not _POSITIVE_INT_ID_RE.fullmatch(
-        cfg.github_app_installation_id
+        cfg.github_app_installation_id.strip()
     ):
         raise ValueError(
             "arc_github_app_installation_id requis et doit être un entier positif lorsque "
@@ -407,6 +415,7 @@ def _build_arc_scale_set_values(
                         "name": "listener",
                         "securityContext": {
                             "allowPrivilegeEscalation": False,
+                            "readOnlyRootFilesystem": True,
                             "capabilities": {"drop": ["ALL"]},
                         },
                         "resources": {
@@ -635,8 +644,8 @@ def create_arc_resources(
         type="Opaque",
         string_data=pulumi.Output.secret(
             {
-                "github_app_id": cfg.github_app_id,
-                "github_app_installation_id": cfg.github_app_installation_id,
+                "github_app_id": cfg.github_app_id.strip(),
+                "github_app_installation_id": cfg.github_app_installation_id.strip(),
                 "github_app_private_key": validated_private_key,
             }
         ),
