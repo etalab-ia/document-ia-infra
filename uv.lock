@@ -419,7 +419,7 @@ wheels = [
 
 [[package]]
 name = "pulumi"
-version = "3.277.0"
+version = "3.279.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "debugpy" },
@@ -436,7 +436,7 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9f/f5/4db1d7e9dfce7995dafdb1def35cf27262869972104da1733a69b7d6a0a2/pulumi-3.277.0-py3-none-any.whl", hash = "sha256:237b3c865103ba7f8ed87185e16aae0879540187878142c3c84531975e7913ae", size = 466655, upload-time = "2026-11-18T13:03:41.131Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/13/b9799620cd504b0a12c8a1bb1fc707d42800389615f75da469128d4a2f04/pulumi-3.279.0-py3-none-any.whl", hash = "sha256:ff82c194bd293bac5e8eb7f22a5d492d676b97564062310e0454ba034ce46296", size = 470704, upload-time = "2026-12-02T13:25:52.976Z" },
 ]
 
 [[package]]
@@ -498,16 +498,16 @@ wheels = [
 
 [[package]]
 name = "pulumiverse-scaleway"
-version = "1.62.1"
+version = "1.64.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "packaging" },
     { name = "pulumi" },
     { name = "semver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/17/d7/9a64eeaa3702e9391d902a85a83673cc5617c40d0289fb54de7038583f6a/pulumiverse_scaleway-1.62.1.tar.gz", hash = "sha256:c1673d150161155824341444262b6a82f3069ba214a0981ab590777630d582d9", size = 1357820, upload-time = "2026-11-13T11:11:57.997Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/11/42/ec4ac4f9e68d8279e554514dd8fe05b9c6e887add3b8be1bff9b298319db/pulumiverse_scaleway-1.64.0.tar.gz", hash = "sha256:dbf4e0a1819583e9a37fa799bfd796413fb7b19a0abb1590ac45abc994a902ca", size = 1380848, upload-time = "2026-12-02T08:53:28.17Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/db/db1ff799dfc22ab2b8397fc46a0906fb73951244759e0765fe575f32e3ed/pulumiverse_scaleway-1.62.1-py3-none-any.whl", hash = "sha256:a02b156d01bb0e17eafc673d8098c1724376ef82f03d06a87b263bfc9940c7c0", size = 2039645, upload-time = "2026-11-13T11:11:56.243Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/1f/d0ca617ff0d5a0e597c68b50b6ebbef28010a1185a20171cf3167699eaa8/pulumiverse_scaleway-1.64.0-py3-none-any.whl", hash = "sha256:af8e631ac77e09c44d9e6179c1785df87fe5c9c978e6425c13b1a624fd08de00", size = 2067585, upload-time = "2026-12-02T08:53:26.471Z" },
 ]
 
 [[package]]
