@@ -1,0 +1,50 @@
+name: Deploy Sandbox
+
+on:
+  release:
+    types: [ published ]
+
+permissions: {}
+
+concurrency:
+  group: deploy-sandbox
+  cancel-in-progress: false
+
+jobs:
+  verify-release-tag:
+    name: Verify Sandbox Release Tag
+    if: endsWith(github.event.release.tag_name, '-sandbox') && !github.event.release.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      verified_sha: ${{ steps.verify.outputs.verified_sha }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch sandbox branch and verify tag ancestry
+        id: verify
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          # Anonymous git fetch works after persist-credentials: false because this repository is public.
+          git fetch --no-tags origin "+refs/heads/sandbox:refs/remotes/origin/sandbox"
+          git show "refs/remotes/origin/sandbox:scripts/verify_release_tag.sh" | bash -s -- sandbox "${RELEASE_TAG}"
+
+  deploy-sandbox:
+    name: Deploy Sandbox Stacks
+    needs: [verify-release-tag]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_reusable-deploy-env.yml
+    with:
+      pulumi_env: sandbox
+      github_environment: sandbox
+      arc_runner: docia-arc-sandbox
+      checkout_ref: ${{ needs.verify-release-tag.outputs.verified_sha }}

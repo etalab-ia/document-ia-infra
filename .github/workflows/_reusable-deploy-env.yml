@@ -1,0 +1,159 @@
+name: Reusable Deploy Environment Stacks
+
+on:
+  workflow_call:
+    inputs:
+      pulumi_env:
+        description: "Environnement Pulumi cible (staging, sandbox ou prod)"
+        required: true
+        type: string
+      github_environment:
+        description: "GitHub Environment portant les secrets Scaleway (staging, sandbox ou production)"
+        required: true
+        type: string
+      arc_runner:
+        description: "Label du runner ARC dans le VPC privé (docia-arc-<env>)"
+        required: true
+        type: string
+      checkout_ref:
+        description: "Référence Git à extraire (SHA ou tag de release)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  network:
+    name: Deploy network (${{ inputs.pulumi_env }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack network
+        env:
+          STACK_NAME: network
+          PULUMI_ENV: ${{ inputs.pulumi_env }}
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  data:
+    name: Deploy data (${{ inputs.pulumi_env }})
+    needs: [network]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack data
+        env:
+          STACK_NAME: data
+          PULUMI_ENV: ${{ inputs.pulumi_env }}
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  cluster:
+    name: Deploy cluster (${{ inputs.pulumi_env }})
+    needs: [network]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack cluster
+        env:
+          STACK_NAME: cluster
+          PULUMI_ENV: ${{ inputs.pulumi_env }}
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  postgres-main:
+    name: Deploy postgres_main (${{ inputs.pulumi_env }})
+    needs: [data, cluster]
+    runs-on: ${{ inputs.arc_runner }}
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack postgres_main
+        env:
+          STACK_NAME: postgres_main
+          PULUMI_ENV: ${{ inputs.pulumi_env }}
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  apps:
+    name: Deploy apps (${{ inputs.pulumi_env }})
+    needs: [data, cluster, postgres-main]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack apps
+        env:
+          STACK_NAME: apps
+          PULUMI_ENV: ${{ inputs.pulumi_env }}
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"

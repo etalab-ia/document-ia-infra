@@ -1,0 +1,130 @@
+name: Reusable Deploy Shared Stacks
+
+on:
+  workflow_call:
+    inputs:
+      github_environment:
+        description: "GitHub Environment portant les secrets Scaleway (production par défaut)"
+        required: false
+        type: string
+        default: production
+      arc_runner:
+        description: "Label du runner ARC pour postgres_analytics (docia-arc-staging par défaut)"
+        required: false
+        type: string
+        default: docia-arc-staging
+      checkout_ref:
+        description: "Référence Git à extraire (SHA ou tag de release)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  base:
+    name: Deploy base (shared)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack base
+        env:
+          STACK_NAME: base
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  analytics:
+    name: Deploy analytics (shared)
+    needs: [base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack analytics
+        env:
+          STACK_NAME: analytics
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  observability:
+    name: Deploy observability (shared)
+    needs: [base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack observability
+        env:
+          STACK_NAME: observability
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
+
+  postgres-analytics:
+    name: Deploy postgres_analytics (shared)
+    needs: [base, analytics]
+    runs-on: ${{ inputs.arc_runner }}
+    timeout-minutes: 30
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack postgres_analytics
+        env:
+          STACK_NAME: postgres_analytics
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"

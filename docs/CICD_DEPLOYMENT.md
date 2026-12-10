@@ -1,0 +1,115 @@
+# Automated Multi-Environment CI/CD Deployment (Pulumi & ARC)
+
+This document describes the automated continuous deployment (CD) architecture for **`document-ia-infra`**, covering GitHub Actions workflows, hybrid runner topology (`ubuntu-latest` + ephemeral Scaleway Kapsule ARC runners), release tag verification, and security hardening (Policy D7).
+
+---
+
+## 1. Security & Design Principles
+
+1. **Zero Scaleway secrets and zero self-hosted runners on Pull Requests**:
+   - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`, `robin.yml`) on GitHub-hosted `ubuntu-latest` runners.
+   - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
+2. **Maximum GitHub-hosted runner usage (`ubuntu-latest`), minimal private VPC ARC surface**:
+   - **8 out of 10 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
+   - **Only 2 stacks** (`postgres_main` and `postgres_analytics`) require private `TCP/5432` access inside the Scaleway VPC and execute on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) with `MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1` (no SSH bastion required in CI/CD; the SSH bastion remains reserved for local development and break-glass recovery).
+3. **Strict GitHub Actions hardening (Policy D7 & OWASP)**:
+   - `permissions: {}` at workflow scope; minimal `contents: read` at job scope.
+   - Full 40-character commit SHA pinning for all third-party actions and SHA-256 verification for downloaded binaries (`pulumi v3.280.0`, `scw v2.68.0`).
+   - `persist-credentials: false` on every `actions/checkout`.
+   - Zero `sudo` in `.github/actions/setup-pulumi-env/action.yml` (full compatibility with hardened non-root ARC pods: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`).
+   - Zero `${{ ... }}` expression interpolation inside `run:` blocks (all dynamic values are passed through `env:`).
+   - Strict `concurrency` with **`cancel-in-progress: false`** per environment to prevent orphaned Pulumi S3 state locks.
+   - Ephemeral runtime directory (`$DOCIA_INFRA_RUNTIME_DIR`) wiped on exit and signals (`EXIT`, `INT`, `TERM`) via `trap`; Pulumi runs with `--non-interactive --suppress-outputs` to prevent secret leakage in CI logs.
+
+---
+
+## 2. Deployment Trigger & Runner Matrix
+
+| Target | Git Trigger | Tag Regex & Ancestor Guard (`scripts/verify_release_tag.sh`) | GitHub Environment | Stacks Deployed (DAG) | Private VPC ARC Runner |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Pull Request** | `pull_request` → `develop` | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`, `robin`) | None (`ubuntu-latest` only) |
+| **Staging** | `push` → `develop` | Branch `develop` only | `staging` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=staging`) | `docia-arc-staging` (`postgres_main`) |
+| **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
+| **Shared + Prod + dbt** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` (`shared`)**: `dbt` (depends on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |
+
+---
+
+## 3. End-to-End CI/CD DAG Architecture
+
+```mermaid
+flowchart TD
+    subgraph TRIG["Deployment Triggers"]
+        DEV["Push / Merge -> develop"]
+        SBX["Release vX.Y.Z-sandbox<br/>(branch: sandbox)"]
+        PRD["Release vX.Y.Z<br/>(branch: main)"]
+    end
+
+    DEV --> STG_DAG
+    SBX --> VER_SBX["verify_release_tag.sh sandbox<br/>Regex + is-ancestor origin/sandbox"] --> SBX_DAG
+    PRD --> VER_PRD["verify_release_tag.sh prod<br/>Regex + is-ancestor origin/main"] --> SHARED_DAG
+
+    subgraph SHARED_DAG["Reusable: _reusable-deploy-shared.yml (env=shared)"]
+        BASE["base (ubuntu-latest)"] --> ANA["analytics (ubuntu-latest)"]
+        BASE --> OBS["observability (ubuntu-latest)"]
+        ANA --> PGA["postgres_analytics (docia-arc-staging)<br/>ANALYTICS_DIRECT_CONNECT=1"]
+    end
+
+    SHARED_DAG --> PRD_DAG
+    PRD_DAG --> DBT["deploy-dbt: dbt (shared, ubuntu-latest)"]
+
+    subgraph STG_DAG["Reusable: _reusable-deploy-env.yml (env=staging)"]
+        SN["network (ubuntu-latest)"] --> SD["data (ubuntu-latest)"]
+        SN --> SC["cluster (ubuntu-latest)"]
+        SD --> SP["postgres_main (docia-arc-staging)<br/>MAIN_DB_DIRECT_CONNECT=1"]
+        SC --> SP
+        SP --> SA["apps (ubuntu-latest)"]
+    end
+
+    subgraph SBX_DAG["Reusable: _reusable-deploy-env.yml (env=sandbox)"]
+        BN["network (ubuntu-latest)"] --> BD["data (ubuntu-latest)"]
+        BN --> BC["cluster (ubuntu-latest)"]
+        BD --> BP["postgres_main (docia-arc-sandbox)<br/>MAIN_DB_DIRECT_CONNECT=1"]
+        BC --> BP
+        BP --> BA["apps (ubuntu-latest)"]
+    end
+
+    subgraph PRD_DAG["Reusable: _reusable-deploy-env.yml (env=prod)"]
+        PN["network (ubuntu-latest)"] --> PD["data (ubuntu-latest)"]
+        PN --> PC["cluster (ubuntu-latest)"]
+        PD --> PP["postgres_main (docia-arc-prod)<br/>MAIN_DB_DIRECT_CONNECT=1"]
+        PC --> PP
+        PP --> PA["apps (ubuntu-latest)"]
+    end
+```
+
+---
+
+## 4. Workflow & Script Inventory
+
+| File | Responsibility |
+| :--- | :--- |
+| `.github/actions/setup-pulumi-env/action.yml` | Shared non-root composite action (zero `sudo`): sets up Python 3.14, `uv`, SHA-256 verified `pulumi v3.280.0` and `scw v2.68.0` into `${RUNNER_TEMP}/docia-bin`, and runs `uv sync --locked`. |
+| `scripts/verify_release_tag.sh` | Fail-closed tag & branch ancestor verifier (executed directly from `origin/main` or `origin/sandbox` via `git show`): enforces strict SemVer regex, verifies `HEAD == refs/tags/<tag>^{commit}`, and checks `git merge-base --is-ancestor` against `origin/main` or `origin/sandbox`. |
+| `scripts/ci_pulumi_deploy.sh` | Fail-closed Pulumi CI runner: validates stack/environment allowlists, sources `scripts/load_env.sh` (ephemeral S3 profile + Secret Manager vault), enforces non-empty `PULUMI_BACKEND_URL` and `PULUMI_CONFIG_PASSPHRASE_FILE`, enables direct private SQL connect for PostgreSQL stacks, runs `pulumi up --yes --non-interactive --diff --suppress-outputs`, writes a clean summary to `$GITHUB_STEP_SUMMARY`, and removes `$DOCIA_INFRA_RUNTIME_DIR` on `EXIT`/`INT`/`TERM`. |
+| `.github/workflows/_reusable-deploy-env.yml` | Reusable parallelized DAG workflow for per-environment stacks (`staging`, `sandbox`, `prod`). |
+| `.github/workflows/_reusable-deploy-shared.yml` | Reusable parallelized DAG workflow for `shared` pre-production singleton stacks (`base`, `analytics`, `observability`, `postgres_analytics`). |
+| `.github/workflows/deploy-staging.yml` | Staging deployment triggered on `push` to `develop`. |
+| `.github/workflows/deploy-sandbox.yml` | Sandbox deployment triggered on `release` (`published`) with `-sandbox` tag verification. |
+| `.github/workflows/deploy-prod.yml` | Shared (`base`, `analytics`, `observability`, `postgres_analytics`) → Production (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `dbt` (`shared`) deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
+
+---
+
+## 5. GitHub Repository & Environment Configuration Guide
+
+To activate the CD pipelines on `etalab-ia/document-ia-infra`, configure the following three **GitHub Environments** under **Settings → Environments**:
+
+| GitHub Environment | Deployment Branch / Tag Policy | Required Environment Secrets |
+| :--- | :--- | :--- |
+| `staging` | Selected branches: `develop` | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` |
+| `sandbox` | Selected tags: `v*-sandbox` | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` |
+| `production` | Selected tags: `v*` (paired with `verify_release_tag.sh` rejecting `-sandbox` and non-`main` tags) | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` |
+
+> [!IMPORTANT]
+> Configure **GitHub Branch & Tag Rulesets** so that only repository maintainers can push/merge to `develop`, `sandbox`, and `main`, and only maintainers can create `v*` tags and publish GitHub Releases.
+
+See [docs/SECURITY_AND_SECRETS.md](SECURITY_AND_SECRETS.md#4-scaleway-iam-requirements) for the exact Scaleway IAM permissions of the dedicated `document-ia-ci` IAM Application.

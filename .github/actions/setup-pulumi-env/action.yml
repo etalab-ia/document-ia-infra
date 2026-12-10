@@ -1,0 +1,60 @@
+name: Setup Pulumi Environment
+description: >-
+  Set up Python 3.14, uv, SHA-256 verified Pulumi CLI (v3.280.0), and SHA-256
+  verified Scaleway CLI (v2.68.0) without root privileges (compatible with
+  ubuntu-latest and non-root ARC pods).
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.14'
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        version: "0.13.6"
+        enable-cache: true
+
+    - name: Install SHA-256 verified Pulumi CLI and Scaleway CLI (non-root)
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        PULUMI_VERSION="3.280.0"
+        PULUMI_SHA256="f964ca7f939b6a991ed69708f8635b873bcebdef5b0e4d01f7fcf50a87d89642"
+        SCW_VERSION="2.68.0"
+        SCW_SHA256="ccae8d0b4701a8e32f0808b72372c5b8a27fd3a87e268b27bed1b3d02ab9cdf7"
+
+        BIN_DIR="${RUNNER_TEMP}/docia-bin"
+        mkdir -p "${BIN_DIR}"
+
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 -sSfL \
+          "https://github.com/pulumi/pulumi/releases/download/v${PULUMI_VERSION}/pulumi-v${PULUMI_VERSION}-linux-x64.tar.gz" \
+          -o "${TMP_DIR}/pulumi.tar.gz"
+        echo "${PULUMI_SHA256}  ${TMP_DIR}/pulumi.tar.gz" | sha256sum -c -
+        tar -xzf "${TMP_DIR}/pulumi.tar.gz" --strip-components=1 -C "${BIN_DIR}"
+
+        curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 -sSfL \
+          "https://github.com/scaleway/scaleway-cli/releases/download/v${SCW_VERSION}/scaleway-cli_${SCW_VERSION}_linux_amd64" \
+          -o "${TMP_DIR}/scw"
+        echo "${SCW_SHA256}  ${TMP_DIR}/scw" | sha256sum -c -
+        install -m 0755 "${TMP_DIR}/scw" "${BIN_DIR}/scw"
+
+        find "${BIN_DIR}" -maxdepth 1 -type f -exec chmod 0755 {} +
+
+        printf '%s\n' "${BIN_DIR}" >> "${GITHUB_PATH}"
+        export PATH="${BIN_DIR}:${PATH}"
+        export SCW_CLI_CHECK_VERSION="false"
+
+        pulumi version
+        scw version
+
+    - name: Sync Python dependencies (locked)
+      shell: bash
+      run: uv sync --locked
