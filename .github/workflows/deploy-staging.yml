@@ -1,0 +1,23 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches: [ develop ]
+
+permissions: {}
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    name: Deploy Staging Stacks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_reusable-deploy-env.yml
+    with:
+      pulumi_env: staging
+      github_environment: staging
+      arc_runner: docia-arc-staging
+      checkout_ref: ${{ github.sha }}

@@ -76,7 +76,7 @@ Standard S3 requests (`ListBuckets`, `CreateBucket`, `GetObject`, `PutObject`) d
 | **Organization-level (Developers)** | Organization (DINUM) | Permission to manage own API keys & set `default_project_id` to `DocumentIA` (or admin-assigned `Preferred Project` on each developer key) | Required once per API key for S3 state access |
 | **Bootstrap Admin** (one-time) | Project `DocumentIA` | `ObjectStorageFullAccess`, `SecretManagerFullAccess` | Runs `make bootstrap` once |
 | **Developer (daily IaC)** | Project `DocumentIA` | `ObjectStorageFullAccess` (or bucket R/W on state bucket), `SecretManagerReadOnly`, plus permission sets for managed resources (e.g., `KubernetesFullAccess`, `RDBFullAccess`, `VPCFullAccess`) | Uses personal IAM API key |
-| **CI/CD (future)** | Project `DocumentIA` | Dedicated **IAM Application** (`document-ia-ci`) with `Preferred Project = DocumentIA` and least-privilege resource permissions | Separates CI actions from human actions in Audit Trail |
+| **CI/CD (`document-ia-ci`)** | Project `DocumentIA` | Dedicated **IAM Application** (`document-ia-ci`) with `Preferred Project = DocumentIA`, `ObjectStorageFullAccess` (Pulumi S3 state & document buckets), `SecretManagerReadOnly` (for `/pulumi/config`), `VPCFullAccess`, `VPCPrivateNetworkFullAccess`, `VPCGWFullAccess`, `IPAMFullAccess`, `KubernetesFullAccess`, `RDBFullAccess`, `RedisFullAccess`, `ContainersFullAccess`, `ContainerRegistryFullAccess`, `LoadBalancerFullAccess`, `ObservabilityFullAccess` | Separates automated CD actions from human actions in Scaleway Audit Trail; credentials stored in protected GitHub Environments (`staging`, `sandbox`, `production`) — see [docs/CICD_DEPLOYMENT.md](CICD_DEPLOYMENT.md) |
 
 ---
 
