@@ -52,7 +52,9 @@ DBT_CRONJOB_NAME = "dbt-transform"
 DBT_COMPONENT_NAME = "document-ia-dbt-transform"
 DBT_TRANSFORM_SCHEDULE = "30 5 * * *"
 CRON_TIME_ZONE = "Etc/UTC"
+CRON_STARTING_DEADLINE_SECONDS = 3600
 CRON_ACTIVE_DEADLINE_SECONDS = 1800
+CRON_TERMINATION_GRACE_PERIOD_SECONDS = 30
 HARDENED_UID = 10001
 HARDENED_GID = 10001
 SECRET_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/secret-checksum"
@@ -259,6 +261,7 @@ def build_dbt_stack(
         "DBT_FRESHNESS_MAX_AGE_HOURS": str(cfg.freshness_max_age_hours),
         "LOKI_URL": loki_url,
         "LOKI_LOGGING_ENABLED": "true",
+        "LOKI_SERVICE_NAME": DBT_CRONJOB_NAME,
     }
 
     cronjob = k8s.batch.v1.CronJob(
@@ -271,6 +274,7 @@ def build_dbt_stack(
         spec=k8s.batch.v1.CronJobSpecArgs(
             schedule=DBT_TRANSFORM_SCHEDULE,
             time_zone=CRON_TIME_ZONE,
+            starting_deadline_seconds=CRON_STARTING_DEADLINE_SECONDS,
             concurrency_policy="Forbid",
             successful_jobs_history_limit=3,
             failed_jobs_history_limit=3,
@@ -288,6 +292,7 @@ def build_dbt_stack(
                         ),
                         spec=k8s.core.v1.PodSpecArgs(
                             restart_policy="Never",
+                            termination_grace_period_seconds=CRON_TERMINATION_GRACE_PERIOD_SECONDS,
                             automount_service_account_token=False,
                             security_context=k8s.core.v1.PodSecurityContextArgs(
                                 run_as_non_root=True,

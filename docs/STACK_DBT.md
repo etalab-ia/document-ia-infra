@@ -76,7 +76,7 @@ pulumi -C stacks/dbt config set --stack shared --secret dbt:registry_pull_passwo
 | `dbt:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`); takes precedence over `image_version` and `image_digest` |
 | `dbt:registry_pull_username` | No | `"nologin"` | Non-empty, no whitespace, no `:` |
 | `dbt:registry_pull_password` | **Yes** | *(required)* | Non-empty secret (never echoed in errors) |
-| `dbt:dbt_ssl_mode` | No | `"require"` | Must be in `{"allow", "prefer", "require", "verify-ca", "verify-full"}` (`disable` forbidden) |
+| `dbt:dbt_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden, and `verify-ca`/`verify-full` rejected fail-closed until the Scaleway RDB CA is exported/mounted via `PGSSLROOTCERT`) |
 | `dbt:dbt_threads` | No | `4` | Strict integer `1..16` |
 | `dbt:freshness_check_enabled` | No | `true` | Strict boolean |
 | `dbt:freshness_max_age_hours` | No | `24` | Strict integer `1..168` |
@@ -96,7 +96,7 @@ All non-sensitive connection and execution parameters strictly match `etalab-ia/
 | `DBT_PORT` | `str(PostgresAnalyticsStackOutput.analytics_db_port)` (`"5432"`) | Private PostgreSQL TCP port |
 | `DBT_DBNAME` | `PostgresAnalyticsStackOutput.analytics_db_name` (`"docia_analytics"`) | Shared analytics database name |
 | `DBT_USER` | `PostgresAnalyticsStackOutput.dbt_db_user` (`"dbt"`) | Least-privilege SQL role (`RW` on `dbt_prod`, `RO` on `data_*`, zero `public`) |
-| `DBT_SSLMODE` | `dbt:dbt_ssl_mode` (default `"require"`) | `libpq`/`psycopg2` TLS encryption in-VPC (`disable` rejected at plan-time) |
+| `DBT_SSLMODE` | `dbt:dbt_ssl_mode` (default `"require"`) | `libpq`/`psycopg2` mandatory TLS encryption in-VPC (only `"require"` allowed until the Scaleway RDB CA is exported/mounted via `PGSSLROOTCERT`) |
 | `DBT_THREADS` | `str(dbt:dbt_threads)` (default `"4"`) | dbt model concurrency |
 | `DBT_TARGET_PATH` | `"/tmp/dbt-target"` | Writable compiled artifacts path under `readOnlyRootFilesystem: true` |
 | `DBT_LOG_PATH` | `"/tmp/dbt-logs"` | Writable dbt log directory under `readOnlyRootFilesystem: true` |
@@ -106,6 +106,7 @@ All non-sensitive connection and execution parameters strictly match `etalab-ia/
 | `DBT_FRESHNESS_MAX_AGE_HOURS` | `"24"` (`dbt:freshness_max_age_hours`) | Freshness threshold enforced by the `docia-dbt` entrypoint before `dbt build` |
 | `LOKI_URL` | `BaseStackOutput.cockpit_loki_url` | Cockpit Loki HTTPS push endpoint |
 | `LOKI_LOGGING_ENABLED` | `"true"` | Enables structured log forwarding to Cockpit Loki |
+| `LOKI_SERVICE_NAME` | `"dbt-transform"` | Locks the Loki `service_name` label contract with `cronjobs-alerts.yaml` and `cronjobs-monitoring.json` |
 
 ---
 
@@ -139,7 +140,7 @@ flowchart LR
 
 ### 4.2 CronJob Hardening & Startup Freshness Guard
 
-- **Schedule**: `30 5 * * *` (`Etc/UTC`, 30 minutes after `replicate-analytics` at `05:00 UTC`), `concurrencyPolicy: Forbid`, `activeDeadlineSeconds: 1800`, `backoffLimit: 1`, `restartPolicy: Never`, `successfulJobsHistoryLimit: 3`, `failedJobsHistoryLimit: 3`.
+- **Schedule**: `30 5 * * *` (`Etc/UTC`, 30 minutes after `replicate-analytics` at `05:00 UTC`), `startingDeadlineSeconds: 3600`, `concurrencyPolicy: Forbid`, `activeDeadlineSeconds: 1800`, `terminationGracePeriodSeconds: 30`, `backoffLimit: 1`, `restartPolicy: Never`, `successfulJobsHistoryLimit: 3`, `failedJobsHistoryLimit: 3`.
 - **Placement & Resources**: `nodeSelector: {"workload": "api-system"}`, `requests: {cpu: "250m", memory: "512Mi"}`, `limits: {cpu: "1000m", memory: "1Gi"}`.
 - **SecurityContext**: `runAsNonRoot: true`, UID/GID/fsGroup `10001:10001`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, bounded `emptyDir` on `/tmp` (`sizeLimit: 512Mi`).
 - **Startup Completion / Freshness Guard**: Carried cleanly by the `docia-dbt` container image entrypoint (no fragile inline shell script in the Kubernetes manifest), driven by `DBT_FRESHNESS_CHECK_ENABLED` and `DBT_FRESHNESS_MAX_AGE_HOURS`. When source freshness or replication completion is not yet met, the entrypoint logs a structured warning and exits cleanly for automatic J+1 catch-up.
