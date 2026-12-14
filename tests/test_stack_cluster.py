@@ -1604,6 +1604,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
         ]
         assert recorded_depends_on.get("arc-controller-documentia-staging") == [
             arc.systems_namespace,
+            arc.runners_namespace,
         ]
         assert recorded_depends_on.get("arc-scale-set-documentia-staging") == [
             arc.runners_namespace,
@@ -1658,7 +1659,11 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
         assert ctrl_vals["replicaCount"] == 1
         assert ctrl_vals["serviceAccount"] == {"create": True, "name": "arc-controller"}
         assert ctrl_vals["nodeSelector"] == {"workload": "api-system"}
-        assert ctrl_vals["flags"] == {"logLevel": "info", "logFormat": "json"}
+        assert ctrl_vals["flags"] == {
+            "logLevel": "info",
+            "logFormat": "json",
+            "watchSingleNamespace": "arc-runners",
+        }
         assert ctrl_vals["podSecurityContext"] == {
             "runAsNonRoot": True,
             "seccompProfile": {"type": "RuntimeDefault"},
@@ -1967,7 +1972,12 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         (
             "prod",
             ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/24"),
-            "interdit en 'prod'",
+            "uniquement autorisé en 'staging'",
+        ),
+        (
+            "sandbox",
+            ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/24"),
+            "uniquement autorisé en 'staging'",
         ),
         (
             "staging",

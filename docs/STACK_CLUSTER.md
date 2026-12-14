@@ -135,7 +135,7 @@ sequenceDiagram
 | `arc_enabled` | `false` *(opt-in)* | `false` *(opt-in)* | `false` *(opt-in)* |
 | `arc_controller_chart_version` / `arc_scale_set_chart_version` | `"0.15.1"` | `"0.15.1"` | `"0.15.1"` |
 | `arc_min_runners` / `arc_max_runners` | `0` / `2` | `0` / `2` | `0` / `2` |
-| `arc_analytics_subnet_cidr` | `"172.16.0.0/24"` | `None` | `None` *(forbidden in prod)* |
+| `arc_analytics_subnet_cidr` | `"172.16.0.0/24"` | `None` *(staging only)* | `None` *(staging only)* |
 | Pulumi `protect` (Cluster, Pools, Namespaces, Operators, ARC, `letsencrypt-prod`) | `false` | `false` | **`true`** *(Secrets: `false`)* |
 
 ---
@@ -234,14 +234,14 @@ When `cluster:arc_enabled` is `true` (opt-in, `false` by default across all envi
 ### Purpose & DAG Preservation
 
 - **Exclusive scope**: ARC runners in Kapsule execute **only** private PostgreSQL Pulumi stacks (`stacks/postgres_main` with `MAIN_DB_DIRECT_CONNECT=1` on `staging`/`sandbox`/`prod`, and `stacks/postgres_analytics` with `ANALYTICS_DIRECT_CONNECT=1` on `staging` only) without requiring an SSH bastion in CI/CD. External PR jobs are never routed to these runners.
-- **Zero extra stack dependency (`data ∥ cluster` preserved)**: `stacks/cluster` remains strictly dependent on `stacks/network` only. SQL egress uses `NetworkStackOutput.private_subnet_cidr` (`TCP/5432`) for `pg-main`, and an optional explicit CIDR `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24` in `staging` only; rejected fail-closed in `prod`) for `pg-analytics`.
+- **Zero extra stack dependency (`data ∥ cluster` preserved)**: `stacks/cluster` remains strictly dependent on `stacks/network` only. SQL egress uses `NetworkStackOutput.private_subnet_cidr` (`TCP/5432`) for `pg-main`, and an optional explicit CIDR `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24` in `staging` only; rejected fail-closed outside `staging`, including `sandbox` and `prod`) for `pg-analytics`.
 - **Zero inbound public exposure**: ARC uses outbound HTTPS (`TCP/443`) long-polling to GitHub via the environment's Scaleway Public Gateway NAT IP. Zero `Ingress` or `LoadBalancer` is created.
 
 ```mermaid
 flowchart TB
     subgraph KAPSULE["Cluster Kapsule (staging | sandbox | prod)"]
         subgraph NS_SYS["Namespace: arc-systems (nodeSelector: workload=api-system)"]
-            CTRL["gha-runner-scale-set-controller 0.15.1<br/>SA: arc-controller · logLevel=info/json<br/>non-root + readOnlyRootFilesystem"]
+            CTRL["gha-runner-scale-set-controller 0.15.1<br/>SA: arc-controller · watchSingleNamespace=arc-runners<br/>zero ClusterRole · non-root + readOnlyRootFilesystem"]
             LIST["AutoscalingListener pod<br/>nodeSelector: workload=api-system<br/>25m/32Mi..100m/128Mi"]
         end
 
@@ -267,6 +267,7 @@ flowchart TB
 
 ### Security & Isolation Invariants
 
+- **Single-namespace RBAC least-privilege (zero `ClusterRole`)**: the controller sets `flags.watchSingleNamespace="arc-runners"` (with `depends_on=[systems_namespace, runners_namespace]`), so the Helm chart creates only namespace-scoped `Role`s in `arc-systems` and `arc-runners` and eliminates the cluster-wide `ClusterRole`.
 - **GitHub App authentication only (never personal PATs)**: credentials (`github_app_id`, `github_app_installation_id`, `github_app_private_key`) are stored in a dedicated Kubernetes `Secret` (`arc-github-app-secret` in `arc-runners`, `pulumi.Output.secret(...)`, `protect=False` for rotation) and referenced by name (`githubConfigSecret: "arc-github-app-secret"`). Zero private key ever appears in Helm `values`, exception messages, `stack_data`, or `stack_secrets`.
 - **Hardened ephemeral pods (zero DinD, zero root, zero K8s API access)**:
   - No `containerMode: dind` or `containerMode: kubernetes`.
@@ -278,7 +279,7 @@ flowchart TB
   1. `default-deny-all`: blocks all Ingress and Egress by default.
   2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
   3. `netpol-arc-runners`: `ingress: []`; egress limited to public `TCP/443` (`0.0.0.0/0` excluding RFC 1918, CGNAT `100.64.0.0/10`, and Link-Local/Metadata `169.254.0.0/16`), `private_subnet_cidr:5432`, and (on `staging` only) `arc_analytics_subnet_cidr:5432`.
-- **Fail-closed plan-time validation**: static parameters (chart versions, image digest, GitHub HTTPS repo URL, runner bounds `0 <= min <= max <= 5`, RFC 1918 `arc_analytics_subnet_cidr` forbidden in `prod`, DNS RFC 1123 scale set name) are validated even when `arc_enabled=false`; GitHub App IDs and PEM private key (PKCS#1 or PKCS#8 with matching header/footer) are enforced when `arc_enabled=true`.
+- **Fail-closed plan-time validation**: static parameters (chart versions, image digest, GitHub HTTPS repo URL, runner bounds `0 <= min <= max <= 5`, RFC 1918 `arc_analytics_subnet_cidr` allowed in `staging` only (rejected outside `staging`, including `sandbox` and `prod`), DNS RFC 1123 scale set name) are validated even when `arc_enabled=false`; GitHub App IDs and PEM private key (PKCS#1 or PKCS#8 with matching header/footer) are enforced when `arc_enabled=true`.
 
 ### Configuration Reference (`cluster:arc_*`)
 
@@ -292,7 +293,7 @@ flowchart TB
 | `arc_runner_scale_set_name` | `None` (`docia-arc-<env>`) | DNS RFC 1123 lowercase slug (`<= 32` chars); used as GitHub Actions `runs-on:` label. |
 | `arc_min_runners` | `0` | Strict integer `>= 0` (`0` recommended for `scale-to-zero`). |
 | `arc_max_runners` | `2` | Strict integer `1 <= max <= 5` and `min <= max`. |
-| `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/24"` in `staging`) | Strict RFC 1918 IPv4 CIDR; forbidden in `prod`. |
+| `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/24"` in `staging`) | Strict RFC 1918 IPv4 CIDR; `staging` only (rejected outside `staging`, including `sandbox` and `prod`). |
 | `arc_github_app_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_installation_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_private_key` *(secret)* | `None` | Required when `arc_enabled=true`; loaded via `config.get_secret(...)`, validated PEM PKCS#1/PKCS#8 without leaking content. |

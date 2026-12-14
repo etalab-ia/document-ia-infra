@@ -131,12 +131,13 @@ def _validate_helm_version(version: str, chart_name: str) -> None:
         )
 
 
-def _validate_analytics_subnet_cidr(raw_cidr: object, *, is_prod: bool) -> str:
-    """Valide `arc_analytics_subnet_cidr` (RFC 1918 strict, interdit en `prod`)."""
-    if is_prod:
+def _validate_analytics_subnet_cidr(raw_cidr: object, *, env: str) -> str:
+    """Valide `arc_analytics_subnet_cidr` (RFC 1918 strict, autorisé uniquement en `staging`)."""
+    if env != "staging":
         raise ValueError(
-            "Garde-fou production : arc_analytics_subnet_cidr est interdit en 'prod' "
-            "(l'instance pg-analytics est uniquement accessible depuis 'staging')."
+            "Garde-fou environnement : arc_analytics_subnet_cidr est uniquement autorisé en "
+            f"'staging' (rejeté en {env!r} : l'instance pg-analytics n'est accessible que "
+            "depuis 'staging')."
         )
     if not isinstance(raw_cidr, str) or not raw_cidr.strip() or "/" not in raw_cidr:
         raise ValueError(
@@ -308,7 +309,7 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
         )
 
     if cfg.analytics_subnet_cidr is not None:
-        _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, is_prod=ctx.is_prod)
+        _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, env=ctx.env)
 
     normalized_scale_set_name: str | None = None
     if cfg.runner_scale_set_name is not None:
@@ -371,6 +372,7 @@ def _build_arc_controller_values() -> dict[str, Any]:
         "flags": {
             "logLevel": "info",
             "logFormat": "json",
+            "watchSingleNamespace": _ARC_RUNNERS_NAMESPACE,
         },
         "podSecurityContext": {
             "runAsNonRoot": True,
@@ -607,7 +609,7 @@ def create_arc_resources(
         )
 
     normalized_analytics_cidr = (
-        _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, is_prod=ctx.is_prod)
+        _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, env=ctx.env)
         if cfg.analytics_subnet_cidr is not None
         else None
     )
@@ -682,7 +684,7 @@ def create_arc_resources(
         opts=ctx.protect_options(
             opts=pulumi.ResourceOptions(
                 provider=k8s_provider,
-                depends_on=[systems_namespace],
+                depends_on=[systems_namespace, runners_namespace],
             )
         ),
     )
