@@ -47,6 +47,7 @@ from observability.loaders import (
     LOKI_DATASOURCE_UID_PLACEHOLDER,
     METRICS_DATASOURCE_UID_PLACEHOLDER,
     REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
+    REDIS_LAG_WARNING_THRESHOLD_PLACEHOLDER,
     load_alert_rule_groups,
     load_dashboards,
     render_alert_rule_group_yaml,
@@ -250,10 +251,10 @@ def test_real_repo_dashboards_are_valid_and_render_cleanly() -> None:
     expected_panel_counts = {
         "docia-api-monitoring": 16,
         "docia-cockpit-logs-overview": 9,
-        "docia-cronjobs-monitoring": 11,
+        "docia-cronjobs-monitoring": 12,
         "docia-k8s-resources-autoscaling": 11,
         "docia-platform-status": 13,
-        "docia-worker-monitoring": 15,
+        "docia-worker-monitoring": 16,
     }
     expected_vars = {
         "docia-api-monitoring": {"interval", "env"},
@@ -411,7 +412,7 @@ def test_platform_status_dashboard_structure_and_queries() -> None:
     expected_row1_thresholds = {
         1: [None, 1, 3],
         2: [None, 0.05, 0.1],
-        3: [None, 50, 150],
+        3: [None, 75, 150],
         4: [None, 1, 3],
         5: [None, 0.1, 0.2],
         6: [None, 1],
@@ -572,12 +573,30 @@ def test_render_dashboard_json_injects_redis_lag_threshold_as_int_in_platform_st
         redis_lag_alert_threshold=300,
     )
     assert REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER not in rendered
+    assert REDIS_LAG_WARNING_THRESHOLD_PLACEHOLDER not in rendered
     parsed = json.loads(rendered)
     panel_3 = next(p for p in parsed["panels"] if p["id"] == 3)
+    orange_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][1]
     red_step = panel_3["fieldConfig"]["defaults"]["thresholds"]["steps"][2]
+    assert orange_step["value"] == 150
+    assert type(orange_step["value"]) is int
     assert red_step["value"] == 300
     assert type(red_step["value"]) is int
     assert "> 300" in panel_3["description"]
+
+    for threshold_val, expected_warn in ((20, 10), (1, 1)):
+        rendered_edge = render_dashboard_json(
+            platform_dash,
+            "resolved-loki-uid-123",
+            metrics_datasource_uid="resolved-metrics-uid-456",
+            redis_lag_alert_threshold=threshold_val,
+        )
+        parsed_edge = json.loads(rendered_edge)
+        p3_edge = next(p for p in parsed_edge["panels"] if p["id"] == 3)
+        steps_edge = p3_edge["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        assert steps_edge[1]["value"] == expected_warn
+        assert type(steps_edge[1]["value"]) is int
+        assert steps_edge[2]["value"] == threshold_val
 
     for bad_threshold in (0, -10, True):
         with pytest.raises(ValueError, match="redis_lag_alert_threshold"):
@@ -605,6 +624,171 @@ def test_real_repo_dashboards_have_no_unused_templating_variables() -> None:
             assert f"${var_name}" in haystack or f"${{{var_name}}}" in haystack, (
                 f"Variable Grafana morte {var_name!r} dans le dashboard {dashboard.uid!r}"
             )
+
+
+def test_k8s_resources_autoscaling_dashboard_scopes_all_prometheus_queries_by_env() -> None:
+    """Le dashboard K8s filtre `$namespace` et Prometheus par `env="$env"` sans `shared`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    doc = dashboards["docia-k8s-resources-autoscaling"].raw_document
+
+    templating_vars = {var["name"]: var for var in doc["templating"]["list"]}
+    env_var = templating_vars["env"]
+    assert [opt["value"] for opt in env_var["options"]] == ["staging", "sandbox", "prod"]
+    assert env_var["query"] == "staging,sandbox,prod"
+
+    ns_var = templating_vars["namespace"]
+    assert 'env="$env"' in ns_var["definition"]
+    assert 'env="$env"' in ns_var["query"]["query"]
+
+    panels_by_id = {panel["id"]: panel for panel in doc["panels"]}
+    for panel_id in (3, 4, 6, 7, 11):
+        expr = panels_by_id[panel_id]["targets"][0]["expr"]
+        assert 'env="$env"' in expr, f'Panel {panel_id} sans filtre env="$env" : {expr}'
+    for panel_id in (8, 9):
+        expr = panels_by_id[panel_id]["targets"][0]["expr"]
+        assert expr.count('env="$env"') == 2, (
+            f'Panel {panel_id} doit filtrer les 2 sélecteurs par env="$env" : {expr}'
+        )
+
+
+def test_api_monitoring_latency_panels_cover_v1_and_v2_with_error_filter() -> None:
+    """Les panneaux de latence API couvrent `/api/v1` et `/api/v2` et filtrent `| __error__=""`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    panels_by_id = {
+        panel["id"]: panel for panel in dashboards["docia-api-monitoring"].raw_document["panels"]
+    }
+
+    async_expr = panels_by_id[5]["targets"][0]["expr"]
+    assert 'normalized_path=~"/api/v[12]/workflows/.*/execute"' in async_expr
+    assert '| unwrap elapsed_ms | __error__=""' in async_expr
+
+    sync_expr = panels_by_id[12]["targets"][0]["expr"]
+    assert 'normalized_path=~"/api/v[12]/workflows/.*/execute-sync"' in sync_expr
+    assert '| unwrap elapsed_ms | __error__=""' in sync_expr
+
+
+def test_kube_job_status_failed_queries_filter_last_24h_by_env() -> None:
+    """`kube_job_status_failed` filtre sur les dernières 24h (`< 86400`) et par `env`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+
+    platform_p10 = next(
+        p for p in dashboards["docia-platform-status"].raw_document["panels"] if p["id"] == 10
+    )
+    platform_expr = platform_p10["targets"][0]["expr"]
+    assert 'env="$env"' in platform_expr
+    assert "kube_job_status_start_time" in platform_expr
+    assert "< 86400" in platform_expr
+
+    cron_p5 = next(
+        p for p in dashboards["docia-cronjobs-monitoring"].raw_document["panels"] if p["id"] == 5
+    )
+    cron_expr = next(t for t in cron_p5["targets"] if t["refId"] == "A")["expr"]
+    assert 'env=~"$env"' in cron_expr
+    assert "on(env, namespace, job_name)" in cron_expr
+    assert "kube_job_status_start_time" in cron_expr
+    assert "< 86400" in cron_expr
+
+
+def test_cockpit_logs_overview_dbt_filters_and_error_color_override() -> None:
+    """Vérifie les filtres `$app`/`$level` (Panel 9) et l'override rouge (Panel 8) Cockpit."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+    panels_by_id = {
+        panel["id"]: panel
+        for panel in dashboards["docia-cockpit-logs-overview"].raw_document["panels"]
+    }
+
+    p8_override = panels_by_id[8]["fieldConfig"]["overrides"][0]
+    assert p8_override["matcher"]["options"] == ".*failed.*|.*ERROR.*|.*error.*"
+
+    p9_target_b = next(t for t in panels_by_id[9]["targets"] if t["refId"] == "B")
+    assert p9_target_b["expr"] == (
+        '{env=~"$env", service="dbt-transform", '
+        'service=~"$app", level=~"(?i)($level)"} |~ "$search"'
+    )
+
+
+def test_all_unwrap_queries_in_dashboards_and_alerts_drop_parse_errors() -> None:
+    """100 % des requêtes `| unwrap` dans dashboards et alertes ont `| __error__=""`."""
+    unwrap_count = 0
+    for dashboard in load_dashboards(_OBS_STACK_DIR / "dashboards"):
+        for panel in dashboard.raw_document["panels"]:
+            for target in panel.get("targets", []):
+                expr = target.get("expr", "")
+                if "| unwrap" in expr:
+                    unwrap_count += 1
+                    assert '| __error__=""' in expr, (
+                        f'Requête `| unwrap` sans `| __error__=""` dans '
+                        f"{dashboard.uid} panel {panel['id']}: {expr}"
+                    )
+
+    for group in load_alert_rule_groups(_OBS_STACK_DIR / "alerts"):
+        parsed = yaml.safe_load(group.canonical_yaml)
+        for rule in parsed["rules"]:
+            expr = rule.get("expr", "")
+            if "| unwrap" in expr:
+                unwrap_count += 1
+                assert '| __error__=""' in expr, (
+                    f'Alerte `| unwrap` sans `| __error__=""` dans '
+                    f"{group.name}/{rule['alert']}: {expr}"
+                )
+
+    assert unwrap_count >= 20
+
+
+def test_worker_redis_delivery_and_cronjobs_event_purge_panels() -> None:
+    """Vérifie la présence et les requêtes des panneaux `redis_delivery` et `event_purge`."""
+    dashboards = {d.uid: d for d in load_dashboards(_OBS_STACK_DIR / "dashboards")}
+
+    worker_panels = {
+        panel["id"]: panel for panel in dashboards["docia-worker-monitoring"].raw_document["panels"]
+    }
+    assert 16 in worker_panels
+    redis_delivery_panel = worker_panels[16]
+    assert redis_delivery_panel["type"] == "timeseries"
+    rd_expr = redis_delivery_panel["targets"][0]["expr"]
+    assert 'env="$env"' in rd_expr
+    assert '|= "redis_delivery"' in rd_expr
+    assert 'app=~"document-ia-api|document-ia-worker"' in rd_expr
+    assert '| logfmt | unwrap value | __error__=""' in rd_expr
+
+    cron_panels = {
+        panel["id"]: panel
+        for panel in dashboards["docia-cronjobs-monitoring"].raw_document["panels"]
+    }
+    assert 12 in cron_panels
+    event_purge_panel = cron_panels[12]
+    assert event_purge_panel["type"] == "timeseries"
+    targets_by_ref = {t["refId"]: t["expr"] for t in event_purge_panel["targets"]}
+    assert '|= "event_purge" |= "operation=purge"' in targets_by_ref["A"]
+    assert 'app="document-ia-task-scheduler"' in targets_by_ref["A"]
+    assert '| logfmt | unwrap value | __error__=""' in targets_by_ref["A"]
+    assert targets_by_ref["B"].startswith("max(max_over_time(")
+    assert '|= "event_purge" |= "operation=lag"' in targets_by_ref["B"]
+    assert 'app="document-ia-task-scheduler"' in targets_by_ref["B"]
+    assert '| logfmt | unwrap value | __error__=""' in targets_by_ref["B"]
+
+
+def test_real_repo_dashboards_have_unique_panel_ids_and_non_overlapping_grid_positions() -> None:
+    """Chaque dashboard réel a des `id` de panneaux uniques et aucun chevauchement `gridPos`."""
+    for dashboard in load_dashboards(_OBS_STACK_DIR / "dashboards"):
+        panels = dashboard.raw_document["panels"]
+        ids = [panel["id"] for panel in panels]
+        assert len(ids) == len(set(ids)), f"IDs de panneaux dupliqués dans {dashboard.uid}: {ids}"
+
+        boxes: list[tuple[int, int, int, int, int]] = []
+        for panel in panels:
+            gp = panel["gridPos"]
+            x1, y1 = gp["x"], gp["y"]
+            x2, y2 = x1 + gp["w"], y1 + gp["h"]
+            assert x1 >= 0 and y1 >= 0 and gp["w"] > 0 and gp["h"] > 0
+            assert x2 <= 24, f"Panel {panel['id']} dépasse 24 colonnes dans {dashboard.uid}"
+            for other_id, ox1, oy1, ox2, oy2 in boxes:
+                overlaps = x1 < ox2 and x2 > ox1 and y1 < oy2 and y2 > oy1
+                assert not overlaps, (
+                    f"Chevauchement gridPos dans {dashboard.uid} entre panels "
+                    f"{panel['id']} et {other_id}"
+                )
+            boxes.append((panel["id"], x1, y1, x2, y2))
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +977,11 @@ def test_real_repo_alerts_dir_loads_cleanly() -> None:
     )
     assert dlq_rule["expr"] == expected_dlq_expr
     assert dlq_rule["for"] == "0s"
-    assert dlq_rule["labels"] == {"severity": "warning", "component": "redis-pipeline"}
+    assert dlq_rule["labels"] == {
+        "severity": "warning",
+        "component": "redis-pipeline",
+        "send_resolved": "false",
+    }
     assert (
         dlq_rule["annotations"]["summary"]
         == "Messages envoyés en DLQ Redis sur document-ia-worker ({{ $labels.env }})"
@@ -1631,13 +1819,19 @@ def test_render_alertmanager_webhook_yaml_produces_valid_zero_email_yaml(webhook
     inner = yaml.safe_load(outer["alertmanager_config"])
     assert inner["route"]["receiver"] == "document-ia-webhook"
     routes = inner["route"]["routes"]
-    assert len(routes) == 1
+    assert len(routes) == 2
     assert routes[0]["matchers"] == ['component="cronjobs"']
     assert routes[0]["receiver"] == "document-ia-webhook-no-resolved"
     assert routes[0]["group_by"] == ["alertname", "env", "task_name", "service"]
     assert routes[0]["group_wait"] == "10s"
     assert routes[0]["group_interval"] == "1m"
     assert routes[0]["repeat_interval"] == "4h"
+    assert routes[1]["matchers"] == ['send_resolved="false"']
+    assert routes[1]["receiver"] == "document-ia-webhook-no-resolved"
+    assert routes[1]["group_by"] == ["alertname", "env", "severity"]
+    assert routes[1]["group_wait"] == "30s"
+    assert routes[1]["group_interval"] == "5m"
+    assert routes[1]["repeat_interval"] == "4h"
 
     receivers = {r["name"]: r for r in inner["receivers"]}
     assert list(receivers.keys()) == [
@@ -2148,6 +2342,12 @@ def test_dynamic_providers_read_handles_reformatted_remote_yaml_without_false_dr
         "        group_by: [alertname, env, task_name, service]\n"
         "        receiver: document-ia-webhook-no-resolved\n"
         "        matchers: ['component=\"cronjobs\"']\n"
+        "      - repeat_interval: 4h\n"
+        "        group_interval: 5m\n"
+        "        group_wait: 30s\n"
+        "        group_by: [alertname, env, severity]\n"
+        "        receiver: document-ia-webhook-no-resolved\n"
+        "        matchers: ['send_resolved=\"false\"']\n"
         "    repeat_interval: 4h\n"
         "    group_interval: 5m\n"
         "    group_wait: 30s\n"

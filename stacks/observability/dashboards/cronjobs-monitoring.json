@@ -255,7 +255,7 @@
         "type": "prometheus",
         "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
       },
-      "description": "Nombre de Jobs Kubernetes en échec (`kube_job_status_failed`) et CronJobs suspendus (`kube_cronjob_spec_suspend`) via kube-state-metrics.",
+      "description": "Nombre de Jobs Kubernetes en échec sur les dernières 24h (`kube_job_status_failed`) et CronJobs suspendus (`kube_cronjob_spec_suspend`) via kube-state-metrics.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -306,9 +306,9 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_job_status_failed{namespace=~\"docia-($env|dbt)\"})",
+          "expr": "sum((kube_job_status_failed{env=~\"$env\", namespace=~\"docia-($env|dbt)\"} > 0) and on(env, namespace, job_name) (time() - kube_job_status_start_time{env=~\"$env\", namespace=~\"docia-($env|dbt)\"} < 86400)) or vector(0)",
           "instant": true,
-          "legendFormat": "Jobs K8s échoués",
+          "legendFormat": "Jobs K8s échoués (24h)",
           "refId": "A"
         },
         {
@@ -583,7 +583,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "avg by (task_name, env) (avg_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\"} | json | unwrap elapsed_time_ms [$__auto])) / 1000",
+          "expr": "avg by (task_name, env) (avg_over_time({app=\"document-ia-task-scheduler\", logger=\"aggregator\", env=~\"$env\", task_name=~\"$job\"} | json | unwrap elapsed_time_ms | __error__=\"\" [$__auto])) / 1000",
           "legendFormat": "{{task_name}} ({{env}})",
           "refId": "A"
         },
@@ -592,7 +592,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "avg by (event, env) (avg_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed|freshness_guard_failed|freshness_check_error|connection_check_failed\" | unwrap duration_s [$__auto]))",
+          "expr": "avg by (event, env) (avg_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed|freshness_guard_failed|freshness_check_error|connection_check_failed\" | unwrap duration_s | __error__=\"\" [$__auto]))",
           "legendFormat": "dbt-transform — {{event}} ({{env}})",
           "refId": "B"
         }
@@ -709,7 +709,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap pass_count [$__auto]))",
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap pass_count | __error__=\"\" [$__auto]))",
           "legendFormat": "pass ({{env}})",
           "refId": "A"
         },
@@ -718,7 +718,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap warn_count [$__auto]))",
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap warn_count | __error__=\"\" [$__auto]))",
           "legendFormat": "warn ({{env}})",
           "refId": "B"
         },
@@ -727,7 +727,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap error_count [$__auto]))",
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap error_count | __error__=\"\" [$__auto]))",
           "legendFormat": "error ({{env}})",
           "refId": "C"
         },
@@ -736,7 +736,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap skip_count [$__auto]))",
+          "expr": "max by (env) (max_over_time({service=\"dbt-transform\", service=~\"$job\", env=~\"$env\"} | json | event=~\"build_succeeded|build_failed\" | unwrap skip_count | __error__=\"\" [$__auto]))",
           "legendFormat": "skip ({{env}})",
           "refId": "D"
         }
@@ -823,6 +823,156 @@
       ],
       "title": "Logs d'erreurs & warnings — dbt-transform",
       "type": "logs"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Suivi de la purge RGPD (`event_purge` émis par `RemovePPI`) : volume d'événements purgés (`success`/`error`) sur 24h et âge maximal des PII en attente de purge (en secondes, axe droit).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisLabel": "Événements purgés",
+            "axisPlacement": "left",
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*success.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*error.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Âge max PII en attente (s)"
+            },
+            "properties": [
+              {
+                "id": "custom.drawStyle",
+                "value": "line"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 10
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "group": "B",
+                  "mode": "none"
+                }
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "Âge max PII (s)"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "id": 12,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (outcome) (sum_over_time({env=~\"$env\", app=\"document-ia-task-scheduler\"} |= \"event_purge\" |= \"operation=purge\" | json | line_format \"{{.message}}\" | logfmt | unwrap value | __error__=\"\" [24h]))",
+          "legendFormat": "Purge — {{outcome}}",
+          "queryType": "range",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "max(max_over_time({env=~\"$env\", app=\"document-ia-task-scheduler\"} |= \"event_purge\" |= \"operation=lag\" | json | line_format \"{{.message}}\" | logfmt | unwrap value | __error__=\"\" [24h]))",
+          "legendFormat": "Âge max PII en attente (s)",
+          "queryType": "range",
+          "refId": "B"
+        }
+      ],
+      "title": "Purge PII (event_purge) — Volume & Retard",
+      "type": "timeseries"
     }
   ],
   "refresh": "5m",

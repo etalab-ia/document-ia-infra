@@ -499,7 +499,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": ".*failed.*|.*ERROR.*"
+              "options": ".*failed.*|.*ERROR.*|.*error.*"
             },
             "properties": [
               {
@@ -608,7 +608,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "{env=~\"$env\", service=\"dbt-transform\"} |~ \"$search\"",
+          "expr": "{env=~\"$env\", service=\"dbt-transform\", service=~\"$app\", level=~\"(?i)($level)\"} |~ \"$search\"",
           "refId": "B"
         }
       ],

@@ -173,7 +173,7 @@
               },
               {
                 "color": "orange",
-                "value": 50
+                "value": "${DOCIA_REDIS_LAG_WARNING_THRESHOLD}"
               },
               {
                 "color": "red",
@@ -624,7 +624,7 @@
         "type": "prometheus",
         "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
       },
-      "description": "Nombre de Jobs Kubernetes en échec dans `docia-$env` et `docia-dbt`.",
+      "description": "Nombre de Jobs Kubernetes en échec au cours des dernières 24h dans `docia-$env` et `docia-dbt`.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -675,13 +675,13 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(kube_job_status_failed{namespace=~\"docia-$env|docia-dbt\"}) or vector(0)",
+          "expr": "sum((kube_job_status_failed{env=\"$env\", namespace=~\"docia-$env|docia-dbt\"} > 0) and on(namespace, job_name) (time() - kube_job_status_start_time{env=\"$env\", namespace=~\"docia-$env|docia-dbt\"} < 86400)) or vector(0)",
           "instant": true,
           "legendFormat": "Jobs K8s échoués",
           "refId": "A"
         }
       ],
-      "title": "Jobs K8s en échec",
+      "title": "Jobs K8s en échec (24h)",
       "type": "stat"
     },
     {

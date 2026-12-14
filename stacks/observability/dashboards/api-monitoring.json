@@ -947,7 +947,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "avg by (normalized_path) (avg_over_time({env=\"$env\", app=\"document-ia-api\", logger=\"aggregator\", normalized_path=\"/api/v1/workflows/{workflow_id}/execute\"} | json | unwrap elapsed_ms [$interval]))",
+          "expr": "avg by (normalized_path) (avg_over_time({env=\"$env\", app=\"document-ia-api\", logger=\"aggregator\", normalized_path=~\"/api/v[12]/workflows/.*/execute\"} | json | unwrap elapsed_ms | __error__=\"\" [$interval]))",
           "legendFormat": "{{normalized_path}}",
           "queryType": "range",
           "refId": "A"
@@ -1029,7 +1029,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "avg by (normalized_path) (avg_over_time({env=\"$env\", app=\"document-ia-api\", logger=\"aggregator\", normalized_path=\"/api/v1/workflows/{workflow_id}/execute-sync\"} | json | unwrap elapsed_ms [$interval]))",
+          "expr": "avg by (normalized_path) (avg_over_time({env=\"$env\", app=\"document-ia-api\", logger=\"aggregator\", normalized_path=~\"/api/v[12]/workflows/.*/execute-sync\"} | json | unwrap elapsed_ms | __error__=\"\" [$interval]))",
           "legendFormat": "{{normalized_path}}",
           "queryType": "range",
           "refId": "A"

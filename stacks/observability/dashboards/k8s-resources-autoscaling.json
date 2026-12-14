@@ -187,7 +187,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m]))",
+          "expr": "sum(rate(container_cpu_usage_seconds_total{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m]))",
           "instant": true,
           "legendFormat": "CPU cores",
           "refId": "A"
@@ -248,7 +248,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum(container_memory_working_set_bytes{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"})",
+          "expr": "sum(container_memory_working_set_bytes{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"})",
           "instant": true,
           "legendFormat": "RAM",
           "refId": "A"
@@ -487,7 +487,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m]))",
+          "expr": "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m]))",
           "legendFormat": "{{namespace}} / {{pod}}",
           "refId": "A"
         }
@@ -544,7 +544,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"})",
+          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"})",
           "legendFormat": "{{namespace}} / {{pod}}",
           "refId": "A"
         }
@@ -619,7 +619,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m])) / sum by (namespace, pod) (kube_pod_container_resource_limits{namespace=~\"$namespace\", resource=\"cpu\"})",
+          "expr": "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}[5m])) / sum by (namespace, pod) (kube_pod_container_resource_limits{env=\"$env\", namespace=~\"$namespace\", resource=\"cpu\"})",
           "legendFormat": "{{namespace}} / {{pod}}",
           "refId": "A"
         }
@@ -698,7 +698,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}) / sum by (namespace, pod) (kube_pod_container_resource_limits{namespace=~\"$namespace\", resource=\"memory\"})",
+          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{env=\"$env\", namespace=~\"$namespace\", container!=\"\", container!=\"POD\"}) / sum by (namespace, pod) (kube_pod_container_resource_limits{env=\"$env\", namespace=~\"$namespace\", resource=\"memory\"})",
           "legendFormat": "{{namespace}} / {{pod}}",
           "refId": "A"
         }
@@ -837,7 +837,7 @@
             "type": "prometheus",
             "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
           },
-          "expr": "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{namespace=~\"$namespace\"}[15m])) > 0",
+          "expr": "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{env=\"$env\", namespace=~\"$namespace\"}[15m])) > 0",
           "legendFormat": "{{namespace}} / {{pod}}",
           "refId": "A"
         }
@@ -882,14 +882,9 @@
             "selected": false,
             "text": "prod",
             "value": "prod"
-          },
-          {
-            "selected": false,
-            "text": "shared",
-            "value": "shared"
           }
         ],
-        "query": "staging,sandbox,prod,shared",
+        "query": "staging,sandbox,prod",
         "skipUrlSync": false,
         "type": "custom"
       },
@@ -908,7 +903,7 @@
           "type": "prometheus",
           "uid": "${DOCIA_METRICS_DATASOURCE_UID}"
         },
-        "definition": "label_values(kube_pod_info{namespace=~\"docia-.*|monitoring|keda|traefik|cert-manager\"}, namespace)",
+        "definition": "label_values(kube_pod_info{env=\"$env\", namespace=~\"docia-.*|monitoring|keda|traefik|cert-manager\"}, namespace)",
         "hide": 0,
         "includeAll": true,
         "label": "Namespace K8s (incl. docia-dbt)",
@@ -917,7 +912,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(kube_pod_info{namespace=~\"docia-.*|monitoring|keda|traefik|cert-manager\"}, namespace)",
+          "query": "label_values(kube_pod_info{env=\"$env\", namespace=~\"docia-.*|monitoring|keda|traefik|cert-manager\"}, namespace)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

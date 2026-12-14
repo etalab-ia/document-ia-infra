@@ -645,7 +645,7 @@
             "type": "loki",
             "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
           },
-          "expr": "avg(avg_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"succeeded\", workflow_id=~\"$workflow_id\"} | json | unwrap elapsed_time_ms [$__range]))",
+          "expr": "avg(avg_over_time({app=\"document-ia-worker\", env=\"$env\", logger=\"aggregator\", status=\"succeeded\", workflow_id=~\"$workflow_id\"} | json | unwrap elapsed_time_ms | __error__=\"\" [$__range]))",
           "queryType": "instant",
           "refId": "A"
         }
@@ -1341,6 +1341,67 @@
         }
       ],
       "title": "Auto scaler (KEDA Worker Pods)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+      },
+      "description": "Compteurs applicatifs `redis_delivery` émis par `document-ia-api` et `document-ia-worker` par stream, opération et résultat (`outcome`).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${DOCIA_LOKI_DATASOURCE_UID}"
+          },
+          "expr": "sum by (stream, operation, outcome) (sum_over_time({env=\"$env\", app=~\"document-ia-api|document-ia-worker\"} |= \"redis_delivery\" | json | line_format \"{{.message}}\" | logfmt | unwrap value | __error__=\"\" [$__interval]))",
+          "legendFormat": "{{stream}} — {{operation}} ({{outcome}})",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Redis Delivery Metrics (API & Worker)",
       "type": "timeseries"
     }
   ],

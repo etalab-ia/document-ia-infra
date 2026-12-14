@@ -17,6 +17,7 @@ rules:
     labels:
       severity: warning
       component: redis-pipeline
+      send_resolved: "false"
     annotations:
       summary: "Messages envoyés en DLQ Redis sur document-ia-worker ({{ $labels.env }})"
       description: "{{ $value }} message(s) ont été déplacés en Dead Letter Queue Redis (moved to DLQ) au cours des 10 dernières minutes dans l'environnement {{ $labels.env }} (seuil : >= 3). Vérifier les erreurs worker et la DLQ Redis."

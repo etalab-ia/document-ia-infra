@@ -14,6 +14,7 @@ from infra_lib.cockpit_api import CockpitRuleGroupProvider
 LOKI_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_LOKI_DATASOURCE_UID}"
 METRICS_DATASOURCE_UID_PLACEHOLDER = "${DOCIA_METRICS_DATASOURCE_UID}"
 REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER = "${DOCIA_REDIS_LAG_ALERT_THRESHOLD}"
+REDIS_LAG_WARNING_THRESHOLD_PLACEHOLDER = "${DOCIA_REDIS_LAG_WARNING_THRESHOLD}"
 DEFAULT_REDIS_LAG_ALERT_THRESHOLD = 150
 _UNRESOLVED_DOCIA_PLACEHOLDER_RE = re.compile(r"\$\{DOCIA_[^}]*\}")
 
@@ -237,7 +238,9 @@ def render_dashboard_json(
             METRICS_DATASOURCE_UID_PLACEHOLDER,
             clean_metrics_uid,
         )
-    if _contains_placeholder(rendered, REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER):
+    if _contains_placeholder(
+        rendered, REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER
+    ) or _contains_placeholder(rendered, REDIS_LAG_WARNING_THRESHOLD_PLACEHOLDER):
         if (
             isinstance(redis_lag_alert_threshold, bool)
             or not isinstance(redis_lag_alert_threshold, int)
@@ -247,10 +250,16 @@ def render_dashboard_json(
                 "redis_lag_alert_threshold doit être un entier strict >= 1 "
                 f"(reçu : {redis_lag_alert_threshold!r})."
             )
+        redis_lag_warning_threshold = max(1, redis_lag_alert_threshold // 2)
         rendered = _replace_int_placeholder(
             rendered,
             REDIS_LAG_ALERT_THRESHOLD_PLACEHOLDER,
             redis_lag_alert_threshold,
+        )
+        rendered = _replace_int_placeholder(
+            rendered,
+            REDIS_LAG_WARNING_THRESHOLD_PLACEHOLDER,
+            redis_lag_warning_threshold,
         )
     rendered_json = json.dumps(rendered, sort_keys=True, ensure_ascii=False)
     unresolved = _UNRESOLVED_DOCIA_PLACEHOLDER_RE.findall(rendered_json)
