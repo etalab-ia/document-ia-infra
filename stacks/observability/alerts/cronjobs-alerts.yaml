@@ -1,0 +1,32 @@
+name: document-ia-cronjobs-alerts
+interval: 1m
+rules:
+  - alert: DocumentIACronJobTaskFailed
+    expr: 'sum by (env, task_name) (count_over_time({app="document-ia-task-scheduler", logger="aggregator", status="failed"}[5m])) > 0'
+    for: 0s
+    labels:
+      severity: critical
+      component: cronjobs
+    annotations:
+      summary: "Échec du CronJob {{ $labels.task_name }} ({{ $labels.env }})"
+      description: "Le CronJob {{ $labels.task_name }} sur l'environnement {{ $labels.env }} a enregistré {{ $value }} échec(s) au cours des 5 dernières minutes. Consulter le dashboard Grafana « Document IA — CronJobs Monitoring » pour inspecter les logs d'erreurs détaillés."
+
+  - alert: DocumentIADbtTransformFailed
+    expr: 'sum by (env, service) (count_over_time({service="dbt-transform", level="error"}[5m])) > 0'
+    for: 0s
+    labels:
+      severity: critical
+      component: cronjobs
+    annotations:
+      summary: "Échec du CronJob dbt-transform ({{ $labels.env }})"
+      description: "Le CronJob dbt-transform ({{ $labels.env }}) a émis {{ $value }} erreur(s) au cours des 5 dernières minutes (connection_check_failed, freshness_check_error ou build_failed). Consulter le dashboard Grafana « Document IA — CronJobs Monitoring » pour le détail des modèles en échec."
+
+  - alert: DocumentIADbtFreshnessWarning
+    expr: 'sum by (env, service) (count_over_time({service="dbt-transform", level="warning"} | json | event="freshness_guard_failed" [5m])) > 0'
+    for: 0s
+    labels:
+      severity: warning
+      component: cronjobs
+    annotations:
+      summary: "Freshness dbt-transform non satisfaite ({{ $labels.env }})"
+      description: "Le garde-fou de fraîcheur (freshness_guard_failed) de dbt-transform ({{ $labels.env }}) s'est déclenché {{ $value }} fois sur les 5 dernières minutes : le build dbt a été ignoré (rattrapage automatique à J+1). Vérifier l'exécution de ReplicateAnalytics dans le dashboard Grafana « Document IA — CronJobs Monitoring »."

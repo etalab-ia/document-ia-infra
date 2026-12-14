@@ -3,6 +3,7 @@ config:
   observability:grafana_folder_title: "Document IA"
   observability:grafana_folder_uid: "document-ia"
   observability:rule_namespace: "document-ia"
+  observability:redis_lag_alert_threshold: 150
   observability:preconfigured_alert_products:
     - "Kubernetes"
     - "PostgreSQL"

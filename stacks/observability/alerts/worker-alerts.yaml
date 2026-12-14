@@ -1,0 +1,12 @@
+name: document-ia-worker-alerts
+interval: 1m
+rules:
+  - alert: DocumentIAWorkflowHighFailureRate
+    expr: '(sum by (env, workflow_id) (count_over_time({app="document-ia-worker", logger="aggregator", status="failed", workflow_id=~".+"}[10m])) / sum by (env, workflow_id) (count_over_time({app="document-ia-worker", logger="aggregator", workflow_id=~".+"}[10m]))) >= 0.2 and sum by (env, workflow_id) (count_over_time({app="document-ia-worker", logger="aggregator", status="failed", workflow_id=~".+"}[10m])) >= 5'
+    for: 1m
+    labels:
+      severity: critical
+      component: worker
+    annotations:
+      summary: "Taux d'échec élevé sur le workflow {{ $labels.workflow_id }} ({{ $labels.env }})"
+      description: "Le workflow {{ $labels.workflow_id }} ({{ $labels.env }}) atteint {{ $value | humanizePercentage }} d'échecs (au moins 5 exécutions en échec sur les 10 dernières minutes). Consulter le dashboard Grafana « Document IA — Worker Monitoring »."
