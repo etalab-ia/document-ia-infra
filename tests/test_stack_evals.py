@@ -292,7 +292,11 @@ def test_pulumi_shared_yaml_has_expected_defaults_and_zero_plaintext_secrets() -
     assert stripped["document_ia_base_url"] == "https://scw.staging.api.document-ia.beta.gouv.fr/"
     assert stripped["enable_evals"] == "false"
     assert stripped["ingress_enabled"] == "true"
-    assert stripped["image_version"] == "v1.1.1"
+    assert stripped["image_version"] == "staging-73cd520"
+    assert (
+        stripped["image_digest"]
+        == "sha256:ed0dbbe561aef45844ad8590bd42cde9c14b3cc88e183c5565b325b33b5d6515"
+    )
     assert stripped["pg_ssl_mode"] == "require"
     assert stripped["proconnect_metadata_url"] == DEFAULT_PROCONNECT_METADATA_URL
     assert stripped["proconnect_scopes"] == "openid email profile"

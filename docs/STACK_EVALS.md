@@ -10,7 +10,7 @@ This document specifies the architecture, singleton design, isolated PostgreSQL 
 
 ### Why a Dedicated `shared` Stack (Instead of `stacks/apps`)?
 1. **Single Shared Console**: `document-ia-evals` is an internal Streamlit console authenticated via **ProConnect OIDC** (`Home`, `API Playground`, `Prompt Playground`, `Tool`, `Administration`) and is **not** deployed per environment.
-2. **Independent Image Release Lifecycle**: `document-ia-evals` has `is_core=False` in `etalab-ia/document-ia`'s CD workflow (published only when `include_evals=true` or on dedicated releases). Decoupling it into `stacks/evals` keeps `apps:app_image_version` rollouts for `document-ia-api` and `document-ia-worker` completely independent.
+2. **Independent Image Release Lifecycle**: `document-ia-evals` is published alongside the core images (`is_core=True` in `etalab-ia/document-ia`'s CD workflow, e.g. `staging-<sha>` on `develop` and `vX.Y.Z` on releases). Decoupling it into `stacks/evals` allows pinning an immutable tag + `@sha256:` digest independently of `apps:app_image_version` rollouts.
 3. **Minimal Blast Radius & Secret Isolation**: `stacks/evals` deploys into its own isolated Kubernetes namespace (`docia-evals`) on the host Kapsule cluster selected via `evals:cluster_env`. It consumes **only** the isolated `document_ia_evals` database credentials (`docia_<data_env>_evals`, `is_admin=False`) from `stacks/data` (`data_env == cluster_env` enforced fail-closed) and has **zero access** to `document_ia`, Redis, S3, `pg-analytics`, `OPENAI_API_KEY`, API key peppers, or webhook Fernet keys.
 4. **Feature-Flagged Minimal Footprint (`ENABLE_EVALS=false`)**: Aligned with [`etalab-ia/document-ia#311`](https://github.com/etalab-ia/document-ia/pull/311), `ENABLE_EVALS="false"` disables all S3 and Label Studio evaluation pages while preserving ProConnect RBAC (`evals_users`), audit logging (`evals_access_logs`), Alembic migrations (`alembic upgrade head`), and the core console pages.
 
@@ -92,8 +92,8 @@ pulumi -C stacks/evals config set --stack shared --secret evals:registry_pull_pa
 | `evals:document_ia_base_url` | No | `"https://scw.staging.api.document-ia.beta.gouv.fr/"` | Strict public `https://` URL (no embedded credentials, no private/local IPs) |
 | `evals:enable_evals` | No | `false` | Strict boolean (`false` disables S3 & Label Studio per `document-ia#311`) |
 | `evals:ingress_enabled` | No | `true` | Strict boolean |
-| `evals:image_version` | No | `"v1.1.1"` | Explicit OCI tag (`:latest` strictly forbidden) |
-| `evals:image_digest` | No | *(unset)* | Optional immutable SHA-256 digest (`^sha256:[0-9a-f]{64}$`); all-zeros placeholder rejected |
+| `evals:image_version` | No | `"staging-73cd520"` | Explicit OCI tag (`:latest` strictly forbidden) |
+| `evals:image_digest` | No | *(pinned in `Pulumi.shared.yaml`)* | Optional immutable SHA-256 digest (`^sha256:[0-9a-f]{64}$`); all-zeros placeholder rejected |
 | `evals:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`) |
 | `evals:pg_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden, `verify-ca`/`verify-full` rejected until RDB CA export) |
 | `evals:proconnect_metadata_url` | No | `"https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"` | Strict public `https://` URL |
@@ -185,7 +185,7 @@ class EvalsStackOutput(TypedDict):
     data_env: str            # must equal cluster_boundary
     namespace: str           # "docia-evals"
     console_url: str | None  # "https://scw.console.document-ia.beta.gouv.fr" (or None if ingress_enabled=False)
-    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:v1.1.1"
+    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:staging-73cd520@sha256:ed0dbbe..."
     db_name: str             # "document_ia_evals"
     db_user: str             # "docia_<data_env>_evals"
     enable_evals: bool       # False
@@ -201,7 +201,7 @@ class EvalsStackOutput(TypedDict):
    make preview stack=data env=staging
    make up stack=data env=staging
    ```
-2. **Publish `document-ia-evals` OCI image** from `etalab-ia/document-ia` (after merging PR #311, trigger CD with `include_evals=true` or release tag) and update `evals:image_version` (and optional `evals:image_digest`) in `stacks/evals/Pulumi.shared.yaml`.
+2. **Pin `document-ia-evals` OCI image** published by `etalab-ia/document-ia` CD (`staging-<sha>` or `vX.Y.Z`) via `evals:image_version` and `evals:image_digest` in `stacks/evals/Pulumi.shared.yaml`.
 3. **Configure encrypted secrets** in `stacks/evals/Pulumi.shared.yaml` (see Section 3) and create DNS record `scw.console.document-ia.beta.gouv.fr` -> `staging` cluster Load Balancer IP (`stacks/cluster` `load_balancer_ip`).
 4. **Deploy `stacks/evals`**:
    ```bash
