@@ -622,16 +622,22 @@ def _build_traefik_values(
 
 
 def _validate_cockpit_metrics_url(raw_url: object, *, region: str) -> str:
-    """Valide `cockpit_metrics_url` (HTTPS strict + allowlist régionale anti-SSRF Cockpit)."""
+    """Valide `cockpit_metrics_url` (HTTPS strict + allowlist régionale + `/api/v1/push`)."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ValueError(
             "NetworkStackOutput.cockpit_metrics_url invalide : URL HTTPS Cockpit non vide requise."
         )
-    return validate_cockpit_endpoint_url(
+    validated = validate_cockpit_endpoint_url(
         raw_url.strip(),
         region,
         field_name="NetworkStackOutput.cockpit_metrics_url",
     )
+    if not validated.endswith("/api/v1/push"):
+        raise ValueError(
+            "NetworkStackOutput.cockpit_metrics_url doit pointer vers le endpoint "
+            "Prometheus remote-write '/api/v1/push'."
+        )
+    return validated
 
 
 def _resolve_required_secret(mapping: Mapping[str, object], key: str, source: str) -> str:
@@ -670,6 +676,12 @@ def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str
         "collectors": {
             "alloy-metrics": {
                 "presets": ["clustered", "statefulset"],
+                "alloy": {
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "128Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi"},
+                    },
+                },
                 "controller": {
                     "nodeSelector": {"workload": "api-system"},
                 },
@@ -679,6 +691,10 @@ def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str
             "kube-state-metrics": {
                 "deploy": True,
                 "nodeSelector": {"workload": "api-system"},
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi"},
+                    "limits": {"cpu": "200m", "memory": "256Mi"},
+                },
             },
             "node-exporter": {"deploy": False},
             "windows-exporter": {"deploy": False},
@@ -688,6 +704,10 @@ def _build_k8s_monitoring_values(env: str, cockpit_metrics_url: str) -> dict[str
         "alloy-operator": {
             "deploy": True,
             "nodeSelector": {"workload": "api-system"},
+            "resources": {
+                "requests": {"cpu": "25m", "memory": "64Mi"},
+                "limits": {"cpu": "200m", "memory": "256Mi"},
+            },
             "waitForAlloyRemoval": {
                 "nodeSelector": {
                     "kubernetes.io/os": "linux",
@@ -736,11 +756,14 @@ def build_cluster_stack(
 ) -> ClusterStackResources:
     """Construit la stack Layer 3 `cluster` et exporte `stack_data` et `stack_secrets`."""
     normalized_target_envs = validate_cluster_config(ctx, cfg)
-    if cfg.metrics_enabled and network_secrets is None:
-        raise ValueError(
-            "network_secrets est requis lorsque metrics_enabled=True (fail-closed : "
-            "le token Cockpit Metrics est nécessaire pour déployer k8s-monitoring)."
-        )
+    resolved_network_secrets: pulumi.Output[NetworkStackSecrets] | None = None
+    if cfg.metrics_enabled:
+        if network_secrets is None:
+            raise ValueError(
+                "network_secrets est requis lorsque metrics_enabled=True (fail-closed : "
+                "le token Cockpit Metrics est nécessaire pour déployer k8s-monitoring)."
+            )
+        resolved_network_secrets = network_secrets
     project_id = ctx.require_project_id()
 
     # 1. Consommation & validation stricte du contrat amont `stacks/network`
@@ -959,12 +982,7 @@ def build_cluster_stack(
     monitoring_namespace: k8s.core.v1.Namespace | None = None
     cockpit_metrics_secret: k8s.core.v1.Secret | None = None
     k8s_monitoring_release: k8s.helm.v3.Release | None = None
-    if cfg.metrics_enabled:
-        if network_secrets is None:
-            raise ValueError(
-                "network_secrets est requis lorsque metrics_enabled=True (fail-closed : "
-                "le token Cockpit Metrics est nécessaire pour déployer k8s-monitoring)."
-            )
+    if resolved_network_secrets is not None:
         cockpit_metrics_url = network_output.apply(
             lambda out: _validate_cockpit_metrics_url(
                 out.get("cockpit_metrics_url"),
@@ -972,7 +990,7 @@ def build_cluster_stack(
             )
         )
         cockpit_metrics_token = pulumi.Output.secret(
-            network_secrets.apply(
+            resolved_network_secrets.apply(
                 lambda sec: _resolve_required_secret(
                     sec,
                     "cockpit_metrics_token",

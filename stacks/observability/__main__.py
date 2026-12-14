@@ -402,6 +402,13 @@ def _resolve_cockpit_source_from_push_url(
             f"Source Cockpit {label} introuvable dans la région {region!r} pour "
             f"push_url={expected_push_url!r} (sources disponibles : {available})."
         )
+    if len(matches) > 1:
+        matched_names = sorted(source.name for source in matches)
+        raise ValueError(
+            f"Plusieurs sources Cockpit {label} correspondent à push_url={expected_push_url!r} "
+            f"dans la région {region!r} ({len(matches)} correspondances : {matched_names}). "
+            "Spécifiez explicitement la datasource Grafana dans la configuration."
+        )
 
     matched = matches[0]
     source_name = matched.name.strip()

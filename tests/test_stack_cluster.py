@@ -1231,6 +1231,12 @@ def test_build_cluster_stack_metrics_enabled_invariants_and_zero_secret_in_helm_
         assert vals["collectors"] == {
             "alloy-metrics": {
                 "presets": ["clustered", "statefulset"],
+                "alloy": {
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "128Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi"},
+                    },
+                },
                 "controller": {
                     "nodeSelector": {"workload": "api-system"},
                 },
@@ -1240,6 +1246,10 @@ def test_build_cluster_stack_metrics_enabled_invariants_and_zero_secret_in_helm_
             "kube-state-metrics": {
                 "deploy": True,
                 "nodeSelector": {"workload": "api-system"},
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi"},
+                    "limits": {"cpu": "200m", "memory": "256Mi"},
+                },
             },
             "node-exporter": {"deploy": False},
             "windows-exporter": {"deploy": False},
@@ -1249,6 +1259,10 @@ def test_build_cluster_stack_metrics_enabled_invariants_and_zero_secret_in_helm_
         assert vals["alloy-operator"] == {
             "deploy": True,
             "nodeSelector": {"workload": "api-system"},
+            "resources": {
+                "requests": {"cpu": "25m", "memory": "64Mi"},
+                "limits": {"cpu": "200m", "memory": "256Mi"},
+            },
             "waitForAlloyRemoval": {
                 "nodeSelector": {
                     "kubernetes.io/os": "linux",
@@ -1338,6 +1352,8 @@ def test_build_cluster_stack_metrics_enabled_requires_network_secrets_fail_close
         ("https://metrics.cockpit.fr-par.scw.cloud:8443/api/v1/push", "port HTTPS standard"),
         ("https://metrics.cockpit.fr-par.scw.cloud/api/v1/push?token=abc", "query string"),
         ("https://metrics.cockpit.fr-par.scw.cloud/%2e%2e/secret", "Chemin invalide"),
+        ("https://metrics.cockpit.fr-par.scw.cloud", "/api/v1/push"),
+        ("https://metrics.cockpit.fr-par.scw.cloud/api/v1/query", "/api/v1/push"),
     ],
 )
 def test_build_cluster_stack_rejects_invalid_cockpit_metrics_url(

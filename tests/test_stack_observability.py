@@ -2515,3 +2515,81 @@ def test_build_observability_stack_rejects_invalid_cockpit_metrics_url(
 
     with pytest.raises(ValueError, match=error_fragment):
         run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+@pytest.mark.parametrize(
+    ("source_type", "label"),
+    [
+        ("logs", "Loki"),
+        ("metrics", "Metrics"),
+    ],
+)
+def test_build_observability_stack_fails_closed_on_ambiguous_cockpit_source(
+    source_type: str,
+    label: str,
+) -> None:
+    """Lève `ValueError` (fail-closed) si plusieurs sources Cockpit partagent le même `push_url`."""
+    loki_src = {
+        "id": "fr-par/src-logs-documentia-shared-id",
+        "name": "logs-documentia-shared",
+        "type": "logs",
+        "origin": "custom",
+        "projectId": _PROJECT_ID,
+        "region": "fr-par",
+        "retentionDays": 31,
+        "synchronizedWithGrafana": True,
+        "url": "https://logs.cockpit.fr-par.scw.cloud",
+        "pushUrl": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "srn": f"scw:cockpit:fr-par:project:{_PROJECT_ID}:source:logs",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
+    }
+    metrics_src = {
+        "id": "fr-par/src-metrics-documentia-shared-id",
+        "name": "metrics-documentia-shared",
+        "type": "metrics",
+        "origin": "custom",
+        "projectId": _PROJECT_ID,
+        "region": "fr-par",
+        "retentionDays": 30,
+        "synchronizedWithGrafana": True,
+        "url": "https://metrics.cockpit.fr-par.scw.cloud",
+        "pushUrl": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
+        "srn": f"scw:cockpit:fr-par:project:{_PROJECT_ID}:source:metrics",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
+    }
+
+    def _duplicate_sources(args: pulumi.runtime.MockCallArgs) -> dict[str, Any]:
+        req_type = args.args.get("type")
+        if req_type == "logs":
+            sources = (
+                [loki_src, {**loki_src, "id": "fr-par/src-logs-dup", "name": "logs-dup"}]
+                if source_type == "logs"
+                else [loki_src]
+            )
+            return {"id": "fr-par/sources", "region": "fr-par", "sources": sources}
+        sources = (
+            [metrics_src, {**metrics_src, "id": "fr-par/src-metrics-dup", "name": "metrics-dup"}]
+            if source_type == "metrics"
+            else [metrics_src]
+        )
+        return {"id": "fr-par/sources", "region": "fr-par", "sources": sources}
+
+    mocks = DocumentIAMocks(
+        call_handlers={"scaleway:observability/getSources:getSources": _duplicate_sources}
+    )
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    def _scenario() -> None:
+        build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            scw_secret_key=_MOCK_SCW_SECRET,
+        )
+
+    with pytest.raises(ValueError, match=f"Plusieurs sources Cockpit {label}") as exc_info:
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+    assert _MOCK_SCW_SECRET not in str(exc_info.value)
