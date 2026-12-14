@@ -132,7 +132,7 @@ sequenceDiagram
 | `keda_chart_version` | `"2.21.1"` | `"2.21.1"` | `"2.21.1"` |
 | `metrics_enabled` | `true` | `true` | `true` |
 | `k8s_monitoring_chart_version` | `"4.6.2"` | `"4.6.2"` | `"4.6.2"` |
-| `arc_enabled` | `false` *(opt-in)* | `false` *(opt-in)* | `false` *(opt-in)* |
+| `arc_enabled` | `true` | `false` *(opt-in)* | `false` *(opt-in)* |
 | `arc_controller_chart_version` / `arc_scale_set_chart_version` | `"0.15.1"` | `"0.15.1"` | `"0.15.1"` |
 | `arc_min_runners` / `arc_max_runners` | `0` / `2` | `0` / `2` | `0` / `2` |
 | `arc_analytics_subnet_cidr` | `"172.16.0.0/24"` | `None` *(staging only)* | `None` *(staging only)* |

@@ -881,31 +881,55 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
     assert isinstance(raw_config, dict)
 
     stripped: dict[str, Any] = {}
+    secrets: dict[str, str] = {}
     for key, val in raw_config.items():
         assert key.startswith("cluster:"), f"Clé hors namespace 'cluster:' : {key}"
-        stripped[key.removeprefix("cluster:")] = val
+        short_key = key.removeprefix("cluster:")
+        if isinstance(val, dict) and set(val.keys()) == {"secure"}:
+            assert isinstance(val["secure"], str) and val["secure"].startswith("v1:")
+            secrets[short_key] = (
+                _synthetic_pem()
+                if short_key == "arc_github_app_private_key"
+                else "synthetic-secret"
+            )
+        else:
+            stripped[short_key] = val
+
+    assert "arc_github_app_private_key" not in stripped, (
+        "cluster:arc_github_app_private_key ne doit jamais être en clair dans Pulumi.<env>.yaml"
+    )
 
     ctx = _cluster_context(env)
-    cfg = load_cluster_config(
-        cast(pulumi.Config, _FakeConfig(stripped)),
-        env=env,
-        is_prod=ctx.is_prod,
-    )
-    assert cfg.acme_email == "document.ia.admin@beta.gouv.fr"
-    if ctx.is_prod:
-        assert cfg.traefik_replicas == 2
-    assert cfg.arc.enabled is False
-    assert cfg.arc.controller_chart_version == DEFAULT_ARC_CHART_VERSION
-    assert cfg.arc.scale_set_chart_version == DEFAULT_ARC_CHART_VERSION
-    assert cfg.arc.runner_image == DEFAULT_ARC_RUNNER_IMAGE
-    assert cfg.arc.github_config_url == DEFAULT_ARC_GITHUB_CONFIG_URL
-    assert cfg.arc.min_runners == 0
-    assert cfg.arc.max_runners == 2
-    if env == "staging":
-        assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/24"
-    else:
-        assert cfg.arc.analytics_subnet_cidr is None
-    assert validate_cluster_config(ctx, cfg) == (env,)
+
+    async def _check() -> None:
+        cfg = load_cluster_config(
+            cast(pulumi.Config, _FakeConfig(stripped, secrets=secrets)),
+            env=env,
+            is_prod=ctx.is_prod,
+        )
+        assert cfg.acme_email == "document.ia.admin@beta.gouv.fr"
+        if ctx.is_prod:
+            assert cfg.traefik_replicas == 2
+        if env == "staging":
+            assert cfg.arc.enabled is True
+            assert cfg.arc.github_app_id
+            assert cfg.arc.github_app_installation_id
+            assert "arc_github_app_private_key" in secrets
+        else:
+            assert cfg.arc.enabled is False
+        assert cfg.arc.controller_chart_version == DEFAULT_ARC_CHART_VERSION
+        assert cfg.arc.scale_set_chart_version == DEFAULT_ARC_CHART_VERSION
+        assert cfg.arc.runner_image == DEFAULT_ARC_RUNNER_IMAGE
+        assert cfg.arc.github_config_url == DEFAULT_ARC_GITHUB_CONFIG_URL
+        assert cfg.arc.min_runners == 0
+        assert cfg.arc.max_runners == 2
+        if env == "staging":
+            assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/24"
+        else:
+            assert cfg.arc.analytics_subnet_cidr is None
+        assert validate_cluster_config(ctx, cfg) == (env,)
+
+    run_with_pulumi_mocks(DocumentIAMocks(), _check, project="cluster", stack=env)
 
 
 def test_staging_arc_analytics_subnet_cidr_matches_base_shared_yaml() -> None:
