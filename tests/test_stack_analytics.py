@@ -118,6 +118,7 @@ def _mock_base_output(
         },
         "cockpit_grafana_url": "https://mock.dashboard.obs.fr-par.scw.cloud",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
         "registry_namespace_id": "fr-par/registry-documentia-shared-id",
         "registry_endpoint": "rg.fr-par.scw.cloud/registry-documentia-shared",
     }

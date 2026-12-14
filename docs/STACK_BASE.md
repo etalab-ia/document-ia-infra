@@ -97,6 +97,7 @@ In `pulumiverse-scaleway >= 1.62`, Scaleway Cockpit is automatically provisioned
 - Queries `scaleway.observability.get_grafana_output(project_id=project_id)` to export the project's IAM-authenticated Grafana URL (`cockpit_grafana_url`).
 - Queries `scaleway.observability.get_config_output(region=ctx.region)` to dynamically validate `cockpit_logs_retention_days` against the region's `custom_logs_retentions` bounds (`min_days`..`max_days`) before provisioning the log source.
 - Provisions a dedicated custom Loki log source `scaleway.observability.Source` (`name="logs-documentia-shared"`, `type="logs"`, `retention_days=30`, `protect=True`), automatically wired into Cockpit Grafana and exporting its ingestion endpoint (`cockpit_loki_url`).
+- Provisions a dedicated custom Prometheus metrics source `scaleway.observability.Source` (`name="metrics-documentia-shared"`, `type="metrics"`, `retention_days=30` validated against `custom_metrics_retentions`, `protect=True`), automatically wired into Cockpit Grafana and exporting its remote-write ingestion endpoint (`cockpit_metrics_url`).
 - Per-boundary write-only push tokens (`scaleway.observability.Token`) are provisioned separately in `stacks/network` (Layer 1A) so each boundary has an isolated, revocable write-only credential.
 
 ### 3.4 Private Container Registry & Push vs. Pull Separation (DINUM Org-Managed CI IAM)
@@ -122,6 +123,7 @@ class BaseStackOutput(TypedDict):
     boundary_subnet_cidrs: dict[str, str]
     cockpit_grafana_url: str
     cockpit_loki_url: str
+    cockpit_metrics_url: str
     registry_namespace_id: str
     registry_endpoint: str
 ```

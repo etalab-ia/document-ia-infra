@@ -114,6 +114,7 @@ def _mock_network_output(*, boundary: str = "staging") -> NetworkStackOutput:
         "lb_reserved_ip_id": f"fr-par-1/lb-ip-documentia-{boundary}-id",
         "lb_public_ip": "203.0.113.20",
         "cockpit_loki_url": "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+        "cockpit_metrics_url": "https://metrics.cockpit.fr-par.scw.cloud/api/v1/push",
     }
 
 
