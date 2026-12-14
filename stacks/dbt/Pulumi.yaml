@@ -1,0 +1,8 @@
+name: dbt
+description: Layer 4B Document IA — Stack singleton (env=shared) pour le CronJob dbt-transform dans le namespace dedie docia-dbt
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

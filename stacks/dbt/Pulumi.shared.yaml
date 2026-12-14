@@ -1,0 +1,21 @@
+config:
+  dbt:cluster_env: "prod"
+  dbt:network_env: "prod"
+  dbt:base_env: "shared"
+  dbt:postgres_analytics_env: "shared"
+  dbt:image_version: "v1.0.1"
+  dbt:image_digest: "sha256:6d3ce68345ce8f45f47fe78afbb43ec4beb4cae160904a510a89891f716799ee"
+  dbt:registry_pull_username: "nologin"
+  dbt:dbt_ssl_mode: "require"
+  dbt:dbt_threads: "4"
+  dbt:freshness_check_enabled: "true"
+  dbt:freshness_max_age_hours: "24"
+  # ---------------------------------------------------------------------------
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set`
+  # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_DBT.md) :
+  #   pulumi -C stacks/dbt config set --stack shared --secret dbt:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
+  # ---------------------------------------------------------------------------
+
+  dbt:registry_pull_password:
+    secure: v1:lnUnt566ayZhBdZk:LgmKtvzLsSoo13XYqCc0nBElkMdCxKBwosSiUZB1zCe8A2Phj5AYG4foeXPMmiRdanClNg==
+encryptionsalt: v1:AQe2FxQ/Apc=:v1:gIWoz/n2EpHFbDIW:kyF8UWoVgjRGJW8EoN5uyNazXs4Vhw==

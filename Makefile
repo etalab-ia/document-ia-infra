@@ -93,6 +93,13 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "                 make up stack=apps env=staging"
 	@echo "                 make up stack=apps env=sandbox"
 	@echo "                 make up stack=apps env=prod        # API 1 replica (AUTO_MIGRATE), KEDA 2..5, Ingress TLS"
+	@echo ""
+	@echo "  Layer 4B (singleton, 0 SSH) : stacks/dbt (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
+	@echo "           │               stacks/network (network_env), stacks/cluster (cluster_env)"
+	@echo "           ├── Namespace dédié docia-dbt, docia-cron-dbt-secret (DBT_PASSWORD + Loki),"
+	@echo "           │   NetworkPolicies Cilium (PG Analytics /32:5432 + Loki :443), CronJob dbt-transform (05:30 UTC)"
+	@echo "           └── Commande : make up stack=dbt env=shared"
 	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
