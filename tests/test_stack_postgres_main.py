@@ -81,6 +81,8 @@ def _mock_data_output(
             "pg_main_worker_user": (
                 f"docia_{env}_worker" if pg_main_worker_user is None else pg_main_worker_user
             ),
+            "pg_main_evals_db_name": "document_ia_evals",
+            "pg_main_evals_user": f"docia_{env}_evals",
             "redis_cluster_id": f"fr-par-1/redis-documentia-{env}-id",
             "redis_private_host": "172.16.4.20",
             "redis_port": 6379,
@@ -103,6 +105,7 @@ def _mock_data_secrets(*, api_password: Any = "mock-pg-main-api-secret") -> Data
             "s3_secret_key": "mock-s3-secret",
             "pg_main_api_password": api_password,
             "pg_main_worker_password": "mock-pg-main-worker-secret",
+            "pg_main_evals_password": "mock-pg-main-evals-secret",
             "redis_username": "default",
             "redis_password": "mock-redis-password",
             "redis_ca_cert": "mock-ca-cert",

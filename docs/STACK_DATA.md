@@ -126,6 +126,7 @@ sequenceDiagram
 - **Distinct `admin`, `api`, and `worker` accounts (Option 5B — Zero SSH Tunnel)**:
   - `docia_<env>_admin`: initial RDB instance admin user; its generated 32-character URL-safe password remains strictly in the encrypted Pulumi state and is **never exported** in `DataStackSecrets`.
   - `docia_<env>_api` and `docia_<env>_worker`: separate Scaleway RDB users (`is_admin=True`) with explicit `scaleway.databases.Privilege(permission="all")` on `document_ia` (both protected with `protect=True` in `prod`). Keeping `stacks/data` 100% Scaleway-native preserves `prod` break-glass Bastion isolation (`bastion_enabled=False`) while providing distinct credentials/audit trails for API (Alembic migrations) and Worker pods and guaranteeing zero PostgreSQL 16 `permission denied` errors on tables created dynamically by Alembic.
+  - **Isolated `document_ia_evals` DB & least-privilege `docia_<env>_evals` role (`is_admin=False`)**: `stacks/data` also provisions a separate logical database `document_ia_evals` and a dedicated non-admin Scaleway RDB user `docia_<env>_evals` (`is_admin=False`, `scaleway.databases.Privilege(permission="all")` granted **exclusively** on `document_ia_evals`, zero privileges on `document_ia`), consumed by Layer 4C [`stacks/evals`](STACK_EVALS.md) to avoid any `alembic_version` collision while keeping zero SSH tunnel requirement.
   - **Documented Risk Acceptance & Hardening Target (`SEC-01`)**: In Scaleway Managed PostgreSQL, `is_admin=True` grants the managed `rdb` role (effectively equivalent to `docia_<env>_admin` in SQL privileges, including role/database management). This trade-off is explicitly accepted for initial rollout to keep `stacks/data` 100% Scaleway-native without an SSH Bastion tunnel. **Declarative SQL RBAC (`stacks/postgres_main`, Layer 2B)**: Table/sequence privileges and `ALTER DEFAULT PRIVILEGES FOR ROLE docia_<env>_api IN SCHEMA public` for `docia_<env>_worker` are managed declaratively by **`stacks/postgres_main`** (see [docs/STACK_POSTGRES_MAIN.md](STACK_POSTGRES_MAIN.md)), mirroring the Layer 1B `analytics` / `postgres_analytics` split. Once `stacks/postgres_main` is deployed across all environments, `pg_user_worker` can be downgraded to `is_admin=False` with `scaleway.databases.Privilege(permission="readwrite")`.
 
 ### 2.3 Managed Redis 8.6.6 (`>= 7.0`, 100% Private, TLS & `noeviction`)
@@ -155,7 +156,7 @@ Downstream stacks (`stacks/apps`) consume Layer 2 outputs via `get_data_stack_ou
 
 ```python
 class DataStackOutput(TypedDict):
-    """20 strictly non-sensitive keys exported under `stack_data`."""
+    """22 strictly non-sensitive keys exported under `stack_data`."""
     env: str
     network_boundary: str
     s3_bucket_name: str
@@ -167,6 +168,8 @@ class DataStackOutput(TypedDict):
     pg_main_db_name: str              # document_ia
     pg_main_api_user: str             # docia_<env>_api
     pg_main_worker_user: str          # docia_<env>_worker
+    pg_main_evals_db_name: str        # document_ia_evals
+    pg_main_evals_user: str           # docia_<env>_evals
     redis_cluster_id: str
     redis_private_host: str           # RFC 1918 IPAM IP
     redis_port: int                   # 6379
@@ -179,12 +182,13 @@ class DataStackOutput(TypedDict):
 
 
 class DataStackSecrets(TypedDict):
-    """8 encrypted keys exported under `stack_secrets` (`pulumi.Output.secret`)."""
+    """9 encrypted keys exported under `stack_secrets` (`pulumi.Output.secret`)."""
     s3_iam_application_id: str        # DINUM IAM Application UUID (encrypted)
     s3_access_key: str
     s3_secret_key: str
     pg_main_api_password: str
     pg_main_worker_password: str
+    pg_main_evals_password: str
     redis_username: str               # docia_<env>_redis
     redis_password: str
     redis_ca_cert: str                # Scaleway Managed Redis TLS CA PEM

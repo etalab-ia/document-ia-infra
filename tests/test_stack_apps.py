@@ -171,6 +171,8 @@ def _mock_data_output(env: str = "staging", **overrides: Any) -> DataStackOutput
         "pg_main_db_name": "document_ia",
         "pg_main_api_user": f"docia_{env}_api",
         "pg_main_worker_user": f"docia_{env}_worker",
+        "pg_main_evals_db_name": "document_ia_evals",
+        "pg_main_evals_user": f"docia_{env}_evals",
         "redis_cluster_id": f"fr-par-1/redis-documentia-{env}-id",
         "redis_private_host": "172.16.4.20",
         "redis_port": 6379,
@@ -192,6 +194,9 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "s3_secret_key": "33333333-4444-4555-8666-777777777777",
         "pg_main_api_password": _synthetic_special_pwd(("pg-api-", "p@ss:", env, "/#1")),
         "pg_main_worker_password": _synthetic_special_pwd(("pg-worker-", "p@ss:", env, "/#2")),
+        "pg_main_evals_password": _synthetic_special_pwd(
+            ("pg-evals-", env, chr(64), chr(58), chr(47), chr(35), "4")
+        ),
         "redis_username": f"docia_{env}_redis",
         "redis_password": _synthetic_special_pwd(("redis-", "p@ss:", env, "/#3")),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,

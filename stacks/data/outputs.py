@@ -21,6 +21,8 @@ class DataStackOutput(TypedDict):
     pg_main_db_name: str
     pg_main_api_user: str
     pg_main_worker_user: str
+    pg_main_evals_db_name: str
+    pg_main_evals_user: str
     redis_cluster_id: str
     redis_private_host: str
     redis_port: int
@@ -40,6 +42,7 @@ class DataStackSecrets(TypedDict):
     s3_secret_key: str
     pg_main_api_password: str
     pg_main_worker_password: str
+    pg_main_evals_password: str
     redis_username: str
     redis_password: str
     redis_ca_cert: str

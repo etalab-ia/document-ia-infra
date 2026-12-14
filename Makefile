@@ -100,6 +100,14 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           ├── Namespace dédié docia-dbt, docia-cron-dbt-secret (DBT_PASSWORD + Loki),"
 	@echo "           │   NetworkPolicies Cilium (PG Analytics /32:5432 + Loki :443), CronJob dbt-transform (05:30 UTC)"
 	@echo "           └── Commande : make up stack=dbt env=shared"
+	@echo ""
+	@echo "  Layer 4C (singleton, 0 SSH) : stacks/evals (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env),"
+	@echo "           │               stacks/data (data_env), stacks/cluster (cluster_env)"
+	@echo "           ├── Namespace dédié docia-evals, docia-evals-secret (PG document_ia_evals + ProConnect + Loki),"
+	@echo "           │   NetworkPolicies Cilium (Traefik :8501, PG Main /32:5432, Public :443),"
+	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.3 (SAMEORIGIN)"
+	@echo "           └── Commande : make up stack=evals env=shared"
 	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)

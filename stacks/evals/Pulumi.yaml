@@ -1,0 +1,8 @@
+name: evals
+description: Layer 4C Document IA — Stack singleton (env=shared) pour la console Streamlit document-ia-evals (ProConnect OIDC) dans le namespace dedie docia-evals
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

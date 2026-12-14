@@ -32,6 +32,7 @@ from postgres_analytics import (  # noqa: E402
 )
 
 MAIN_DB_NAME = "document_ia"
+EVALS_DB_NAME = "document_ia_evals"
 
 _DEFAULT_POSTGRES_ANALYTICS_ENV = "shared"
 _DEFAULT_S3_LIFECYCLE_EXPIRATION_DAYS = 7
@@ -133,13 +134,17 @@ class DataStackResources(TypedDict):
     pg_admin_password: random.RandomPassword
     pg_api_password: random.RandomPassword
     pg_worker_password: random.RandomPassword
+    pg_evals_password: random.RandomPassword
     pg_instance: scaleway.databases.Instance
     pg_acl: scaleway.databases.Acl
     pg_database: scaleway.databases.Database
+    pg_database_evals: scaleway.databases.Database
     pg_user_api: scaleway.databases.User
     pg_user_worker: scaleway.databases.User
+    pg_user_evals: scaleway.databases.User
     pg_privilege_api: scaleway.databases.Privilege
     pg_privilege_worker: scaleway.databases.Privilege
+    pg_privilege_evals: scaleway.databases.Privilege
     redis_password: random.RandomPassword
     redis_cluster: scaleway.redis.Cluster
     stack_data: dict[str, Any]
@@ -744,10 +749,12 @@ def build_data_stack(
     pg_admin_user = f"docia_{ctx.env}_admin"
     pg_api_user_name = f"docia_{ctx.env}_api"
     pg_worker_user_name = f"docia_{ctx.env}_worker"
+    pg_evals_user_name = f"docia_{ctx.env}_evals"
 
     pg_admin_password = _create_url_safe_password(ctx, "pg-main-admin-pwd")
     pg_api_password = _create_url_safe_password(ctx, "pg-main-api-pwd")
     pg_worker_password = _create_url_safe_password(ctx, "pg-main-worker-pwd")
+    pg_evals_password = _create_url_safe_password(ctx, "pg-main-evals-pwd")
 
     pg_instance = scaleway.databases.Instance(
         ctx.resource_name("pg-main"),
@@ -829,6 +836,35 @@ def build_data_stack(
         opts=pulumi.ResourceOptions(depends_on=[pg_database, pg_user_worker]),
     )
 
+    # Base & rôle dédiés à la console d'évaluation (`document_ia_evals`, moindre privilège)
+    pg_database_evals = scaleway.databases.Database(
+        ctx.resource_name("pg-main-db-evals"),
+        instance_id=pg_instance.id,
+        name=EVALS_DB_NAME,
+        region=ctx.region,
+        opts=ctx.protect_options(),
+    )
+
+    pg_user_evals = scaleway.databases.User(
+        ctx.resource_name("pg-main-user-evals"),
+        instance_id=pg_instance.id,
+        name=pg_evals_user_name,
+        password=pg_evals_password.result,
+        is_admin=False,
+        region=ctx.region,
+        opts=ctx.protect_options(),
+    )
+
+    pg_privilege_evals = scaleway.databases.Privilege(
+        ctx.resource_name("pg-main-priv-evals"),
+        instance_id=pg_instance.id,
+        user_name=pg_user_evals.name,
+        database_name=pg_database_evals.name,
+        permission="all",
+        region=ctx.region,
+        opts=pulumi.ResourceOptions(depends_on=[pg_database_evals, pg_user_evals]),
+    )
+
     pg_main_private_host = pg_instance.private_network.apply(_extract_pg_private_ip)
     pg_main_port = pg_instance.private_network.apply(_extract_pg_private_port)
 
@@ -862,7 +898,7 @@ def build_data_stack(
     redis_port = redis_cluster.private_networks.apply(_extract_redis_port)
     redis_ca_cert = redis_cluster.certificate.apply(_validate_redis_ca_cert)
 
-    # 4. Export des contrats typés `stack_data` (20 clés non sensibles) & `stack_secrets` (8 clés)
+    # 4. Export des contrats typés `stack_data` (22 clés non sensibles) & `stack_secrets` (9 clés)
     stack_data: dict[str, Any] = {
         "env": ctx.env,
         "network_boundary": cfg.network_env,
@@ -875,6 +911,8 @@ def build_data_stack(
         "pg_main_db_name": MAIN_DB_NAME,
         "pg_main_api_user": pg_api_user_name,
         "pg_main_worker_user": pg_worker_user_name,
+        "pg_main_evals_db_name": EVALS_DB_NAME,
+        "pg_main_evals_user": pg_evals_user_name,
         "redis_cluster_id": redis_cluster.id,
         "redis_private_host": redis_private_host,
         "redis_port": redis_port,
@@ -897,6 +935,7 @@ def build_data_stack(
         "s3_secret_key": s3_secret_key_out,
         "pg_main_api_password": pg_api_password.result,
         "pg_main_worker_password": pg_worker_password.result,
+        "pg_main_evals_password": pg_evals_password.result,
         "redis_username": redis_username,
         "redis_password": redis_password.result,
         "redis_ca_cert": redis_ca_cert,
@@ -918,13 +957,17 @@ def build_data_stack(
         "pg_admin_password": pg_admin_password,
         "pg_api_password": pg_api_password,
         "pg_worker_password": pg_worker_password,
+        "pg_evals_password": pg_evals_password,
         "pg_instance": pg_instance,
         "pg_acl": pg_acl,
         "pg_database": pg_database,
+        "pg_database_evals": pg_database_evals,
         "pg_user_api": pg_user_api,
         "pg_user_worker": pg_user_worker,
+        "pg_user_evals": pg_user_evals,
         "pg_privilege_api": pg_privilege_api,
         "pg_privilege_worker": pg_privilege_worker,
+        "pg_privilege_evals": pg_privilege_evals,
         "redis_password": redis_password,
         "redis_cluster": redis_cluster,
         "stack_data": stack_data,

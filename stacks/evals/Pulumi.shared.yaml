@@ -1,0 +1,23 @@
+config:
+  evals:cluster_env: "staging"
+  evals:network_env: "staging"
+  evals:data_env: "staging"
+  evals:base_env: "shared"
+  evals:console_hostname: "scw.console.document-ia.beta.gouv.fr"
+  evals:document_ia_base_url: "https://scw.staging.api.document-ia.beta.gouv.fr/"
+  evals:enable_evals: "false"
+  evals:ingress_enabled: "true"
+  evals:image_version: "v1.1.1"
+  evals:pg_ssl_mode: "require"
+  evals:proconnect_metadata_url: "https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"
+  evals:proconnect_scopes: "openid email profile"
+  evals:registry_pull_username: "nologin"
+  # ---------------------------------------------------------------------------
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set --secret`
+  # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_EVALS.md) :
+  #   pulumi -C stacks/evals config set --stack shared --secret evals:proconnect_client_id "<PROCONNECT_CLIENT_ID>"
+  #   pulumi -C stacks/evals config set --stack shared --secret evals:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>"
+  #   pulumi -C stacks/evals config set --stack shared --secret evals:proconnect_cookie_secret "<PROCONNECT_COOKIE_SECRET_MIN_32_CHARS>"
+  #   pulumi -C stacks/evals config set --stack shared --secret evals:document_ia_api_key "<DOCUMENT_IA_API_KEY>"
+  #   pulumi -C stacks/evals config set --stack shared --secret evals:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>"
+  # ---------------------------------------------------------------------------
