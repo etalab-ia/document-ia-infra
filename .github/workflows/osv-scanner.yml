@@ -1,7 +1,7 @@
 # Contrôle opposable des vulnérabilités de dépendances (Politique D7).
 #
 # Ce workflow est bloquant sur tous les événements (pull_request, merge_group,
-# push sur main, schedule hebdomadaire et workflow_dispatch) :
+# push sur develop/sandbox/main, schedule hebdomadaire et workflow_dispatch) :
 # 1. Toute nouvelle vulnérabilité non acceptée dans `uv.lock` et les lockfiles
 #    détectés récursivement (`--recursive ./`) bloque la CI.
 # 2. Toute exception dans `.osv-scanner.toml` doit être justifiée, attribuée
@@ -14,7 +14,7 @@ name: OSV-Scanner
 
 on:
   push:
-    branches: [ main ]
+    branches: [ develop, sandbox, main ]
   pull_request:
   merge_group:
   schedule:
@@ -25,7 +25,7 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/sandbox' && github.ref != 'refs/heads/main' }}
 
 jobs:
   osv-scan:

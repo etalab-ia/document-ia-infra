@@ -336,18 +336,41 @@ CFG
   fi
 
   local secret_json=""
-  if ! secret_json="$(scw secret version access-by-path \
+  local scw_err_file="$runtime_dir/scw-secret-err.log"
+  (
+    umask 077
+    : > "$scw_err_file"
+  )
+  # scw v2 exige un UUID valide dans SCW_DEFAULT_ORGANIZATION_ID lorsque SCW_CONFIG_PATH
+  # pointe vers un fichier vide (la variable ayant été nettoyée en section 1 via unset).
+  if ! secret_json="$(SCW_DEFAULT_ORGANIZATION_ID="${SCW_DEFAULT_ORGANIZATION_ID:-${SCW_DEFAULT_PROJECT_ID}}" scw secret version access-by-path \
       secret-path="${SCW_VAULT_SECRET_PATH}" \
       secret-name="${SCW_VAULT_SECRET_NAME}" \
       revision=latest_enabled \
       project-id="${SCW_DEFAULT_PROJECT_ID}" \
       region="${SCW_DEFAULT_REGION}" \
-      -o json 2>/dev/null)"; then
+      -o json 2>"$scw_err_file")"; then
+    local scw_err_msg=""
+    if [ -s "$scw_err_file" ]; then
+      scw_err_msg="$(
+        head -c 400 "$scw_err_file" \
+          | tr '\r\n' '  ' \
+          | tr -s ' ' \
+          | sed -E \
+              -e 's/SCW[A-Z0-9]{17}/[REDACTED_SCW_KEY]/g' \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/[REDACTED_UUID]/g'
+      )"
+    fi
+    rm -f "$scw_err_file"
     echo "⚠️  Secret '${SCW_VAULT_SECRET_PATH}/${SCW_VAULT_SECRET_NAME}' introuvable ou inaccessible dans Scaleway Secret Manager."
+    if [ -n "$scw_err_msg" ]; then
+      echo "   → Détail scw : ${scw_err_msg}" >&2
+    fi
     echo "   → Si c'est la 1ère initialisation du projet, lancez : make bootstrap"
-    echo "   → Sinon vérifiez vos droits IAM (SecretManagerReadOnly) et votre SCW_DEFAULT_PROJECT_ID."
+    echo "   → Sinon vérifiez vos droits IAM (SecretManagerReadOnly + SecretManagerSecretAccess) et votre SCW_DEFAULT_PROJECT_ID."
     return 0
   fi
+  rm -f "$scw_err_file"
 
   local loaded_keys=()
   local key=""
