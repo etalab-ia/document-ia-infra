@@ -108,7 +108,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           │               stacks/data (data_env), stacks/cluster (cluster_env)"
 	@echo "           ├── Namespace dédié docia-evals, docia-evals-secret (PG document_ia_evals + ProConnect + Loki),"
 	@echo "           │   NetworkPolicies Cilium (Traefik :8501, PG Main /32:5432, Public :443),"
-	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.3 (SAMEORIGIN)"
+	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.2+/1.3 ANSSI (SAMEORIGIN)"
 	@echo "           └── Commande : make up stack=evals env=shared"
 	@echo "================================================================================"
 

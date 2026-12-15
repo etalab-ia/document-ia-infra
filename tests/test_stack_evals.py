@@ -806,11 +806,15 @@ def test_build_evals_stack_nominal_resources_hardening_netpols_and_ingress() -> 
                 "port": EVALS_PORT,
             }
 
-        # 5 emptyDir bornés
+        # 5 emptyDir bornés (`streamlit-config` monté en tmpfs RAM via `medium="Memory"`)
         vols = {v["name"]: v["emptyDir"]["sizeLimit"] for v in pod_spec["volumes"]}
+        vol_mediums = {v["name"]: v["emptyDir"].get("medium") for v in pod_spec["volumes"]}
         mounts = {m["name"]: m["mountPath"] for m in container["volumeMounts"]}
-        assert vols == {name: size for name, _, size in EVALS_EMPTY_DIRS}
-        assert mounts == {name: path for name, path, _ in EVALS_EMPTY_DIRS}
+        assert vols == {name: size for name, _, size, _ in EVALS_EMPTY_DIRS}
+        assert vol_mediums == {name: medium for name, _, _, medium in EVALS_EMPTY_DIRS}
+        assert vol_mediums["streamlit-config"] == "Memory"
+        assert all(vol_mediums[name] is None for name in vol_mediums if name != "streamlit-config")
+        assert mounts == {name: path for name, path, _, _ in EVALS_EMPTY_DIRS}
 
         # 5. Service ClusterIP :8501
         services = mocks.resources_by_type("kubernetes:core/v1:Service")
@@ -839,6 +843,8 @@ def test_build_evals_stack_nominal_resources_hardening_netpols_and_ingress() -> 
         assert headers["contentTypeNosniff"] is True
         assert headers["customFrameOptionsValue"] == "SAMEORIGIN"
         assert "frameDeny" not in headers
+        assert headers["contentSecurityPolicy"] == "frame-ancestors 'self'"
+        assert headers["permissionsPolicy"] == "camera=(), microphone=(), geolocation=()"
         assert headers["referrerPolicy"] == "strict-origin-when-cross-origin"
 
         ingresses = mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress")

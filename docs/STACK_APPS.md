@@ -237,7 +237,7 @@ flowchart LR
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
 | `apps:api_replicas` / `web_concurrency` | `1` / `1` | `1` / `1` | **`1`** *(launch constraint §4.6)* / `1` |
-| API Deployment `strategy` | `Recreate` (`api_replicas == 1`; `RollingUpdate` if `> 1`) | `Recreate` (`api_replicas == 1`; `RollingUpdate` if `> 1`) | `Recreate` (`api_replicas == 1`; `RollingUpdate` if `> 1`) |
+| API Deployment `strategy` | `RollingUpdate` (`maxSurge=0, maxUnavailable=1` if `api_replicas == 1`; K8s default if `> 1`) | `RollingUpdate` (`maxSurge=0, maxUnavailable=1` if `api_replicas == 1`; K8s default if `> 1`) | `RollingUpdate` (`maxSurge=0, maxUnavailable=1` if `api_replicas == 1`; K8s default if `> 1`) |
 | API `terminationGracePeriodSeconds` | `75` (`GUNICORN_CMD_ARGS="--graceful-timeout 65 --timeout 70"`) | `75` | `75` |
 | `apps:rate_limit_requests_per_minute` / `_day` | `100` / `1000` | `100` / `1000` | `300` / `5000` |
 | `apps:keda_min_replicas` / `keda_max_replicas` | `1` / `3` | `1` / `3` | **`2`** *(enforced + initial `spec.replicas`)* / `5` |

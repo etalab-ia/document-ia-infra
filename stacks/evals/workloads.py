@@ -24,12 +24,17 @@ HARDENED_UID = 10001
 HARDENED_GID = 10001
 SECRET_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/secret-checksum"
 
-EVALS_EMPTY_DIRS: tuple[tuple[str, str, str], ...] = (
-    ("streamlit-config", "/app/document-ia-evals/.streamlit", "16Mi"),
-    ("review-pdfs", "/app/document-ia-evals/src/document_ia_evals/static/review-pdfs", "256Mi"),
-    ("evals-data", "/app/document-ia-evals/data", "256Mi"),
-    ("tmp", "/tmp", "256Mi"),
-    ("home", "/home/appuser", "64Mi"),
+EVALS_EMPTY_DIRS: tuple[tuple[str, str, str, str | None], ...] = (
+    ("streamlit-config", "/app/document-ia-evals/.streamlit", "16Mi", "Memory"),
+    (
+        "review-pdfs",
+        "/app/document-ia-evals/src/document_ia_evals/static/review-pdfs",
+        "256Mi",
+        None,
+    ),
+    ("evals-data", "/app/document-ia-evals/data", "256Mi", None),
+    ("tmp", "/tmp", "256Mi", None),
+    ("home", "/home/appuser", "64Mi", None),
 )
 
 
@@ -65,11 +70,12 @@ def build_empty_dir_volume(
     name: str,
     mount_path: str,
     size_limit: str,
+    medium: str | None = None,
 ) -> tuple[k8s.core.v1.VolumeArgs, k8s.core.v1.VolumeMountArgs]:
     """Construit une paire `(VolumeArgs, VolumeMountArgs)` pour un volume `emptyDir` borné."""
     volume = k8s.core.v1.VolumeArgs(
         name=name,
-        empty_dir=k8s.core.v1.EmptyDirVolumeSourceArgs(size_limit=size_limit),
+        empty_dir=k8s.core.v1.EmptyDirVolumeSourceArgs(size_limit=size_limit, medium=medium),
     )
     mount = k8s.core.v1.VolumeMountArgs(name=name, mount_path=mount_path)
     return volume, mount
@@ -106,8 +112,8 @@ def create_evals_workloads(
 
     volumes: list[k8s.core.v1.VolumeArgs] = []
     volume_mounts: list[k8s.core.v1.VolumeMountArgs] = []
-    for vol_name, mount_path, size_limit in EVALS_EMPTY_DIRS:
-        vol, mount = build_empty_dir_volume(vol_name, mount_path, size_limit)
+    for vol_name, mount_path, size_limit, medium in EVALS_EMPTY_DIRS:
+        vol, mount = build_empty_dir_volume(vol_name, mount_path, size_limit, medium=medium)
         volumes.append(vol)
         volume_mounts.append(mount)
 

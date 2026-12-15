@@ -120,6 +120,8 @@ def create_evals_ingress(
                 "forceSTSHeader": True,
                 "contentTypeNosniff": True,
                 "customFrameOptionsValue": "SAMEORIGIN",
+                "contentSecurityPolicy": "frame-ancestors 'self'",
+                "permissionsPolicy": "camera=(), microphone=(), geolocation=()",
                 "referrerPolicy": "strict-origin-when-cross-origin",
             }
         },

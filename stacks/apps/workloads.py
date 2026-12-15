@@ -189,10 +189,11 @@ def create_workloads(
         ),
         spec=k8s.apps.v1.DeploymentSpecArgs(
             replicas=cfg.api_replicas,
-            # Pour `api_replicas == 1`, `Recreate` évite à la fois le deadlock
-            # `Insufficient memory` sur un pool `api-system` mono-nœud et toute course
-            # concurrente `AUTO_MIGRATE=true` au démarrage, tout en conservant
-            # `RollingUpdate` (stratégie Kubernetes par défaut) si `api_replicas > 1`.
+            # Pour `api_replicas == 1`, `RollingUpdate` (`maxSurge=0, maxUnavailable=1`) évite
+            # à la fois le deadlock `Insufficient memory` sur un pool `api-system` mono-nœud et
+            # toute course concurrente `AUTO_MIGRATE=true` au démarrage (tout en évitant les
+            # erreurs de champ immutable lors des transitions de stratégie Kubernetes), et
+            # conserve la stratégie Kubernetes par défaut si `api_replicas > 1`.
             strategy=(
                 k8s.apps.v1.DeploymentStrategyArgs(
                     type="RollingUpdate",
