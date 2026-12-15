@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from data import (
     get_data_stack_secrets,
 )
 from data.__main__ import (
+    _EVALS_PASSWORD_OVERRIDE_SPECIAL,
     _PASSWORD_OVERRIDE_SPECIAL,
     EVALS_DB_NAME,
     MAIN_DB_NAME,
@@ -486,14 +488,15 @@ def test_build_data_stack_staging_topology_a() -> None:
         }
         assert all(stmt["Effect"] != "Deny" for stmt in policy_doc["Statement"])
 
-        # 2. Main PostgreSQL 16 (3 RandomPasswords URL-safe sans '#', IPAM, ACL vide, 2 users+priv)
-        for pwd_name in (
-            "pg-main-admin-pwd-documentia-staging",
-            "pg-main-api-pwd-documentia-staging",
-            "pg-main-worker-pwd-documentia-staging",
-            "pg-main-evals-pwd-documentia-staging",
-            "redis-pwd-documentia-staging",
-        ):
+        # 2. Main PostgreSQL 16 (RandomPasswords URL-safe sans '#', IPAM, ACL vide, users+priv)
+        expected_specials = {
+            "pg-main-admin-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-api-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-worker-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-evals-pwd-documentia-staging": _EVALS_PASSWORD_OVERRIDE_SPECIAL,
+            "redis-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+        }
+        for pwd_name, expected_special in expected_specials.items():
             pwd = mocks.find_resource(pwd_name)
             assert pwd is not None
             assert pwd.type_token == "random:index/randomPassword:RandomPassword"
@@ -501,7 +504,7 @@ def test_build_data_stack_staging_topology_a() -> None:
             assert pwd.inputs["special"] is True
             assert "#" not in pwd.inputs["overrideSpecial"]
             assert "^" not in pwd.inputs["overrideSpecial"]
-            assert pwd.inputs["overrideSpecial"] == "-_=+!*()."
+            assert pwd.inputs["overrideSpecial"] == expected_special
             assert pwd.inputs["minLower"] == 1
             assert pwd.inputs["minUpper"] == 1
             assert pwd.inputs["minNumeric"] == 1
@@ -1048,6 +1051,17 @@ def test_password_override_special_matches_scaleway_and_rfc3986() -> None:
     assert special_chars <= scaleway_iso27001_specials
     assert special_chars <= rfc3986_userinfo_safe
     assert special_chars.isdisjoint(set("#^~:@/?%"))
+
+
+def test_evals_password_override_special_matches_scaleway_and_never_percent_encodes() -> None:
+    scaleway_iso27001_specials = set("!@#$%^&*()_+-=[]{}|;:,.<>?")
+
+    evals_special_chars = set(_EVALS_PASSWORD_OVERRIDE_SPECIAL)
+    assert evals_special_chars
+    assert evals_special_chars <= scaleway_iso27001_specials
+    quoted = urllib.parse.quote(_EVALS_PASSWORD_OVERRIDE_SPECIAL, safe="")
+    assert "%" not in quoted
+    assert quoted == _EVALS_PASSWORD_OVERRIDE_SPECIAL
 
 
 @pytest.mark.parametrize(

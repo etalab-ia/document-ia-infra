@@ -71,6 +71,10 @@ _DEFAULT_REDIS_PORT = 6379
 
 _PASSWORD_LENGTH = 32
 _PASSWORD_OVERRIDE_SPECIAL = "-_=+!*()."
+# Caractères RFC 3986 unreserved (jamais encodés en %XX par urllib.parse.quote(pwd, safe=""))
+# et conformes ISO-27001 Scaleway : garantit l'absence de "%" dans POSTGRESQL_URL pour
+# Alembic configparser (`config.set_main_option` dans `document-ia-evals`).
+_EVALS_PASSWORD_OVERRIDE_SPECIAL = "-_."
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
 
 _UUID_RFC4122_RE = re.compile(
@@ -635,13 +639,15 @@ def _build_bucket_policy_json(env: str, bucket_name: str, application_id: str) -
 def _create_url_safe_password(
     ctx: InfraContext,
     component: str,
+    *,
+    override_special: str = _PASSWORD_OVERRIDE_SPECIAL,
 ) -> random.RandomPassword:
     """Crée un mot de passe aléatoire de 32 caractères URL-safe (sans `#`)."""
     return random.RandomPassword(
         ctx.resource_name(component),
         length=_PASSWORD_LENGTH,
         special=True,
-        override_special=_PASSWORD_OVERRIDE_SPECIAL,
+        override_special=override_special,
         min_lower=1,
         min_upper=1,
         min_numeric=1,
@@ -754,7 +760,9 @@ def build_data_stack(
     pg_admin_password = _create_url_safe_password(ctx, "pg-main-admin-pwd")
     pg_api_password = _create_url_safe_password(ctx, "pg-main-api-pwd")
     pg_worker_password = _create_url_safe_password(ctx, "pg-main-worker-pwd")
-    pg_evals_password = _create_url_safe_password(ctx, "pg-main-evals-pwd")
+    pg_evals_password = _create_url_safe_password(
+        ctx, "pg-main-evals-pwd", override_special=_EVALS_PASSWORD_OVERRIDE_SPECIAL
+    )
 
     pg_instance = scaleway.databases.Instance(
         ctx.resource_name("pg-main"),

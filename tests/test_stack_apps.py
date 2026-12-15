@@ -45,6 +45,7 @@ from apps.secrets import (
     validate_secret_payload,
 )
 from apps.workloads import (
+    API_FORWARDED_ALLOW_IPS,
     API_GUNICORN_CMD_ARGS,
     API_TERMINATION_GRACE_PERIOD_SECONDS,
     REDIS_CA_CHECKSUM_ANNOTATION,
@@ -991,6 +992,9 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert api_env["WEB_CONCURRENCY"] == "1"
         assert api_env["GUNICORN_CMD_ARGS"] == API_GUNICORN_CMD_ARGS
         assert api_env["GUNICORN_CMD_ARGS"] == "--graceful-timeout 65 --timeout 70"
+        assert api_env["FORWARDED_ALLOW_IPS"] == API_FORWARDED_ALLOW_IPS
+        assert api_env["FORWARDED_ALLOW_IPS"] == "100.64.0.0/10,127.0.0.1"
+        assert api_env["FORWARDED_ALLOW_IPS"] != "*"
         assert api_env["AUTO_MIGRATE"] == "true"
         assert api_env["API_KEY_ALLOW_V1"] == "false"
         assert api_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
@@ -1046,6 +1050,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert worker_env["YOLO_OFFLINE"] == "true"
         assert worker_env["YOLO_CONFIG_DIR"] == "/tmp/Ultralytics"
         assert "POSTGRES_SSL_MODE" not in worker_env
+        assert "FORWARDED_ALLOW_IPS" not in worker_env
 
         # Services ClusterIP
         services = {

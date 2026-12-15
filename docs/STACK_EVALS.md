@@ -92,11 +92,11 @@ pulumi -C stacks/evals config set --stack shared --secret evals:registry_pull_pa
 | `evals:document_ia_base_url` | No | `"https://scw.staging.api.document-ia.beta.gouv.fr/"` | Strict public `https://` URL (no embedded credentials, no private/local IPs) |
 | `evals:enable_evals` | No | `false` | Strict boolean (`false` disables S3 & Label Studio per `document-ia#311`) |
 | `evals:ingress_enabled` | No | `true` | Strict boolean |
-| `evals:image_version` | No | `"staging-73cd520"` | Explicit OCI tag (`:latest` strictly forbidden) |
+| `evals:image_version` | No | `"staging-e822514"` | Explicit OCI tag (`:latest` strictly forbidden) |
 | `evals:image_digest` | No | *(pinned in `Pulumi.shared.yaml`)* | Optional immutable SHA-256 digest (`^sha256:[0-9a-f]{64}$`); all-zeros placeholder rejected |
 | `evals:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`) |
 | `evals:pg_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden, `verify-ca`/`verify-full` rejected until RDB CA export) |
-| `evals:proconnect_metadata_url` | No | `"https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration"` | Strict public `https://` URL |
+| `evals:proconnect_metadata_url` | No | `"https://auth.agentconnect.gouv.fr/api/v2/.well-known/openid-configuration"` | Strict public `https://` URL |
 | `evals:proconnect_scopes` | No | `"openid email profile"` | Non-empty whitespace-delimited OIDC scopes (`openid` mandatory) |
 | `evals:registry_pull_username` | No | `"nologin"` | Non-empty, no whitespace, no `:` |
 | `evals:proconnect_client_id` | **Yes** | *(required)* | Non-empty secret |
@@ -185,7 +185,7 @@ class EvalsStackOutput(TypedDict):
     data_env: str            # must equal cluster_boundary
     namespace: str           # "docia-evals"
     console_url: str | None  # "https://scw.console.document-ia.beta.gouv.fr" (or None if ingress_enabled=False)
-    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:staging-73cd520@sha256:ed0dbbe..."
+    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:staging-e822514@sha256:4638944..."
     db_name: str             # "document_ia_evals"
     db_user: str             # "docia_<data_env>_evals"
     enable_evals: bool       # False
@@ -201,7 +201,7 @@ class EvalsStackOutput(TypedDict):
    make preview stack=data env=staging
    make up stack=data env=staging
    ```
-2. **Pin `document-ia-evals` OCI image** published by `etalab-ia/document-ia` CD (`staging-<sha>` or `vX.Y.Z`) via `evals:image_version` and `evals:image_digest` in `stacks/evals/Pulumi.shared.yaml`.
+2. **Pin `document-ia-evals` OCI image** published by `etalab-ia/document-ia` CD (`staging-<sha>` or `vX.Y.Z`) via `evals:image_version` and `evals:image_digest` in `stacks/evals/Pulumi.shared.yaml` (list available tags and SHA-256 digests with `make registry-tags app=eval`).
 3. **Configure encrypted secrets** in `stacks/evals/Pulumi.shared.yaml` (see Section 3) and create DNS record `scw.console.document-ia.beta.gouv.fr` -> `staging` cluster Load Balancer IP (`stacks/cluster` `load_balancer_ip`).
 4. **Deploy `stacks/evals`**:
    ```bash
@@ -234,3 +234,6 @@ class EvalsStackOutput(TypedDict):
    pulumi -C stacks/evals config set --stack shared evals:proconnect_metadata_url "<PROCONNECT_PROD_METADATA_URL>"
    ```
 3. Update ProConnect production secrets (`proconnect_client_id`, `proconnect_client_secret`, `document_ia_api_key`), update DNS `console.document-ia.beta.gouv.fr` -> `prod` LB IP, and deploy with `make up stack=evals env=shared`.
+
+### 7.3 Automated CI/CD Deployment (`develop` → `staging`)
+Merges to `develop` automatically deploy `stacks/evals` (`PULUMI_ENV=shared`) via the `deploy-evals` job in `.github/workflows/deploy-staging.yml` (`needs: [deploy-staging]`, `environment: staging`, `runs-on: ubuntu-latest`, executing `scripts/ci_pulumi_deploy.sh evals shared`). See [`docs/CICD_DEPLOYMENT.md`](CICD_DEPLOYMENT.md) for the full CI/CD DAG and Policy D7 hardening.

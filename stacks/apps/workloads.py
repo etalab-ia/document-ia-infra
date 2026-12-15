@@ -28,6 +28,11 @@ REDIS_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/redis-ca-checksum"
 # attend 75s avant SIGKILL.
 API_TERMINATION_GRACE_PERIOD_SECONDS = 75
 API_GUNICORN_CMD_ARGS = "--graceful-timeout 65 --timeout 70"
+# CIDR des pods Kapsule (Cilium CGNAT 100.64.0.0/10) + loopback : permet à Gunicorn /
+# UvicornWorker de faire confiance aux headers X-Forwarded-Proto / X-Forwarded-For émis
+# par Traefik (seul pair autorisé en Ingress sur :8000 par netpol-document-ia-api), afin
+# que les redirections FastAPI (307 trailing-slash) conservent le schéma https://.
+API_FORWARDED_ALLOW_IPS = "100.64.0.0/10,127.0.0.1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +150,7 @@ def create_workloads(
         "BASE_URL": effective_base_url,
         "WEB_CONCURRENCY": str(cfg.web_concurrency),
         "GUNICORN_CMD_ARGS": API_GUNICORN_CMD_ARGS,
+        "FORWARDED_ALLOW_IPS": API_FORWARDED_ALLOW_IPS,
         "AUTO_MIGRATE": "true",
         "API_KEY_VERSION": "2",
         "API_KEY_ALLOW_V1": "true" if cfg.api_key_allow_v1 else "false",

@@ -1,8 +1,10 @@
 env ?= dev
 stack ?= test
 version ?=
+app ?=
+limit ?= 20
 
-.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase registry-tags lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -160,6 +162,10 @@ output: ## Affiche les outputs de stacks/$(stack) pour $(env)
 mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
 	@if [ -z "$(version)" ]; then echo "Usage: make mirror-metabase version=v0.65.7" >&2; exit 1; fi
 	@bash scripts/mirror_metabase.sh "$(version)"
+
+registry-tags: ## Liste les tags et digests d'un sous-projet dans le registry (app=api|worker|eval|dbt|remove-ppi|replicate-analytics [limit=20])
+	@if [ -z "$(app)" ]; then echo "Usage: make registry-tags app=<api|worker|eval|dbt|remove-ppi|replicate-analytics> [limit=20]" >&2; exit 1; fi
+	@bash scripts/list_registry_images.sh "$(app)" "$(limit)"
 
 lint: ## Vérifie le linting Python avec Ruff
 	@uv run ruff check lib stacks scripts tests

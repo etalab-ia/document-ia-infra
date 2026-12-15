@@ -225,6 +225,7 @@ def test_deploy_steps_pass_github_token() -> None:
     target_files = [
         WORKFLOWS_DIR / "_reusable-deploy-env.yml",
         WORKFLOWS_DIR / "_reusable-deploy-shared.yml",
+        WORKFLOWS_DIR / "deploy-staging.yml",
         WORKFLOWS_DIR / "deploy-prod.yml",
     ]
     checked_steps = 0
@@ -242,7 +243,7 @@ def test_deploy_steps_pass_github_token() -> None:
                     "GITHUB_TOKEN: ${{ github.token }}"
                 )
                 checked_steps += 1
-    assert checked_steps == 10
+    assert checked_steps == 11
 
 
 # =============================================================================
@@ -299,7 +300,7 @@ def test_reusable_deploy_shared_dag_and_runners() -> None:
 
 
 def test_caller_workflows_wiring_and_anti_toctou() -> None:
-    """Vérifie le câblage staging, sandbox et prod (y compris deploy-dbt) et SEC-01."""
+    """Vérifie le câblage staging (deploy-evals), sandbox et prod (deploy-dbt) et SEC-01."""
     staging = _load_yaml(WORKFLOWS_DIR / "deploy-staging.yml")
     assert _workflow_triggers(staging)["push"]["branches"] == ["develop"]
     staging_job = staging["jobs"]["deploy-staging"]
@@ -308,6 +309,23 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     assert staging_job["with"]["github_environment"] == "staging"
     assert staging_job["with"]["arc_runner"] == "docia-arc-staging"
     assert staging_job["with"]["checkout_ref"] == "${{ github.sha }}"
+
+    deploy_evals = staging["jobs"]["deploy-evals"]
+    assert deploy_evals["name"] == "Deploy evals (shared)"
+    assert deploy_evals["needs"] == ["deploy-staging"]
+    assert deploy_evals["runs-on"] == "ubuntu-latest"
+    assert deploy_evals["timeout-minutes"] == 30
+    assert deploy_evals["environment"] == "staging"
+    assert deploy_evals["permissions"] == {"contents": "read"}
+    assert deploy_evals["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert deploy_evals["steps"][0]["with"]["persist-credentials"] is False
+    assert deploy_evals["steps"][1]["uses"] == "./.github/actions/setup-pulumi-env"
+    assert deploy_evals["steps"][2]["env"]["STACK_NAME"] == "evals"
+    assert deploy_evals["steps"][2]["env"]["PULUMI_ENV"] == "shared"
+    assert (
+        deploy_evals["steps"][2]["run"]
+        == 'bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"'
+    )
 
     sandbox = _load_yaml(WORKFLOWS_DIR / "deploy-sandbox.yml")
     assert _workflow_triggers(sandbox)["release"]["types"] == ["published"]
@@ -600,7 +618,7 @@ def _run_ci_deploy(
 
 def _prepare_isolated_deploy_workspace(
     tmp_path: Path,
-    stacks: tuple[str, ...] = ("network", "postgres_main", "postgres_analytics"),
+    stacks: tuple[str, ...] = ("network", "postgres_main", "postgres_analytics", "evals"),
 ) -> tuple[Path, Path, Path]:
     """Copie scripts + infra.env dans un workspace isolé (sans .env.local) avec stubs bin."""
     ws = tmp_path / "repo"
@@ -629,6 +647,8 @@ def _make_executable(path: Path, content: str) -> None:
         ("network", "invalid_env"),
         ("base", "prod"),
         ("postgres_analytics", "staging"),
+        ("evals", "staging"),
+        ("evals", "prod"),
         ("network", "shared"),
         ("postgres_main", "shared"),
         ("unknown\n::notice::injected", "staging"),
@@ -752,6 +772,7 @@ def test_ci_pulumi_deploy_masks_backend_in_github_actions_and_cleans_up(tmp_path
         ("postgres_main", "staging", "1", ""),
         ("postgres_analytics", "shared", "", "1"),
         ("network", "staging", "", ""),
+        ("evals", "shared", "", ""),
     ],
 )
 def test_ci_pulumi_deploy_sets_direct_connect_env_for_postgres_stacks(
