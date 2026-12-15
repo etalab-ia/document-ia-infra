@@ -19,6 +19,7 @@ class ClusterStackOutput(TypedDict):
     cert_manager_issuer_name: str
     load_balancer_ip: str
     namespaces: dict[str, str]
+    arc_runner_scale_set_name: str | None
 
 
 class ClusterStackSecrets(TypedDict):
