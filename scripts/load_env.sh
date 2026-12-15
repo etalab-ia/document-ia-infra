@@ -336,18 +336,32 @@ CFG
   fi
 
   local secret_json=""
+  local scw_err_file="$runtime_dir/scw-secret-err.log"
+  (
+    umask 077
+    : > "$scw_err_file"
+  )
   if ! secret_json="$(scw secret version access-by-path \
       secret-path="${SCW_VAULT_SECRET_PATH}" \
       secret-name="${SCW_VAULT_SECRET_NAME}" \
       revision=latest_enabled \
       project-id="${SCW_DEFAULT_PROJECT_ID}" \
       region="${SCW_DEFAULT_REGION}" \
-      -o json 2>/dev/null)"; then
+      -o json 2>"$scw_err_file")"; then
+    local scw_err_msg=""
+    if [ -s "$scw_err_file" ]; then
+      scw_err_msg="$(tr '\r\n' '  ' < "$scw_err_file" | tr -s ' ' | head -c 400)"
+    fi
+    rm -f "$scw_err_file"
     echo "⚠️  Secret '${SCW_VAULT_SECRET_PATH}/${SCW_VAULT_SECRET_NAME}' introuvable ou inaccessible dans Scaleway Secret Manager."
+    if [ -n "$scw_err_msg" ]; then
+      echo "   → Détail scw : ${scw_err_msg}" >&2
+    fi
     echo "   → Si c'est la 1ère initialisation du projet, lancez : make bootstrap"
-    echo "   → Sinon vérifiez vos droits IAM (SecretManagerReadOnly) et votre SCW_DEFAULT_PROJECT_ID."
+    echo "   → Sinon vérifiez vos droits IAM (SecretManagerReadOnly + SecretManagerSecretAccess) et votre SCW_DEFAULT_PROJECT_ID."
     return 0
   fi
+  rm -f "$scw_err_file"
 
   local loaded_keys=()
   local key=""
