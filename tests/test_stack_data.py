@@ -402,6 +402,7 @@ def test_build_data_stack_staging_topology_a() -> None:
         await resolve_output(resources["pg_acl"].id)
         await resolve_output(resources["pg_privilege_api"].id)
         await resolve_output(resources["pg_privilege_worker"].id)
+        await resolve_output(resources["pg_privilege_evals"].id)
 
         # 0. INVARIANT DINUM : ZERO ressource scaleway:iam/*
         iam_resources = [r for r in mocks.resources if r.type_token.startswith("scaleway:iam/")]
