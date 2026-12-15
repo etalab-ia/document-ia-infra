@@ -1,0 +1,26 @@
+config:
+  metabase:cluster_env: "prod"
+  metabase:network_env: "prod"
+  metabase:base_env: "shared"
+  metabase:postgres_analytics_env: "shared"
+  metabase:metabase_hostname: "metabase.document-ia.beta.gouv.fr"
+  metabase:ingress_enabled: "true"
+  metabase:public_dashboards_enabled: "true"
+  metabase:metabase_version: "v0.65.7"
+  metabase:metabase_image_digest: "sha256:a01f885103e59a752633b2f043b60db9f82add8735d607e9c4eb6c2372f3e2f0"
+  metabase:oauth2_proxy_version: "v7.15.5"
+  metabase:oauth2_proxy_image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  metabase:proconnect_issuer_url: "https://auth.agentconnect.gouv.fr/api/v2"
+  metabase:proconnect_scopes: "openid email profile"
+  metabase:proconnect_email_domains:
+    - "beta.gouv.fr"
+    - "numerique.gouv.fr"
+  metabase:registry_pull_username: "nologin"
+  # ---------------------------------------------------------------------------
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set --secret`
+  # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_METABASE.md) :
+  #   pulumi -C stacks/metabase config set metabase:proconnect_client_id "<PROCONNECT_CLIENT_ID>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:oauth2_proxy_cookie_secret "<32_BYTES_BASE64URL_SECRET>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>" --stack shared --secret
+  # ---------------------------------------------------------------------------

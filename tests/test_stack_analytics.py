@@ -44,7 +44,6 @@ from postgres_analytics.__main__ import (
     validate_postgres_analytics_config,
 )
 from pulumi_mocks import (
-    DEFAULT_MOCK_REGISTRY_DIGEST,
     DocumentIAMocks,
     get_exported_outputs,
     is_output_secret,
@@ -65,8 +64,6 @@ _SAMPLE_NETWORK_JSON = json.dumps(
         }
     }
 )
-_VALID_DIGEST = DEFAULT_MOCK_REGISTRY_DIGEST
-_PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
 _OTHER_DIGEST = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 _EXPECTED_TABLE_RW = {
     "SELECT",
@@ -478,23 +475,14 @@ def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
 # ===========================================================================
 
 
-def _valid_pg_analytics_cfg(
-    *,
-    metabase_custom_domain: str | None = None,
-    metabase_image_digest: str = _VALID_DIGEST,
-) -> PostgresAnalyticsStackConfig:
-    return PostgresAnalyticsStackConfig(
-        metabase_version="v0.54.5",
-        metabase_image_digest=metabase_image_digest,
-        metabase_memory_limit=2048,
-        metabase_custom_domain=metabase_custom_domain,
-    )
+def _valid_pg_analytics_cfg() -> PostgresAnalyticsStackConfig:
+    return PostgresAnalyticsStackConfig()
 
 
 def test_validate_postgres_analytics_config_nominal() -> None:
     envs = validate_postgres_analytics_config(
         _pg_analytics_ctx(),
-        _valid_pg_analytics_cfg(metabase_custom_domain="metabase.docia.beta.gouv.fr"),
+        _valid_pg_analytics_cfg(),
     )
     assert envs == ("prod", "sandbox", "staging")
 
@@ -511,17 +499,8 @@ def test_validate_postgres_analytics_config_rejects_non_shared(bad_env: str) -> 
 @pytest.mark.parametrize(
     ("overrides", "error_fragment"),
     [
-        ({"metabase_version": "latest"}, "Version Metabase invalide"),
-        ({"metabase_version": "v0.54.5:latest"}, "Version Metabase invalide"),
-        ({"metabase_version": "v0.54.5 extra"}, "Version Metabase invalide"),
-        ({"metabase_image_digest": "sha256:abcd"}, "Digest d'image Metabase invalide"),
-        ({"metabase_image_digest": "md5:" + "0" * 64}, "Digest d'image Metabase invalide"),
-        ({"metabase_memory_limit": 1024}, "metabase_memory_limit invalide"),
-        ({"metabase_memory_limit": True}, "metabase_memory_limit invalide"),
-        ({"metabase_custom_domain": "https://metabase.example.fr"}, "metabase_custom_domain"),
-        ({"metabase_custom_domain": "*.example.fr"}, "metabase_custom_domain"),
-        ({"metabase_custom_domain": "Metabase.Example.fr"}, "metabase_custom_domain"),
-        ({"metabase_custom_domain": "localhost"}, "metabase_custom_domain"),
+        ({"base_env": "INVALID"}, "base_env invalide"),
+        ({"analytics_env": "INVALID"}, "analytics_env invalide"),
         ({"environments": ()}, "environments doit être une séquence non vide"),
         ({"environments": ("prod", "prod")}, "Doublon détecté"),
         ({"environments": ("bad-env",)}, "Nom d'environnement SQL invalide"),
@@ -531,13 +510,7 @@ def test_validate_postgres_analytics_config_rejects_invalid_values(
     overrides: dict[str, Any],
     error_fragment: str,
 ) -> None:
-    base_kwargs: dict[str, Any] = {
-        "metabase_version": "v0.54.5",
-        "metabase_image_digest": _VALID_DIGEST,
-        "metabase_memory_limit": 2048,
-    }
-    base_kwargs.update(overrides)
-    cfg = PostgresAnalyticsStackConfig(**base_kwargs)
+    cfg = PostgresAnalyticsStackConfig(**overrides)
     with pytest.raises(ValueError, match=error_fragment):
         validate_postgres_analytics_config(_pg_analytics_ctx(), cfg)
 
@@ -558,6 +531,9 @@ def test_postgres_analytics_pulumi_yaml_and_shared_config(
             encoding="utf-8"
         )
     )
+    assert "postgres_analytics:metabase_version" not in shared_yaml["config"]
+    assert "postgres_analytics:metabase_image_digest" not in shared_yaml["config"]
+    assert "postgres_analytics:metabase_memory_limit" not in shared_yaml["config"]
     monkeypatch.setenv("PULUMI_CONFIG", json.dumps(shared_yaml["config"]))
 
     mocks = DocumentIAMocks()
@@ -566,10 +542,6 @@ def test_postgres_analytics_pulumi_yaml_and_shared_config(
         cfg = load_postgres_analytics_config(pulumi.Config("postgres_analytics"))
         assert cfg.base_env == "shared"
         assert cfg.analytics_env == "shared"
-        assert cfg.metabase_version
-        assert cfg.metabase_image_digest
-        assert cfg.metabase_memory_limit == 2048
-        assert cfg.metabase_custom_domain is None
         validate_postgres_analytics_config(_pg_analytics_ctx(), cfg)
 
     run_with_pulumi_mocks(mocks, _check, project="postgres_analytics", stack="shared")
@@ -610,7 +582,6 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
             await resolve_output(grant_res.id)
         for defpriv_res in resources["default_privileges"]:
             await resolve_output(defpriv_res.id)
-        await resolve_output(resources["metabase_container"].id)
 
         # 1. Provider PostgreSQL (base rdb, tunnel 127.0.0.1:15432, TLS, superuser=False)
         pg_prov = mocks.find_resource("pg-analytics-provider-documentia-shared")
@@ -775,57 +746,16 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
         assert mb_defprivs[0].inputs["objectType"] == "table"
         assert mb_defprivs[0].inputs["privileges"] == ["SELECT"]
 
-        # 6. Vérification registry & Metabase Serverless Container (attributs non dépréciés + TLS)
-        assert len(mocks.calls_by_token("scaleway:registry/getImage:getImage")) == 1
-        assert len(mocks.calls_by_token("scaleway:registry/getImageTag:getImageTag")) == 1
-
-        ctr = mocks.find_resource("metabase-documentia-shared")
-        assert ctr is not None
-        assert ctr.type_token == "scaleway:containers/container:Container"
-        assert (
-            ctr.inputs["image"]
-            == f"rg.fr-par.scw.cloud/registry-documentia-shared/metabase@{_VALID_DIGEST}"
-        )
-        assert "registryImage" not in ctr.inputs
-        assert ctr.inputs["minScale"] == 1
-        assert ctr.inputs["maxScale"] == 1
-        assert ctr.inputs["port"] == 3000
-        assert ctr.inputs["cpuLimit"] == 1024
-        assert ctr.inputs["memoryLimitBytes"] == 2048 * 1_000_000
-        assert "memoryLimit" not in ctr.inputs
-        assert ctr.inputs["privateNetworkId"] == "fr-par/pn-analytics-documentia-shared-id"
-        assert ctr.inputs["privacy"] == "public"
-        assert ctr.inputs["httpsConnectionsOnly"] is True
-        assert "httpOption" not in ctr.inputs
-        assert "deploy" not in ctr.inputs
-        assert ctr.inputs["timeout"] == 300
-        env_vars = ctr.inputs["environmentVariables"]
-        assert (
-            env_vars["MB_DB_CONNECTION_URI"]
-            == f"jdbc:postgresql://172.16.0.10:5432/{ANALYTICS_DB_NAME}?sslmode=require"
-        )
-        assert "mock-password" not in env_vars["MB_DB_CONNECTION_URI"]
-        for legacy_var in ("MB_DB_TYPE", "MB_DB_HOST", "MB_DB_PORT", "MB_DB_DBNAME"):
-            assert legacy_var not in env_vars
-        assert env_vars["MB_DB_USER"] == "metabase"
-        assert env_vars["MB_ANON_TRACKING_ENABLED"] == "false"
-        assert env_vars["MB_PASSWORD_COMPLEXITY"] == "strong"
-        assert env_vars["MB_PASSWORD_LENGTH"] == "12"
-        raw_secret_vars = ctr.inputs["secretEnvironmentVariables"]
-        secret_vars = raw_secret_vars.get("value", raw_secret_vars)
-        assert set(secret_vars.keys()) == {"MB_DB_PASS", "MB_ENCRYPTION_SECRET_KEY"}
-
-        # 7. Pas de custom domain par défaut
+        # 6. Zéro Scaleway Serverless Container (Metabase migré vers stacks/metabase)
+        assert mocks.resources_by_type("scaleway:containers/namespace:Namespace") == []
+        assert mocks.resources_by_type("scaleway:containers/container:Container") == []
         assert mocks.resources_by_type("scaleway:containers/domain:Domain") == []
-        assert resources["metabase_domain"] is None
-        expected_domain = "metabase-documentia-shared.functions.fnc.fr-par.scw.cloud"
-        assert data_out["metabase_cname_target"] == expected_domain
-        assert data_out["metabase_url"] == f"https://{expected_domain}"
+        assert mocks.calls_by_token("scaleway:registry/getImage:getImage") == []
+        assert mocks.calls_by_token("scaleway:registry/getImageTag:getImageTag") == []
 
-        # 7b. Protection anti-destruction sur les 5 schémas SQL et metabase_encryption_key
+        # 7. Protection anti-destruction sur les 5 schémas SQL
         for schema_name, schema_res in resources["schemas"].items():
             assert getattr(schema_res, "_protect", None) is True, schema_name
-        assert getattr(resources["metabase_encryption_key"], "_protect", None) is True
 
         # 8. Contrats d'outputs & secrets
         assert set(data_out.keys()) == set(PostgresAnalyticsStackOutput.__annotations__)
@@ -846,7 +776,7 @@ def test_build_postgres_analytics_stack_rbac_and_metabase_default_domain(
     run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
-def test_build_postgres_analytics_direct_connect_and_custom_domain(
+def test_build_postgres_analytics_direct_connect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ANALYTICS_DIRECT_CONNECT", "1")
@@ -855,32 +785,19 @@ def test_build_postgres_analytics_direct_connect_and_custom_domain(
     async def _run() -> None:
         resources = build_postgres_analytics_stack(
             _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(metabase_custom_domain="metabase.docia.beta.gouv.fr"),
+            _valid_pg_analytics_cfg(),
             pulumi.Output.from_input(_mock_base_output()),
             pulumi.Output.from_input(_mock_analytics_output()),
             pulumi.Output.secret(_mock_analytics_secrets()),
         )
 
-        data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
+        await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         await resolve_output(resources["pg_provider"].id)
-        await resolve_output(resources["metabase_container"].id)
-        assert resources["metabase_domain"] is not None
-        await resolve_output(resources["metabase_domain"].id)
 
         pg_prov = mocks.find_resource("pg-analytics-provider-documentia-shared")
         assert pg_prov is not None
         assert pg_prov.inputs["host"] == "172.16.0.10"
         assert int(pg_prov.inputs["port"]) == 5432
-
-        domains = mocks.resources_by_type("scaleway:containers/domain:Domain")
-        assert len(domains) == 1
-        assert domains[0].name == "metabase-domain-documentia-shared"
-        assert domains[0].inputs["hostname"] == "metabase.docia.beta.gouv.fr"
-        assert data_out["metabase_url"] == "https://metabase.docia.beta.gouv.fr"
-        assert (
-            data_out["metabase_cname_target"]
-            == "metabase-documentia-shared.functions.fnc.fr-par.scw.cloud"
-        )
 
     run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
@@ -923,115 +840,11 @@ def test_build_postgres_analytics_accepts_protobuf_float_db_port(
 
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         await resolve_output(resources["pg_provider"].id)
-        await resolve_output(resources["metabase_container"].id)
 
         assert data_out["analytics_db_port"] == 5432
         assert type(data_out["analytics_db_port"]) is int
 
-        ctr = mocks.find_resource("metabase-documentia-shared")
-        assert ctr is not None
-        uri = ctr.inputs["environmentVariables"]["MB_DB_CONNECTION_URI"]
-        assert uri == f"jdbc:postgresql://172.16.0.10:5432/{ANALYTICS_DB_NAME}?sslmode=require"
-        assert "5432.0" not in uri
-
     run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
-
-
-def test_build_postgres_analytics_rejects_placeholder_digest() -> None:
-    mocks = DocumentIAMocks()
-
-    def _run() -> None:
-        build_postgres_analytics_stack(
-            _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(metabase_image_digest=_PLACEHOLDER_DIGEST),
-            pulumi.Output.from_input(_mock_base_output()),
-            pulumi.Output.from_input(_mock_analytics_output()),
-            pulumi.Output.secret(_mock_analytics_secrets()),
-        )
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            "Digest Metabase non initialisé.*"
-            "make mirror-metabase version=v0.54.5.*"
-            "docs/STACK_ANALYTICS.md#mirroring-metabase-image"
-        ),
-    ):
-        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
-
-    assert mocks.calls_by_token("scaleway:registry/getImage:getImage") == []
-
-
-def test_build_postgres_analytics_rejects_digest_mismatch() -> None:
-    mocks = DocumentIAMocks()
-
-    def _run() -> None:
-        build_postgres_analytics_stack(
-            _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(metabase_image_digest=_OTHER_DIGEST),
-            pulumi.Output.from_input(_mock_base_output()),
-            pulumi.Output.from_input(_mock_analytics_output()),
-            pulumi.Output.secret(_mock_analytics_secrets()),
-        )
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            "make mirror-metabase version=v0.54.5.*docs/STACK_ANALYTICS.md#mirroring-metabase-image"
-        ),
-    ):
-        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
-
-
-def test_build_postgres_analytics_rejects_non_ready_registry_tag() -> None:
-    mocks = DocumentIAMocks(
-        call_handlers={
-            "scaleway:registry/getImageTag:getImageTag": lambda _args: {
-                "id": "fr-par/tag-v0.54.5-id",
-                "tagId": "fr-par/tag-v0.54.5-id",
-                "imageId": "fr-par/img-metabase-id",
-                "name": "v0.54.5",
-                "digest": _VALID_DIGEST,
-                "status": "deleting",
-            }
-        }
-    )
-
-    def _run() -> None:
-        build_postgres_analytics_stack(
-            _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(),
-            pulumi.Output.from_input(_mock_base_output()),
-            pulumi.Output.from_input(_mock_analytics_output()),
-            pulumi.Output.secret(_mock_analytics_secrets()),
-        )
-
-    with pytest.raises(ValueError, match=r"Tag 'v0\.54\.5' non prêt \(status='deleting'\)"):
-        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
-
-
-def test_build_postgres_analytics_rejects_missing_registry_image() -> None:
-    mocks = DocumentIAMocks(
-        call_handlers={
-            "scaleway:registry/getImage:getImage": lambda _args: {
-                "id": "",
-                "imageId": "",
-                "name": "metabase",
-            }
-        }
-    )
-
-    def _run() -> None:
-        build_postgres_analytics_stack(
-            _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(),
-            pulumi.Output.from_input(_mock_base_output()),
-            pulumi.Output.from_input(_mock_analytics_output()),
-            pulumi.Output.secret(_mock_analytics_secrets()),
-        )
-
-    with pytest.raises(ValueError, match="make mirror-metabase version=v0.54.5"):
-        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
 def test_build_postgres_analytics_rejects_boundary_drift() -> None:
@@ -1052,42 +865,11 @@ def test_build_postgres_analytics_rejects_boundary_drift() -> None:
         run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
 
 
-@pytest.mark.parametrize(
-    "bad_endpoint",
-    [
-        "-evil.scw.cloud/registry-documentia-shared",
-        "rg..fr-par.scw.cloud/registry-documentia-shared",
-        ".rg.fr-par.scw.cloud/ns",
-        "rg.fr-par.scw.cloud/ns/extra",
-        "docker.io/metabase",
-        "evil.example.com/ns",
-    ],
-)
-def test_build_postgres_analytics_rejects_malformed_registry_endpoint(bad_endpoint: str) -> None:
-    mocks = DocumentIAMocks()
-    broken_base = dict(_mock_base_output())
-    broken_base["registry_endpoint"] = bad_endpoint
-
-    def _run() -> None:
-        build_postgres_analytics_stack(
-            _pg_analytics_ctx(),
-            _valid_pg_analytics_cfg(),
-            pulumi.Output.from_input(cast(BaseStackOutput, broken_base)),
-            pulumi.Output.from_input(_mock_analytics_output()),
-            pulumi.Output.secret(_mock_analytics_secrets()),
-        )
-
-    with pytest.raises(ValueError, match="Endpoint de registry Scaleway invalide"):
-        run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
-
-
 def test_postgres_analytics_output_helpers() -> None:
     sample_data: PostgresAnalyticsStackOutput = {
         "analytics_db_private_host": "172.16.0.10",
         "analytics_db_port": 5432,
         "analytics_db_name": ANALYTICS_DB_NAME,
-        "metabase_cname_target": "metabase.functions.fnc.fr-par.scw.cloud",
-        "metabase_url": "https://metabase.functions.fnc.fr-par.scw.cloud",
         "metabase_db_user": "metabase",
         "dbt_db_user": "dbt",
         "dbt_schemas": {"dev": "dbt_dev", "prod": "dbt_prod"},
@@ -1411,9 +1193,9 @@ done
 
     pulumi_lines = pulumi_log.read_text(encoding="utf-8").splitlines()
     assert len(pulumi_lines) == 3
-    assert "stacks/postgres_analytics stack select shared --create" in pulumi_lines[0]
-    assert "postgres_analytics:metabase_version v0.54.5" in pulumi_lines[1]
-    assert f"postgres_analytics:metabase_image_digest {_OTHER_DIGEST}" in pulumi_lines[2]
+    assert "stacks/metabase stack select shared --create" in pulumi_lines[0]
+    assert "metabase:metabase_version v0.54.5" in pulumi_lines[1]
+    assert f"metabase:metabase_image_digest {_OTHER_DIGEST}" in pulumi_lines[2]
 
 
 def test_with_analytics_tunnel_rejects_leading_zero_port(tmp_path: Path) -> None:

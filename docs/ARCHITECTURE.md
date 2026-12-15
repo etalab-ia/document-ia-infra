@@ -202,7 +202,7 @@ flowchart TD
      * `docia_<env>_analytics` (`staging`, `sandbox`, `prod`): RW strictly on `data_<env>` (`search_path=data_<env>`), zero access to `public`, `dbt_*`, or other `data_*` schemas.
      * `dbt`: RW on `dbt_dev` & `dbt_prod` + RO (`SELECT` + `DefaultPrivileges`) on `data_*`, zero access to `public`.
      * `metabase`: RW on `public` + RO (`SELECT` + `DefaultPrivileges` for owner `dbt`) **exclusively on `dbt_prod`** (zero access to `dbt_dev` or `data_*`).
-  3. **Decoupled Metabase Hosting on Scaleway Serverless Containers (Option M1)**: Deploy **Metabase** inside `stacks/postgres_analytics` as a **Scaleway Serverless Container** (`min_scale=1`, `max_scale=1`, `port=3000`, `https_connections_only=True`, 2–8 GiB RAM) attached to `pn-analytics`, pinned by immutable `@sha256:` digest in `registry-documentia-shared`, with an optional managed TLS Let's Encrypt custom domain (`metabase_custom_domain`, falling back to Scaleway's native managed HTTPS `public_endpoint`).
+  3. **Metabase BI Behind `oauth2-proxy` + Traefik `ForwardAuth` (Layer 4D `stacks/metabase`, superseding Serverless Container Option M1)**: Host **Metabase** in its own dedicated singleton Kubernetes stack **`stacks/metabase` (`env=shared`)** in namespace `docia-metabase` on `cluster/prod` (`api-system` pool, isolated from tainted `workers`), behind **Traefik v3 native `ForwardAuth`** + **`oauth2-proxy` (`v7.15.5`, ProConnect OIDC restricted to `beta.gouv.fr` & `numerique.gouv.fr`)**, with a dedicated `Ingress` exposing public dashboards (`/public`, `/api/public`, and strict static `/app/*` asset prefixes) without `ForwardAuth`. See [docs/STACK_METABASE.md](STACK_METABASE.md).
   4. **In-VPC `dbt-core` Transformations (Replacing dbt Cloud)**: Run analytics SQL transformations via **`dbt-core` + `dbt-postgres`** (using the `dbt` role reading all three `data_*` schemas and materializing models exclusively in `dbt_prod`; `dbt_dev` is strictly local over SSH tunnel) as a dedicated singleton Layer 4B Kubernetes `CronJob` stack **`stacks/dbt` (`env=shared`)** (`dbt-transform`, `05:30 UTC` right after `replicate-analytics`, `concurrencyPolicy: Forbid`, `activeDeadlineSeconds: 1800`, isolated `docia-dbt` namespace) rather than external dbt Cloud SaaS. To prevent running against an incomplete replication if `replicate-analytics` overruns 30 minutes, `dbt-transform` executes a startup completion/freshness guard (checking a replication completion watermark/metadata table updated at the end of `replicate-analytics` or running `dbt source freshness`); if freshness fails or is not yet met, the run aborts cleanly and catches up automatically on the next daily run (J+1), with optional future evolution to a single chained sequential Job. *(Note: Kubernetes `CronJob` is chosen over Scaleway Serverless Jobs because Scaleway Serverless Jobs do not yet support Private Network attachments in `pulumiverse-scaleway`, whereas Kapsule pods already have VPC-routed private access to `<analytics_db_ip>/32:5432`.)*
 * **Rationale**:
   * **Zero public database exposure**: Every database in Document IA (all per-env Main RDBs AND the Shared Analytics RDB) is 100 % private on RFC 1918 IPs. Using `enable_ipam=True` on `pg-analytics-documentia-shared` guarantees Scaleway VPC vRouter cross-PN routing (`pn-<env>` $\rightarrow$ `<analytics_db_ip>/32:5432`) and `.internal` DNS registration, while the stateless IPv4 and IPv6 VPC Network ACLs (`default_policy="drop"`) guarantee that **zero cross-environment traffic** is ever allowed between `pn-staging`, `pn-sandbox`, and `pn-prod`.
@@ -284,7 +284,7 @@ flowchart TD
 | `console.sandbox.<domain>` | `A` | `lb_public_ip` (`network/sandbox`) | `lb_public_ip` (`network/non-prod`) | `cert-manager` (HTTP-01) + Traefik |
 | `api.<domain>` | `A` | `lb_public_ip` (`network/prod`) | `lb_public_ip` (`network/prod`) | `cert-manager` (HTTP-01) + Traefik |
 | `console.<domain>` | `A` | `lb_public_ip` (`network/prod`) | `lb_public_ip` (`network/prod`) | `cert-manager` (HTTP-01) + Traefik |
-| `metabase.<domain>` | `CNAME` | `metabase_cname_target` (`postgres_analytics/shared`) | `metabase_cname_target` (`postgres_analytics/shared`) | Scaleway Serverless Containers (native Let's Encrypt) |
+| `metabase.<domain>` | `A` | `lb_public_ip` (`network/prod`) | `lb_public_ip` (`network/prod`) | `cert-manager` (HTTP-01) + Traefik (`stacks/metabase`) |
 
 ### ADR-014: Native Scaleway Backup, GDPR-Aligned Retention & Disaster Recovery Policy
 
@@ -868,11 +868,10 @@ flowchart LR
     MB -->|"Private SQL on pn-analytics (5432)<br/>RW public / RO dbt_prod only"| SCH_PUB & SCH_DBT_PRD
 ```
 
-> [!WARNING]
-> **CTO Decision Required — Metabase OSS Authentication (ProConnect / OIDC) & Public Dashboards**:
-> * **Metabase Open Source (OSS) does NOT support OpenID Connect (ProConnect) natively** (OIDC / SAML / JWT SSO requires a paid Metabase Pro/Enterprise license).
-> * **Proxy trade-off (`oauth2-proxy` + ProConnect)**: Placing an OIDC proxy in front of Metabase OSS to protect `/api/*` while keeping public dashboards (`/public/dashboard/*`, `/api/public/*`) unauthenticated is **not natively supported by Scaleway Serverless Containers** (requires a reverse proxy such as Traefik + `ForwardAuth`) and still forces **double authentication** (ProConnect login + Metabase local email/password, as Metabase OSS does not accept `X-Forwarded-Email` header SSO).
-> * **Pragmatic baseline retained for launch**: Keep Metabase OSS on Scaleway Serverless Container (image mirrored & pinned by SHA-256 digest in the Shared Registry) with **strong native email/password authentication** (`MB_PASSWORD_COMPLEXITY=strong`, `MB_PASSWORD_LENGTH=12+`, `MB_ANON_TRACKING_ENABLED=false`) for internal BI users and native Metabase **Public Sharing links** for public dashboards — **to be reviewed and validated with the CTO**.
+> [!NOTE]
+> **Validated Architecture — Metabase OSS Behind `oauth2-proxy` + Traefik `ForwardAuth` (`stacks/metabase`, Layer 4D)**:
+> * Metabase OSS is deployed on Kapsule `prod` (`docia-metabase` namespace) behind **Traefik v3 native `ForwardAuth`** + **`oauth2-proxy` (`v7.15.5`)** configured on **ProConnect OIDC** (`beta.gouv.fr`, `numerique.gouv.fr`) as a perimeter authentication layer in front of Metabase's native login (`MB_PASSWORD_COMPLEXITY=strong`, `MB_PASSWORD_LENGTH=12`).
+> * Public Metabase dashboards (`/public`, `/api/public`, and strict static frontend asset prefixes) are routed via a separate Traefik `Ingress` without `ForwardAuth` (avoiding `OAUTH2_PROXY_SKIP_AUTH_ROUTES` wildcard regexes and CVE-2025-54576). See [docs/STACK_METABASE.md](STACK_METABASE.md).
 
 ---
 

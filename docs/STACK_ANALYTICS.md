@@ -23,7 +23,7 @@ Layer 1B is intentionally split into **two singleton stacks** (`env="shared"` st
    - Explicitly revokes default `PUBLIC` pseudo-role privileges (`privileges=[]`) on both database `docia_analytics` and schema `public`.
    - Provisions 5 isolated schemas (`data_staging`, `data_sandbox`, `data_prod`, `dbt_dev`, `dbt_prod`, `protect=True`) alongside built-in `public`.
    - Provisions 5 least-privilege login roles (`docia_staging_analytics`, `docia_sandbox_analytics`, `docia_prod_analytics`, `dbt`, `metabase`), PostgreSQL 16 `GrantRole` memberships for `ALTER DEFAULT PRIVILEGES`, and strict explicit `Grant` / `DefaultPrivileges`.
-   - Verifies that the configured Metabase version tag (in `"ready"` status) and immutable `@sha256:` digest exist in `registry-documentia-shared` (`scaleway.registry.get_image_output` + `get_image_tag_output`), then deploys **Metabase BI** as a Scaleway Serverless Container (`image`, `min_scale=1`, `max_scale=1`, `memory_limit_bytes`, attached to `pn-analytics-documentia-shared`, `https_connections_only=True`, `MB_DB_CONNECTION_URI` enforcing `sslmode=require`) with optional custom domain (`scaleway.containers.Domain`).
+   - Exports the `metabase` role credentials (`metabase_db_user`, `metabase_db_password`) consumed downstream by **Layer 4D `stacks/metabase`** (`env=shared`), which hosts Metabase BI on Kapsule behind `oauth2-proxy` + Traefik `ForwardAuth` (ProConnect OIDC). See [docs/STACK_METABASE.md](STACK_METABASE.md).
 
 ```mermaid
 flowchart TD
@@ -78,9 +78,6 @@ flowchart TD
 | `postgres_analytics` | `postgresql.Database` | `pg-analytics-db-documentia-shared` (`docia_analytics`) | `True` |
 | `postgres_analytics` | `postgresql.Schema` (x5) | `pg-schema-<schema>-documentia-shared` | `True` |
 | `postgres_analytics` | `postgresql.Role` (x5) | `pg-role-<role>-documentia-shared` | `False` |
-| `postgres_analytics` | `scaleway.containers.Namespace` | `metabase-ns-documentia-shared` | `False` |
-| `postgres_analytics` | `scaleway.containers.Container` | `metabase-documentia-shared` | `False` |
-| `postgres_analytics` | `scaleway.containers.Domain` (optional) | `metabase-domain-documentia-shared` | `False` |
 
 ---
 

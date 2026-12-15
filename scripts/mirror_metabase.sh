@@ -2,19 +2,19 @@
 # =============================================================================
 # Miroir d'image Metabase (linux/amd64) vers le Container Registry privé Scaleway
 # =============================================================================
-# Usage: scripts/mirror_metabase.sh <version>   (ex. v0.54.5)
+# Usage: scripts/mirror_metabase.sh <version>   (ex. v0.65.7)
 set -euo pipefail
 
 PROJECT_ROOT="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-  echo "Usage: $0 <version> (ex. v0.54.5)" >&2
+  echo "Usage: $0 <version> (ex. v0.65.7)" >&2
   exit 1
 fi
 
 VERSION="$1"
 if ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
-  echo "❌ Format de version Metabase invalide : '${VERSION}' (attendu : ex. v0.54.5, ':latest' interdit)." >&2
+  echo "❌ Format de version Metabase invalide : '${VERSION}' (attendu : ex. v0.65.7, ':latest' interdit)." >&2
   exit 1
 fi
 
@@ -94,13 +94,13 @@ if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 
-echo "--> Sélection/création de la stack postgres_analytics (shared)"
-pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" stack select shared --create
+echo "--> Sélection/création de la stack metabase (shared)"
+pulumi -C "${PROJECT_ROOT}/stacks/metabase" stack select shared --create
 
-echo "--> Mise à jour de stacks/postgres_analytics/Pulumi.shared.yaml (${VERSION} @ ${DIGEST})"
-pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" config set --stack shared \
-  postgres_analytics:metabase_version "$VERSION"
-pulumi -C "${PROJECT_ROOT}/stacks/postgres_analytics" config set --stack shared \
-  postgres_analytics:metabase_image_digest "$DIGEST"
+echo "--> Mise à jour de stacks/metabase/Pulumi.shared.yaml (${VERSION} @ ${DIGEST})"
+pulumi -C "${PROJECT_ROOT}/stacks/metabase" config set --stack shared \
+  metabase:metabase_version "$VERSION"
+pulumi -C "${PROJECT_ROOT}/stacks/metabase" config set --stack shared \
+  metabase:metabase_image_digest "$DIGEST"
 
 echo "✅ Image Metabase ${VERSION} miroirée avec succès : ${REGISTRY_ENDPOINT}/metabase@${DIGEST}"
