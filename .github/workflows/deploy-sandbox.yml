@@ -43,6 +43,7 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/_reusable-deploy-env.yml
+    secrets: inherit
     with:
       pulumi_env: sandbox
       github_environment: sandbox

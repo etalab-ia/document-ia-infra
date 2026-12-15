@@ -43,6 +43,7 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/_reusable-deploy-shared.yml
+    secrets: inherit
     with:
       github_environment: production
       arc_runner: docia-arc-staging
@@ -54,6 +55,7 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/_reusable-deploy-env.yml
+    secrets: inherit
     with:
       pulumi_env: prod
       github_environment: production

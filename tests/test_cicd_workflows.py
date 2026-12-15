@@ -157,8 +157,10 @@ def test_setup_pulumi_env_action_is_non_root_and_sha256_verified() -> None:
 
 
 @pytest.mark.parametrize("workflow_path", CALLER_WORKFLOW_FILES, ids=lambda p: p.name)
-def test_deploy_workflows_concurrency_no_pr_and_no_secrets_inherit(workflow_path: Path) -> None:
-    """cancel-in-progress: false, zéro pull_request et zéro secrets: inherit (SEC-03)."""
+def test_deploy_workflows_concurrency_no_pr_and_scoped_secrets_inherit(
+    workflow_path: Path,
+) -> None:
+    """cancel-in-progress: false, zéro PR et secrets: inherit réservé aux réutilisables locaux."""
     data = _load_yaml(workflow_path)
     concurrency = data.get("concurrency")
     assert isinstance(concurrency, dict)
@@ -170,12 +172,24 @@ def test_deploy_workflows_concurrency_no_pr_and_no_secrets_inherit(workflow_path
     assert "pull_request" not in triggers
     assert "pull_request_target" not in triggers
 
-    raw = workflow_path.read_text(encoding="utf-8")
-    assert "secrets: inherit" not in raw, (
-        f"{workflow_path.name} ne doit pas utiliser secrets: inherit (SEC-03)"
-    )
     for job_id, job in data["jobs"].items():
-        assert "secrets" not in job, f"{workflow_path.name}:{job_id} ne doit pas propager secrets:"
+        assert isinstance(job, dict)
+        uses = job.get("uses")
+        is_local_reusable = (
+            isinstance(uses, str)
+            and uses.startswith("./.github/workflows/_reusable-")
+            and uses.endswith(".yml")
+        )
+        if is_local_reusable:
+            assert job.get("secrets") == "inherit", (
+                f"{workflow_path.name}:{job_id} appelle un workflow réutilisable local "
+                "et doit définir secrets: inherit pour résoudre les Environment secrets"
+            )
+        else:
+            assert "secrets" not in job, (
+                f"{workflow_path.name}:{job_id} ne doit pas propager secrets: "
+                "(réservé exclusivement aux workflows réutilisables locaux)"
+            )
 
 
 @pytest.mark.parametrize("workflow_path", PR_WORKFLOW_FILES, ids=lambda p: p.name)
