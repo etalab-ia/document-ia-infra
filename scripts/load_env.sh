@@ -341,6 +341,8 @@ CFG
     umask 077
     : > "$scw_err_file"
   )
+  # scw v2 exige un UUID valide dans SCW_DEFAULT_ORGANIZATION_ID lorsque SCW_CONFIG_PATH
+  # pointe vers un fichier vide (la variable ayant été nettoyée en section 1 via unset).
   if ! secret_json="$(SCW_DEFAULT_ORGANIZATION_ID="${SCW_DEFAULT_ORGANIZATION_ID:-${SCW_DEFAULT_PROJECT_ID}}" scw secret version access-by-path \
       secret-path="${SCW_VAULT_SECRET_PATH}" \
       secret-name="${SCW_VAULT_SECRET_NAME}" \
@@ -350,7 +352,14 @@ CFG
       -o json 2>"$scw_err_file")"; then
     local scw_err_msg=""
     if [ -s "$scw_err_file" ]; then
-      scw_err_msg="$(tr '\r\n' '  ' < "$scw_err_file" | tr -s ' ' | head -c 400)"
+      scw_err_msg="$(
+        head -c 400 "$scw_err_file" \
+          | tr '\r\n' '  ' \
+          | tr -s ' ' \
+          | sed -E \
+              -e 's/SCW[A-Z0-9]{17}/[REDACTED_SCW_KEY]/g' \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/[REDACTED_UUID]/g'
+      )"
     fi
     rm -f "$scw_err_file"
     echo "⚠️  Secret '${SCW_VAULT_SECRET_PATH}/${SCW_VAULT_SECRET_NAME}' introuvable ou inaccessible dans Scaleway Secret Manager."

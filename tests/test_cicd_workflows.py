@@ -154,6 +154,9 @@ def test_setup_pulumi_env_action_is_non_root_and_sha256_verified() -> None:
     assert "ccae8d0b4701a8e32f0808b72372c5b8a27fd3a87e268b27bed1b3d02ab9cdf7" in raw
     assert "sha256sum -c -" in raw
     assert "uv sync --locked" in raw
+    assert "externals/node24/bin" in raw
+    assert "${HOME}/externals/node24/bin" in raw
+    assert raw.index("externals/node24/bin") < raw.index("externals/node20/bin")
 
 
 @pytest.mark.parametrize("workflow_path", CALLER_WORKFLOW_FILES, ids=lambda p: p.name)
@@ -198,6 +201,31 @@ def test_pr_workflows_never_reference_scw_secrets_or_arc_runners(workflow_path: 
     raw = workflow_path.read_text(encoding="utf-8")
     assert "SCW_" not in raw, f"{workflow_path.name} ne doit jamais référencer SCW_"
     assert "docia-arc-" not in raw, f"{workflow_path.name} ne doit jamais cibler docia-arc-"
+
+
+def test_deploy_steps_pass_github_token() -> None:
+    """Chaque step 'Deploy stack ...' transmet GITHUB_TOKEN pour les plugins Pulumi."""
+    target_files = [
+        WORKFLOWS_DIR / "_reusable-deploy-env.yml",
+        WORKFLOWS_DIR / "_reusable-deploy-shared.yml",
+        WORKFLOWS_DIR / "deploy-prod.yml",
+    ]
+    checked_steps = 0
+    for workflow_path in target_files:
+        data = _load_yaml(workflow_path)
+        for job_id, step in _iter_steps(data):
+            name = step.get("name")
+            if isinstance(name, str) and name.startswith("Deploy stack "):
+                env_cfg = step.get("env")
+                assert isinstance(env_cfg, dict), (
+                    f"{workflow_path.name}:{job_id}:{name} doit définir env:"
+                )
+                assert env_cfg.get("GITHUB_TOKEN") == "${{ github.token }}", (
+                    f"{workflow_path.name}:{job_id}:{name} doit transmettre "
+                    "GITHUB_TOKEN: ${{ github.token }}"
+                )
+                checked_steps += 1
+    assert checked_steps == 10
 
 
 # =============================================================================
@@ -586,6 +614,9 @@ def _make_executable(path: Path, content: str) -> None:
         ("postgres_analytics", "staging"),
         ("network", "shared"),
         ("postgres_main", "shared"),
+        ("unknown\n::notice::injected", "staging"),
+        ("network", "invalid\n::notice::injected"),
+        ("base", "prod\r\n::notice::injected"),
     ],
 )
 def test_ci_pulumi_deploy_rejects_invalid_stack_or_env(stack: str, env_name: str) -> None:
@@ -599,6 +630,7 @@ def test_ci_pulumi_deploy_rejects_invalid_stack_or_env(stack: str, env_name: str
     )
     assert result.returncode != 0
     assert "::error::" in result.stderr
+    assert len(result.stderr.strip().splitlines()) == 1
     assert "secret-sentinel-value" not in result.stdout
     assert "secret-sentinel-value" not in result.stderr
 
@@ -853,5 +885,59 @@ def test_ci_pulumi_deploy_fails_closed_when_passphrase_missing(tmp_path: Path) -
     )
     assert result.returncode != 0
     assert "::error::PULUMI_CONFIG_PASSPHRASE_FILE" in result.stderr
+    assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
+    assert not (fake_xdg / "document-ia-infra-ciuser").exists()
+
+
+def test_load_env_redacts_scw_stderr_and_passes_org_id_fallback(tmp_path: Path) -> None:
+    """Vérifie le fallback SCW_DEFAULT_ORGANIZATION_ID, l'absence de SIGPIPE et la redaction."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(tmp_path)
+    project_id = "11111111-2222-3333-4444-555555555555"
+    leaked_key = "".join(["SCW", "1234567890", "ABCDEFG"])
+    leaked_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    org_id_capture = tmp_path / "org_id_capture.txt"
+
+    _make_executable(
+        bin_dir / "scw",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s" "${{SCW_DEFAULT_ORGANIZATION_ID:-}}" > "{org_id_capture}"\n'
+        "python3 -c '"
+        "import sys; "
+        f'sys.stderr.write("error accessing secret with key {leaked_key} "'
+        f'"and project {leaked_uuid}\n"); '
+        'sys.stderr.write("x" * 120000 + "\n")'
+        "'\n"
+        "exit 1\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        ["network", "staging"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "SCW_ACCESS_KEY": leaked_key,
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": project_id,
+        },
+    )
+    assert result.returncode != 0
+    assert org_id_capture.read_text(encoding="utf-8") == project_id
+    assert "::error::PULUMI_BACKEND_URL" in result.stderr
+    assert "Détail scw :" in result.stderr
+    assert "[REDACTED_SCW_KEY]" in result.stderr
+    assert "[REDACTED_UUID]" in result.stderr
+    assert leaked_key not in result.stderr
+    assert leaked_key not in result.stdout
+    assert leaked_uuid not in result.stderr
+    assert leaked_uuid not in result.stdout
     assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
     assert not (fake_xdg / "document-ia-infra-ciuser").exists()

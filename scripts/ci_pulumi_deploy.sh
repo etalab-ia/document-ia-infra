@@ -23,10 +23,15 @@ fi
 STACK="$1"
 ENV="$2"
 
+safe_stack="${STACK//$'\n'/ }"
+safe_stack="${safe_stack//$'\r'/ }"
+safe_env="${ENV//$'\n'/ }"
+safe_env="${safe_env//$'\r'/ }"
+
 case "${STACK}" in
   base|analytics|observability|postgres_analytics|dbt)
     if [ "${ENV}" != "shared" ]; then
-      echo "::error::La stack '${STACK}' est réservée à l'environnement 'shared' (reçu : '${ENV}')." >&2
+      echo "::error::La stack '${safe_stack}' est réservée à l'environnement 'shared' (reçu : '${safe_env}')." >&2
       exit 1
     fi
     ;;
@@ -35,13 +40,13 @@ case "${STACK}" in
       staging|sandbox|prod)
         ;;
       *)
-        echo "::error::Environnement invalide '${ENV}' pour la stack '${STACK}' (attendu : staging, sandbox ou prod)." >&2
+        echo "::error::Environnement invalide '${safe_env}' pour la stack '${safe_stack}' (attendu : staging, sandbox ou prod)." >&2
         exit 1
         ;;
     esac
     ;;
   *)
-    echo "::error::Stack inconnue '${STACK}'." >&2
+    echo "::error::Stack inconnue '${safe_stack}'." >&2
     exit 1
     ;;
 esac

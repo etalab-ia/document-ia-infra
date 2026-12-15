@@ -14,9 +14,11 @@ This document describes the automated continuous deployment (CD) architecture fo
    - **Only 2 stacks** (`postgres_main` and `postgres_analytics`) require private `TCP/5432` access inside the Scaleway VPC and execute on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) with `MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1` (no SSH bastion required in CI/CD; the SSH bastion remains reserved for local development and break-glass recovery).
 3. **Strict GitHub Actions hardening (Policy D7 & OWASP)**:
    - `permissions: {}` at workflow scope; minimal `contents: read` at job scope.
+   - `secrets: inherit` is strictly restricted to local reusable workflows (`./.github/workflows/_reusable-*.yml`), where GitHub Actions requires it to resolve GitHub Environment secrets declared on called jobs (never used for external workflows).
+   - `GITHUB_TOKEN` (`${{ github.token }}`, scoped to `contents: read`) is passed to `pulumi up` steps to prevent GitHub API rate-limiting when downloading Pulumi resource plugins.
    - Full 40-character commit SHA pinning for all third-party actions and SHA-256 verification for downloaded binaries (`pulumi v3.280.0`, `scw v2.68.0`).
    - `persist-credentials: false` on every `actions/checkout`.
-   - Zero `sudo` in `.github/actions/setup-pulumi-env/action.yml` (full compatibility with hardened non-root ARC pods: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`).
+   - Zero `sudo` in `.github/actions/setup-pulumi-env/action.yml` (full compatibility with hardened non-root ARC pods: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`), with automatic detection of the embedded runner Node.js binary (`${HOME}/externals/node*/bin` / `/home/runner/externals/node*/bin`, preferring `node24` before `node20`) for Pulumi's `pyright` typechecker.
    - Zero `${{ ... }}` expression interpolation inside `run:` blocks (all dynamic values are passed through `env:`).
    - Strict `concurrency` with **`cancel-in-progress: false`** per environment to prevent orphaned Pulumi S3 state locks.
    - Ephemeral runtime directory (`$DOCIA_INFRA_RUNTIME_DIR`) wiped on exit and signals (`EXIT`, `INT`, `TERM`) via `trap`; Pulumi runs with `--non-interactive --suppress-outputs` to prevent secret leakage in CI logs.
@@ -88,7 +90,7 @@ flowchart TD
 
 | File | Responsibility |
 | :--- | :--- |
-| `.github/actions/setup-pulumi-env/action.yml` | Shared non-root composite action (zero `sudo`): sets up Python 3.14, `uv`, SHA-256 verified `pulumi v3.280.0` and `scw v2.68.0` into `${RUNNER_TEMP}/docia-bin`, and runs `uv sync --locked`. |
+| `.github/actions/setup-pulumi-env/action.yml` | Shared non-root composite action (zero `sudo`): sets up Python 3.14, `uv`, SHA-256 verified `pulumi v3.280.0` and `scw v2.68.0` into `${RUNNER_TEMP}/docia-bin`, detects the embedded runner Node.js binary on ARC pods (for Pulumi's `pyright` typechecker), and runs `uv sync --locked`. |
 | `scripts/verify_release_tag.sh` | Fail-closed tag & branch ancestor verifier (executed directly from `origin/main` or `origin/sandbox` via `git show`): enforces strict SemVer regex, verifies `HEAD == refs/tags/<tag>^{commit}`, and checks `git merge-base --is-ancestor` against `origin/main` or `origin/sandbox`. |
 | `scripts/ci_pulumi_deploy.sh` | Fail-closed Pulumi CI runner: validates stack/environment allowlists, sources `scripts/load_env.sh` (ephemeral S3 profile + Secret Manager vault), enforces non-empty `PULUMI_BACKEND_URL` and `PULUMI_CONFIG_PASSPHRASE_FILE`, enables direct private SQL connect for PostgreSQL stacks, runs `pulumi up --yes --non-interactive --diff --suppress-outputs`, writes a clean summary to `$GITHUB_STEP_SUMMARY`, and removes `$DOCIA_INFRA_RUNTIME_DIR` on `EXIT`/`INT`/`TERM`. |
 | `.github/workflows/_reusable-deploy-env.yml` | Reusable parallelized DAG workflow for per-environment stacks (`staging`, `sandbox`, `prod`). |

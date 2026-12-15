@@ -53,7 +53,7 @@ runs:
         export SCW_CLI_CHECK_VERSION="false"
 
         if ! command -v node >/dev/null 2>&1; then
-          for node_bin in /home/runner/externals/node20/bin /home/runner/externals/node24/bin /home/runner/externals/node*/bin; do
+          for node_bin in "${HOME}/externals/node24/bin" "${HOME}/externals/node20/bin" "${HOME}/externals/node"*/bin /home/runner/externals/node24/bin /home/runner/externals/node20/bin /home/runner/externals/node*/bin; do
             if [ -x "${node_bin}/node" ] && "${node_bin}/node" --version >/dev/null 2>&1; then
               printf '%s\n' "${node_bin}" >> "${GITHUB_PATH}"
               export PATH="${node_bin}:${PATH}"
