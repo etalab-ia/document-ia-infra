@@ -341,7 +341,7 @@ CFG
     umask 077
     : > "$scw_err_file"
   )
-  if ! secret_json="$(scw secret version access-by-path \
+  if ! secret_json="$(SCW_DEFAULT_ORGANIZATION_ID="${SCW_DEFAULT_ORGANIZATION_ID:-${SCW_DEFAULT_PROJECT_ID}}" scw secret version access-by-path \
       secret-path="${SCW_VAULT_SECRET_PATH}" \
       secret-name="${SCW_VAULT_SECRET_NAME}" \
       revision=latest_enabled \
