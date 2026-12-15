@@ -2,7 +2,7 @@ name: document-ia-infra CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ develop, sandbox, main ]
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/sandbox' && github.ref != 'refs/heads/main' }}
 
 jobs:
   uv-lock:

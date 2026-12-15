@@ -203,6 +203,23 @@ def test_pr_workflows_never_reference_scw_secrets_or_arc_runners(workflow_path: 
     assert "docia-arc-" not in raw, f"{workflow_path.name} ne doit jamais cibler docia-arc-"
 
 
+@pytest.mark.parametrize(
+    "workflow_name",
+    ["document-ia-infra-ci.yml", "osv-scanner.yml"],
+)
+def test_ci_workflows_trigger_on_gitflow_branches_and_pr(workflow_name: str) -> None:
+    """CI et OSV-Scanner déclenchent push sur develop/sandbox/main ainsi que pull_request."""
+    data = _load_yaml(WORKFLOWS_DIR / workflow_name)
+    triggers = _workflow_triggers(data)
+    assert "pull_request" in triggers
+    assert triggers["push"]["branches"] == ["develop", "sandbox", "main"]
+    expected_cancel = (
+        "${{ github.ref != 'refs/heads/develop' "
+        "&& github.ref != 'refs/heads/sandbox' && github.ref != 'refs/heads/main' }}"
+    )
+    assert data["concurrency"]["cancel-in-progress"] == expected_cancel
+
+
 def test_deploy_steps_pass_github_token() -> None:
     """Chaque step 'Deploy stack ...' transmet GITHUB_TOKEN pour les plugins Pulumi."""
     target_files = [
