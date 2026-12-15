@@ -10,7 +10,7 @@ This document describes the automated continuous deployment (CD) architecture fo
    - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`, `robin.yml`) on GitHub-hosted `ubuntu-latest` runners.
    - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
 2. **Maximum GitHub-hosted runner usage (`ubuntu-latest`), minimal private VPC ARC surface**:
-   - **8 out of 10 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
+   - **9 out of 11 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`, `evals`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
    - **Only 2 stacks** (`postgres_main` and `postgres_analytics`) require private `TCP/5432` access inside the Scaleway VPC and execute on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) with `MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1` (no SSH bastion required in CI/CD; the SSH bastion remains reserved for local development and break-glass recovery).
 3. **Strict GitHub Actions hardening (Policy D7 & OWASP)**:
    - `permissions: {}` at workflow scope; minimal `contents: read` at job scope.
@@ -30,7 +30,7 @@ This document describes the automated continuous deployment (CD) architecture fo
 | Target | Git Trigger | Tag Regex & Ancestor Guard (`scripts/verify_release_tag.sh`) | GitHub Environment | Stacks Deployed (DAG) | Private VPC ARC Runner |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Pull Request** | `pull_request` → `develop` | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`, `robin`) | None (`ubuntu-latest` only) |
-| **Staging** | `push` → `develop` | Branch `develop` only | `staging` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=staging`) | `docia-arc-staging` (`postgres_main`) |
+| **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `network/staging`) | `docia-arc-staging` (`postgres_main`) |
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
 | **Shared + Prod + dbt** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` (`shared`)**: `dbt` (depends on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |
 
@@ -47,6 +47,7 @@ flowchart TD
     end
 
     DEV --> STG_DAG
+    STG_DAG --> EVALS["deploy-evals: evals (shared, ubuntu-latest)"]
     SBX --> VER_SBX["verify_release_tag.sh sandbox<br/>Regex + is-ancestor origin/sandbox"] --> SBX_DAG
     PRD --> VER_PRD["verify_release_tag.sh prod<br/>Regex + is-ancestor origin/main"] --> SHARED_DAG
 
@@ -95,7 +96,7 @@ flowchart TD
 | `scripts/ci_pulumi_deploy.sh` | Fail-closed Pulumi CI runner: validates stack/environment allowlists, sources `scripts/load_env.sh` (ephemeral S3 profile + Secret Manager vault), enforces non-empty `PULUMI_BACKEND_URL` and `PULUMI_CONFIG_PASSPHRASE_FILE`, enables direct private SQL connect for PostgreSQL stacks, runs `pulumi up --yes --non-interactive --diff --suppress-outputs`, writes a clean summary to `$GITHUB_STEP_SUMMARY`, and removes `$DOCIA_INFRA_RUNTIME_DIR` on `EXIT`/`INT`/`TERM`. |
 | `.github/workflows/_reusable-deploy-env.yml` | Reusable parallelized DAG workflow for per-environment stacks (`staging`, `sandbox`, `prod`). |
 | `.github/workflows/_reusable-deploy-shared.yml` | Reusable parallelized DAG workflow for `shared` pre-production singleton stacks (`base`, `analytics`, `observability`, `postgres_analytics`). |
-| `.github/workflows/deploy-staging.yml` | Staging deployment triggered on `push` to `develop`. |
+| `.github/workflows/deploy-staging.yml` | Staging (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `evals` (`shared`) deployment triggered on `push` to `develop`. |
 | `.github/workflows/deploy-sandbox.yml` | Sandbox deployment triggered on `release` (`published`) with `-sandbox` tag verification. |
 | `.github/workflows/deploy-prod.yml` | Shared (`base`, `analytics`, `observability`, `postgres_analytics`) → Production (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `dbt` (`shared`) deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
 

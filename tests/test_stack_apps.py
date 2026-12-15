@@ -45,6 +45,7 @@ from apps.secrets import (
     validate_secret_payload,
 )
 from apps.workloads import (
+    API_FORWARDED_ALLOW_IPS,
     API_GUNICORN_CMD_ARGS,
     API_TERMINATION_GRACE_PERIOD_SECONDS,
     REDIS_CA_CHECKSUM_ANNOTATION,
@@ -171,6 +172,8 @@ def _mock_data_output(env: str = "staging", **overrides: Any) -> DataStackOutput
         "pg_main_db_name": "document_ia",
         "pg_main_api_user": f"docia_{env}_api",
         "pg_main_worker_user": f"docia_{env}_worker",
+        "pg_main_evals_db_name": "document_ia_evals",
+        "pg_main_evals_user": f"docia_{env}_evals",
         "redis_cluster_id": f"fr-par-1/redis-documentia-{env}-id",
         "redis_private_host": "172.16.4.20",
         "redis_port": 6379,
@@ -192,6 +195,9 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "s3_secret_key": "33333333-4444-4555-8666-777777777777",
         "pg_main_api_password": _synthetic_special_pwd(("pg-api-", "p@ss:", env, "/#1")),
         "pg_main_worker_password": _synthetic_special_pwd(("pg-worker-", "p@ss:", env, "/#2")),
+        "pg_main_evals_password": _synthetic_special_pwd(
+            ("pg-evals-", env, chr(64), chr(58), chr(47), chr(35), "4")
+        ),
         "redis_username": f"docia_{env}_redis",
         "redis_password": _synthetic_special_pwd(("redis-", "p@ss:", env, "/#3")),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
@@ -972,6 +978,10 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         # Vérifications spécifiques document-ia-api
         api_dep = deployments["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
+        assert api_dep["spec"]["strategy"] == {
+            "type": "RollingUpdate",
+            "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+        }
         api_pod = api_dep["spec"]["template"]["spec"]
         assert api_pod["terminationGracePeriodSeconds"] == API_TERMINATION_GRACE_PERIOD_SECONDS
         assert api_pod["terminationGracePeriodSeconds"] == 75
@@ -986,6 +996,9 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert api_env["WEB_CONCURRENCY"] == "1"
         assert api_env["GUNICORN_CMD_ARGS"] == API_GUNICORN_CMD_ARGS
         assert api_env["GUNICORN_CMD_ARGS"] == "--graceful-timeout 65 --timeout 70"
+        assert api_env["FORWARDED_ALLOW_IPS"] == API_FORWARDED_ALLOW_IPS
+        assert api_env["FORWARDED_ALLOW_IPS"] == "100.64.0.0/10,127.0.0.1"
+        assert api_env["FORWARDED_ALLOW_IPS"] != "*"
         assert api_env["AUTO_MIGRATE"] == "true"
         assert api_env["API_KEY_ALLOW_V1"] == "false"
         assert api_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
@@ -1041,6 +1054,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert worker_env["YOLO_OFFLINE"] == "true"
         assert worker_env["YOLO_CONFIG_DIR"] == "/tmp/Ultralytics"
         assert "POSTGRES_SSL_MODE" not in worker_env
+        assert "FORWARDED_ALLOW_IPS" not in worker_env
 
         # Services ClusterIP
         services = {
@@ -1390,6 +1404,10 @@ def test_build_apps_stack_prod_sizing_and_apex_hostname() -> None:
         }
         api_dep = deps["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
+        assert api_dep["spec"]["strategy"] == {
+            "type": "RollingUpdate",
+            "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+        }
         api_env = _env_list_to_dict(api_dep["spec"]["template"]["spec"]["containers"][0]["env"])
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "300"
         assert api_env["RATE_LIMIT_REQUESTS_PER_DAY"] == "5000"
@@ -1504,6 +1522,27 @@ def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
                 cj.inputs["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
             )
             assert cj_env["APP_ENV"] == "preview"
+
+    run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
+
+
+def test_build_apps_stack_api_replicas_gt_one_keeps_default_rolling_update() -> None:
+    """Avec `api_replicas > 1`, `document-ia-api` conserve `RollingUpdate` par défaut."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config("staging", api_replicas=2)
+
+    async def _check() -> None:
+        resources = _build_default_stack(ctx, cfg)
+        await _await_apps_resources(resources)
+
+        api_dep = next(
+            r.inputs
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+            if r.inputs["metadata"]["name"] == "document-ia-api"
+        )
+        assert api_dep["spec"]["replicas"] == 2
+        assert api_dep["spec"].get("strategy") is None
 
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
 

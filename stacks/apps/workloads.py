@@ -28,6 +28,11 @@ REDIS_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/redis-ca-checksum"
 # attend 75s avant SIGKILL.
 API_TERMINATION_GRACE_PERIOD_SECONDS = 75
 API_GUNICORN_CMD_ARGS = "--graceful-timeout 65 --timeout 70"
+# CIDR des pods Kapsule (Cilium CGNAT 100.64.0.0/10) + loopback : permet à Gunicorn /
+# UvicornWorker de faire confiance aux headers X-Forwarded-Proto / X-Forwarded-For émis
+# par Traefik (seul pair autorisé en Ingress sur :8000 par netpol-document-ia-api), afin
+# que les redirections FastAPI (307 trailing-slash) conservent le schéma https://.
+API_FORWARDED_ALLOW_IPS = "100.64.0.0/10,127.0.0.1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +150,7 @@ def create_workloads(
         "BASE_URL": effective_base_url,
         "WEB_CONCURRENCY": str(cfg.web_concurrency),
         "GUNICORN_CMD_ARGS": API_GUNICORN_CMD_ARGS,
+        "FORWARDED_ALLOW_IPS": API_FORWARDED_ALLOW_IPS,
         "AUTO_MIGRATE": "true",
         "API_KEY_VERSION": "2",
         "API_KEY_ALLOW_V1": "true" if cfg.api_key_allow_v1 else "false",
@@ -183,6 +189,22 @@ def create_workloads(
         ),
         spec=k8s.apps.v1.DeploymentSpecArgs(
             replicas=cfg.api_replicas,
+            # Pour `api_replicas == 1`, `RollingUpdate` (`maxSurge=0, maxUnavailable=1`) évite
+            # à la fois le deadlock `Insufficient memory` sur un pool `api-system` mono-nœud et
+            # toute course concurrente `AUTO_MIGRATE=true` au démarrage (tout en évitant les
+            # erreurs de champ immutable lors des transitions de stratégie Kubernetes), et
+            # conserve la stratégie Kubernetes par défaut si `api_replicas > 1`.
+            strategy=(
+                k8s.apps.v1.DeploymentStrategyArgs(
+                    type="RollingUpdate",
+                    rolling_update=k8s.apps.v1.RollingUpdateDeploymentArgs(
+                        max_surge=0,
+                        max_unavailable=1,
+                    ),
+                )
+                if cfg.api_replicas == 1
+                else None
+            ),
             selector=k8s.meta.v1.LabelSelectorArgs(
                 match_labels={"app.kubernetes.io/name": "document-ia-api"}
             ),

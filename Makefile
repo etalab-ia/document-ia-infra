@@ -1,8 +1,10 @@
 env ?= dev
 stack ?= test
 version ?=
+app ?=
+limit ?= 20
 
-.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase registry-tags lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -100,6 +102,14 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           ├── Namespace dédié docia-dbt, docia-cron-dbt-secret (DBT_PASSWORD + Loki),"
 	@echo "           │   NetworkPolicies Cilium (PG Analytics /32:5432 + Loki :443), CronJob dbt-transform (05:30 UTC)"
 	@echo "           └── Commande : make up stack=dbt env=shared"
+	@echo ""
+	@echo "  Layer 4C (singleton, 0 SSH) : stacks/evals (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env),"
+	@echo "           │               stacks/data (data_env), stacks/cluster (cluster_env)"
+	@echo "           ├── Namespace dédié docia-evals, docia-evals-secret (PG document_ia_evals + ProConnect + Loki),"
+	@echo "           │   NetworkPolicies Cilium (Traefik :8501, PG Main /32:5432, Public :443),"
+	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.2+/1.3 ANSSI (SAMEORIGIN)"
+	@echo "           └── Commande : make up stack=evals env=shared"
 	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
@@ -152,6 +162,10 @@ output: ## Affiche les outputs de stacks/$(stack) pour $(env)
 mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
 	@if [ -z "$(version)" ]; then echo "Usage: make mirror-metabase version=v0.65.7" >&2; exit 1; fi
 	@bash scripts/mirror_metabase.sh "$(version)"
+
+registry-tags: ## Liste les tags et digests d'un sous-projet dans le registry (app=api|worker|eval|dbt|remove-ppi|replicate-analytics [limit=20])
+	@if [ -z "$(app)" ]; then echo "Usage: make registry-tags app=<api|worker|eval|dbt|remove-ppi|replicate-analytics> [limit=20]" >&2; exit 1; fi
+	@bash scripts/list_registry_images.sh "$(app)" "$(limit)"
 
 lint: ## Vérifie le linting Python avec Ruff
 	@uv run ruff check lib stacks scripts tests

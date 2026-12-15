@@ -29,7 +29,7 @@ safe_env="${ENV//$'\n'/ }"
 safe_env="${safe_env//$'\r'/ }"
 
 case "${STACK}" in
-  base|analytics|observability|postgres_analytics|dbt)
+  base|analytics|observability|postgres_analytics|dbt|evals)
     if [ "${ENV}" != "shared" ]; then
       echo "::error::La stack '${safe_stack}' est réservée à l'environnement 'shared' (reçu : '${safe_env}')." >&2
       exit 1

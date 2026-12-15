@@ -22,3 +22,31 @@ jobs:
       github_environment: staging
       arc_runner: docia-arc-staging
       checkout_ref: ${{ github.sha }}
+
+  deploy-evals:
+    name: Deploy evals (shared)
+    needs: [deploy-staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Pulumi Environment
+        uses: ./.github/actions/setup-pulumi-env
+
+      - name: Deploy stack evals
+        env:
+          STACK_NAME: evals
+          PULUMI_ENV: shared
+          SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+          SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+          SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"

@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,7 +21,9 @@ from data import (
     get_data_stack_secrets,
 )
 from data.__main__ import (
+    _EVALS_PASSWORD_OVERRIDE_SPECIAL,
     _PASSWORD_OVERRIDE_SPECIAL,
+    EVALS_DB_NAME,
     MAIN_DB_NAME,
     DataStackConfig,
     _extract_pg_private_port,
@@ -485,13 +488,15 @@ def test_build_data_stack_staging_topology_a() -> None:
         }
         assert all(stmt["Effect"] != "Deny" for stmt in policy_doc["Statement"])
 
-        # 2. Main PostgreSQL 16 (3 RandomPasswords URL-safe sans '#', IPAM, ACL vide, 2 users+priv)
-        for pwd_name in (
-            "pg-main-admin-pwd-documentia-staging",
-            "pg-main-api-pwd-documentia-staging",
-            "pg-main-worker-pwd-documentia-staging",
-            "redis-pwd-documentia-staging",
-        ):
+        # 2. Main PostgreSQL 16 (RandomPasswords URL-safe sans '#', IPAM, ACL vide, users+priv)
+        expected_specials = {
+            "pg-main-admin-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-api-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-worker-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+            "pg-main-evals-pwd-documentia-staging": _EVALS_PASSWORD_OVERRIDE_SPECIAL,
+            "redis-pwd-documentia-staging": _PASSWORD_OVERRIDE_SPECIAL,
+        }
+        for pwd_name, expected_special in expected_specials.items():
             pwd = mocks.find_resource(pwd_name)
             assert pwd is not None
             assert pwd.type_token == "random:index/randomPassword:RandomPassword"
@@ -499,7 +504,7 @@ def test_build_data_stack_staging_topology_a() -> None:
             assert pwd.inputs["special"] is True
             assert "#" not in pwd.inputs["overrideSpecial"]
             assert "^" not in pwd.inputs["overrideSpecial"]
-            assert pwd.inputs["overrideSpecial"] == "-_=+!*()."
+            assert pwd.inputs["overrideSpecial"] == expected_special
             assert pwd.inputs["minLower"] == 1
             assert pwd.inputs["minUpper"] == 1
             assert pwd.inputs["minNumeric"] == 1
@@ -532,21 +537,38 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert pg_db.type_token == "scaleway:databases/database:Database"
         assert pg_db.inputs["name"] == MAIN_DB_NAME
 
+        pg_db_evals = mocks.find_resource("pg-main-db-evals-documentia-staging")
+        assert pg_db_evals is not None
+        assert pg_db_evals.type_token == "scaleway:databases/database:Database"
+        assert pg_db_evals.inputs["name"] == EVALS_DB_NAME
+
         pg_users = {
             r.inputs["name"]: r for r in mocks.resources_by_type("scaleway:databases/user:User")
         }
-        assert set(pg_users) == {"docia_staging_api", "docia_staging_worker"}
-        for user_res in pg_users.values():
-            assert user_res.inputs["isAdmin"] is True
+        assert set(pg_users) == {
+            "docia_staging_api",
+            "docia_staging_worker",
+            "docia_staging_evals",
+        }
+        assert pg_users["docia_staging_api"].inputs["isAdmin"] is True
+        assert pg_users["docia_staging_worker"].inputs["isAdmin"] is True
+        # Moindre privilège strict pour le rôle evals (aucun droit sur document_ia)
+        assert pg_users["docia_staging_evals"].inputs["isAdmin"] is False
 
         pg_privs = {
             r.inputs["userName"]: r
             for r in mocks.resources_by_type("scaleway:databases/privilege:Privilege")
         }
-        assert set(pg_privs) == {"docia_staging_api", "docia_staging_worker"}
-        for priv_res in pg_privs.values():
-            assert priv_res.inputs["databaseName"] == MAIN_DB_NAME
-            assert priv_res.inputs["permission"] == "all"
+        assert set(pg_privs) == {
+            "docia_staging_api",
+            "docia_staging_worker",
+            "docia_staging_evals",
+        }
+        for app_user in ("docia_staging_api", "docia_staging_worker"):
+            assert pg_privs[app_user].inputs["databaseName"] == MAIN_DB_NAME
+            assert pg_privs[app_user].inputs["permission"] == "all"
+        assert pg_privs["docia_staging_evals"].inputs["databaseName"] == EVALS_DB_NAME
+        assert pg_privs["docia_staging_evals"].inputs["permission"] == "all"
 
         # 3. Managed Redis 8.6.6 (100% privé, TLS, noeviction, cluster_size=1)
         redis = mocks.find_resource("redis-documentia-staging")
@@ -563,12 +585,19 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert "acls" not in redis.inputs
 
         # 4. protect=False en staging
-        for res_key in ("s3_bucket", "pg_instance", "pg_database", "redis_cluster"):
+        for res_key in (
+            "s3_bucket",
+            "pg_instance",
+            "pg_database",
+            "pg_database_evals",
+            "pg_user_evals",
+            "redis_cluster",
+        ):
             assert getattr(resources[res_key], "_protect", False) is False, res_key
 
-        # 5. Contrats d'outputs `stack_data` (20 clés non sensibles) & `stack_secrets` (8 clés)
+        # 5. Contrats d'outputs `stack_data` (22 clés non sensibles) & `stack_secrets` (9 clés)
         assert set(data_out.keys()) == set(DataStackOutput.__annotations__)
-        assert len(data_out) == 20
+        assert len(data_out) == 22
         assert data_out["env"] == "staging"
         assert data_out["network_boundary"] == "staging"
         assert data_out["s3_bucket_name"] == "documents-documentia-staging"
@@ -579,6 +608,8 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert data_out["pg_main_db_name"] == MAIN_DB_NAME
         assert data_out["pg_main_api_user"] == "docia_staging_api"
         assert data_out["pg_main_worker_user"] == "docia_staging_worker"
+        assert data_out["pg_main_evals_db_name"] == EVALS_DB_NAME
+        assert data_out["pg_main_evals_user"] == "docia_staging_evals"
         assert data_out["redis_private_host"] == "172.16.4.20"
         assert data_out["redis_port"] == 6379
         assert data_out["redis_tls_enabled"] is True
@@ -589,12 +620,13 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert data_out["analytics_db_user"] == "docia_staging_analytics"
 
         assert set(secrets_out.keys()) == set(DataStackSecrets.__annotations__)
-        assert len(secrets_out) == 8
+        assert len(secrets_out) == 9
         assert secrets_out["s3_iam_application_id"] == _TEST_APP_ID
         assert secrets_out["s3_access_key"] == _TEST_ACCESS_KEY
         assert secrets_out["s3_secret_key"] == _TEST_SECRET_KEY
         assert secrets_out["pg_main_api_password"].startswith("mock-password-")
         assert secrets_out["pg_main_worker_password"].startswith("mock-password-")
+        assert secrets_out["pg_main_evals_password"].startswith("mock-password-")
         assert secrets_out["redis_username"] == "docia_staging_redis"
         assert secrets_out["redis_password"].startswith("mock-password-")
         assert "-----BEGIN CERTIFICATE-----" in secrets_out["redis_ca_cert"]
@@ -649,10 +681,13 @@ def test_build_data_stack_prod_ha_and_protect() -> None:
             "pg_admin_password",
             "pg_api_password",
             "pg_worker_password",
+            "pg_evals_password",
             "pg_instance",
             "pg_database",
+            "pg_database_evals",
             "pg_user_api",
             "pg_user_worker",
+            "pg_user_evals",
             "redis_password",
             "redis_cluster",
         ):
@@ -858,6 +893,8 @@ def test_data_stack_output_and_secrets_helpers() -> None:
         "pg_main_db_name": MAIN_DB_NAME,
         "pg_main_api_user": "docia_staging_api",
         "pg_main_worker_user": "docia_staging_worker",
+        "pg_main_evals_db_name": EVALS_DB_NAME,
+        "pg_main_evals_user": "docia_staging_evals",
         "redis_cluster_id": "fr-par-1/redis-documentia-staging-id",
         "redis_private_host": "172.16.4.20",
         "redis_port": 6379,
@@ -874,6 +911,7 @@ def test_data_stack_output_and_secrets_helpers() -> None:
         "s3_secret_key": _TEST_SECRET_KEY,
         "pg_main_api_password": "mock-api-password",
         "pg_main_worker_password": "mock-worker-password",
+        "pg_main_evals_password": "mock-evals-password",
         "redis_username": "docia_staging_redis",
         "redis_password": "mock-redis-password",
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
@@ -1013,6 +1051,17 @@ def test_password_override_special_matches_scaleway_and_rfc3986() -> None:
     assert special_chars <= scaleway_iso27001_specials
     assert special_chars <= rfc3986_userinfo_safe
     assert special_chars.isdisjoint(set("#^~:@/?%"))
+
+
+def test_evals_password_override_special_matches_scaleway_and_never_percent_encodes() -> None:
+    scaleway_iso27001_specials = set("!@#$%^&*()_+-=[]{}|;:,.<>?")
+
+    evals_special_chars = set(_EVALS_PASSWORD_OVERRIDE_SPECIAL)
+    assert evals_special_chars
+    assert evals_special_chars <= scaleway_iso27001_specials
+    quoted = urllib.parse.quote(_EVALS_PASSWORD_OVERRIDE_SPECIAL, safe="")
+    assert "%" not in quoted
+    assert quoted == _EVALS_PASSWORD_OVERRIDE_SPECIAL
 
 
 @pytest.mark.parametrize(
