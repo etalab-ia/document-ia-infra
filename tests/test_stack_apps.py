@@ -978,6 +978,10 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         # Vérifications spécifiques document-ia-api
         api_dep = deployments["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
+        assert api_dep["spec"]["strategy"] == {
+            "type": "RollingUpdate",
+            "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+        }
         api_pod = api_dep["spec"]["template"]["spec"]
         assert api_pod["terminationGracePeriodSeconds"] == API_TERMINATION_GRACE_PERIOD_SECONDS
         assert api_pod["terminationGracePeriodSeconds"] == 75
@@ -1400,6 +1404,10 @@ def test_build_apps_stack_prod_sizing_and_apex_hostname() -> None:
         }
         api_dep = deps["document-ia-api"]
         assert api_dep["spec"]["replicas"] == 1
+        assert api_dep["spec"]["strategy"] == {
+            "type": "RollingUpdate",
+            "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+        }
         api_env = _env_list_to_dict(api_dep["spec"]["template"]["spec"]["containers"][0]["env"])
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "300"
         assert api_env["RATE_LIMIT_REQUESTS_PER_DAY"] == "5000"
@@ -1514,6 +1522,27 @@ def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
                 cj.inputs["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
             )
             assert cj_env["APP_ENV"] == "preview"
+
+    run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
+
+
+def test_build_apps_stack_api_replicas_gt_one_keeps_default_rolling_update() -> None:
+    """Avec `api_replicas > 1`, `document-ia-api` conserve `RollingUpdate` par défaut."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config("staging", api_replicas=2)
+
+    async def _check() -> None:
+        resources = _build_default_stack(ctx, cfg)
+        await _await_apps_resources(resources)
+
+        api_dep = next(
+            r.inputs
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+            if r.inputs["metadata"]["name"] == "document-ia-api"
+        )
+        assert api_dep["spec"]["replicas"] == 2
+        assert api_dep["spec"].get("strategy") is None
 
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
 

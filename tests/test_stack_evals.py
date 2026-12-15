@@ -794,6 +794,11 @@ def test_build_evals_stack_nominal_resources_hardening_netpols_and_ingress() -> 
             "LOKI_SERVICE_NAME": EVALS_APP_NAME,
         }
 
+        assert container["resources"] == {
+            "requests": {"cpu": "100m", "memory": "256Mi"},
+            "limits": {"cpu": "1000m", "memory": "1Gi"},
+        }
+
         # Probes HTTP /_stcore/health :8501
         for probe_key in ("startupProbe", "readinessProbe", "livenessProbe"):
             assert container[probe_key]["httpGet"] == {

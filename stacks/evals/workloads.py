@@ -187,7 +187,7 @@ def create_evals_workloads(
                             ],
                             env=build_non_secret_env_vars(evals_env_map),
                             resources=k8s.core.v1.ResourceRequirementsArgs(
-                                requests={"cpu": "250m", "memory": "512Mi"},
+                                requests={"cpu": "100m", "memory": "256Mi"},
                                 limits={"cpu": "1000m", "memory": "1Gi"},
                             ),
                             startup_probe=k8s.core.v1.ProbeArgs(

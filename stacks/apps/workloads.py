@@ -189,6 +189,21 @@ def create_workloads(
         ),
         spec=k8s.apps.v1.DeploymentSpecArgs(
             replicas=cfg.api_replicas,
+            # Pour `api_replicas == 1`, `Recreate` évite à la fois le deadlock
+            # `Insufficient memory` sur un pool `api-system` mono-nœud et toute course
+            # concurrente `AUTO_MIGRATE=true` au démarrage, tout en conservant
+            # `RollingUpdate` (stratégie Kubernetes par défaut) si `api_replicas > 1`.
+            strategy=(
+                k8s.apps.v1.DeploymentStrategyArgs(
+                    type="RollingUpdate",
+                    rolling_update=k8s.apps.v1.RollingUpdateDeploymentArgs(
+                        max_surge=0,
+                        max_unavailable=1,
+                    ),
+                )
+                if cfg.api_replicas == 1
+                else None
+            ),
             selector=k8s.meta.v1.LabelSelectorArgs(
                 match_labels={"app.kubernetes.io/name": "document-ia-api"}
             ),
