@@ -222,7 +222,7 @@ Verify certificate issuance and end-to-end health:
 
 ```bash
 # Extract isolated kubeconfig (chmod 600) and export KUBECONFIG in the current shell
-scripts/kubeconfig.sh sandbox
+scripts/kubeconfig.sh sandbox "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 
 # Check pods, Ingress, and Let's Encrypt certificate status
