@@ -46,6 +46,7 @@ jobs:
           SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
           SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
           SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
 
   analytics:
@@ -73,6 +74,7 @@ jobs:
           SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
           SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
           SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
 
   observability:
@@ -100,6 +102,7 @@ jobs:
           SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
           SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
           SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
 
   postgres-analytics:
@@ -127,4 +130,5 @@ jobs:
           SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
           SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
           SCW_DEFAULT_PROJECT_ID: ${{ secrets.SCW_DEFAULT_PROJECT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"
