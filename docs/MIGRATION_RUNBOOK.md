@@ -401,7 +401,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    make preview stack=dbt env=shared
    make up stack=dbt env=shared
 
-   scripts/kubeconfig.sh prod
+   scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
    export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
    kubectl -n docia-prod get pods,ingress,certificate
    kubectl -n docia-dbt get cronjobs
@@ -449,7 +449,7 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 
 1. **Freeze writes on Scaleway** (pause KEDA first so it does not immediately scale workers back up, then scale API to 0 — prevents split-brain before resuming Scalingo):
    ```bash
-   scripts/kubeconfig.sh <env>
+   scripts/kubeconfig.sh <env> "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
    export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 
    # Pause KEDA worker autoscaler at 0 replicas (otherwise KEDA overrides manual kubectl scale)
