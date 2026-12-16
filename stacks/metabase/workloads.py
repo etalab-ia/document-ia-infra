@@ -24,6 +24,7 @@ METABASE_HEALTH_PATH = "/api/health"
 METABASE_TERMINATION_GRACE_PERIOD_SECONDS = 60
 
 OAUTH2_PROXY_APP_NAME = "oauth2-proxy"
+OAUTH2_PROXY_PDB_NAME = "oauth2-proxy-pdb"
 OAUTH2_PROXY_PORT = 4180
 OAUTH2_PROXY_HEALTH_PATH = "/ping"
 OAUTH2_PROXY_TERMINATION_GRACE_PERIOD_SECONDS = 30
@@ -42,12 +43,13 @@ OAUTH2_PROXY_EMPTY_DIRS: tuple[tuple[str, str, str, str | None], ...] = (
 
 @dataclass(frozen=True, slots=True)
 class MetabaseWorkloadsBundle:
-    """Deployments et Services ClusterIP pour `metabase` et `oauth2-proxy`."""
+    """Deployments, Services ClusterIP et PDB pour `metabase` et `oauth2-proxy`."""
 
     metabase_deployment: k8s.apps.v1.Deployment
     metabase_service: k8s.core.v1.Service
     oauth2_proxy_deployment: k8s.apps.v1.Deployment
     oauth2_proxy_service: k8s.core.v1.Service
+    oauth2_proxy_pdb: k8s.policy.v1.PodDisruptionBudget # gitleaks:allow
 
 
 def build_pod_security_context() -> k8s.core.v1.PodSecurityContextArgs:
@@ -116,7 +118,7 @@ def create_metabase_workloads(
     network_policies: MetabaseNetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> MetabaseWorkloadsBundle:
-    """Provisionne les Deployments et Services ClusterIP `metabase` et `oauth2-proxy`."""
+    """Provisionne les Deployments, Services ClusterIP et PDB `metabase` et `oauth2-proxy`."""
     metabase_labels = ctx.k8s_labels(METABASE_APP_NAME)
     oauth2_labels = ctx.k8s_labels(OAUTH2_PROXY_APP_NAME)
 
@@ -150,7 +152,7 @@ def create_metabase_workloads(
         "MB_JETTY_PORT": str(METABASE_PORT),
         "MB_PLUGINS_DIR": "/tmp/metabase-plugins",
         "HOME": "/tmp",
-        "JAVA_OPTS": "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=75.0",
+        "JAVA_OPTS": "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=65.0",
     }
 
     proconnect_host = urlparse(cfg.proconnect_issuer_url).hostname
@@ -181,8 +183,8 @@ def create_metabase_workloads(
         "OAUTH2_PROXY_COOKIE_SECURE": "true",
         "OAUTH2_PROXY_COOKIE_HTTPONLY": "true",
         "OAUTH2_PROXY_COOKIE_SAMESITE": "lax",
-        "OAUTH2_PROXY_COOKIE_EXPIRE": "12h",
-        "OAUTH2_PROXY_COOKIE_REFRESH": "1h",
+        "OAUTH2_PROXY_COOKIE_EXPIRE": "8h",
+        "OAUTH2_PROXY_COOKIE_REFRESH": "0",
         "OAUTH2_PROXY_WHITELIST_DOMAINS": whitelist_domains,
         "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON": "true",
     }
@@ -327,7 +329,7 @@ def create_metabase_workloads(
             labels=oauth2_labels,
         ),
         spec=k8s.apps.v1.DeploymentSpecArgs(
-            replicas=1,
+            replicas=2,
             strategy=k8s.apps.v1.DeploymentStrategyArgs(type="RollingUpdate"),
             selector=k8s.meta.v1.LabelSelectorArgs(
                 match_labels={"app.kubernetes.io/name": OAUTH2_PROXY_APP_NAME}
@@ -428,9 +430,29 @@ def create_metabase_workloads(
         ),
     )
 
+    oauth2_proxy_pdb = k8s.policy.v1.PodDisruptionBudget(
+        ctx.resource_name("pdb", "oauth2-proxy"),
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=OAUTH2_PROXY_PDB_NAME,
+            namespace=namespace,
+            labels=oauth2_labels,
+        ),
+        spec=k8s.policy.v1.PodDisruptionBudgetSpecArgs(
+            min_available=1,
+            selector=k8s.meta.v1.LabelSelectorArgs(
+                match_labels={"app.kubernetes.io/name": OAUTH2_PROXY_APP_NAME}
+            ),
+        ),
+        opts=pulumi.ResourceOptions(
+            provider=k8s_provider,
+            depends_on=[oauth2_proxy_deployment],
+        ),
+    )
+
     return MetabaseWorkloadsBundle(
         metabase_deployment=metabase_deployment,
         metabase_service=metabase_service,
         oauth2_proxy_deployment=oauth2_proxy_deployment,
         oauth2_proxy_service=oauth2_proxy_service,
+        oauth2_proxy_pdb=oauth2_proxy_pdb,
     )

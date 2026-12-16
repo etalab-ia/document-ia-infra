@@ -170,7 +170,12 @@ def build_metabase_stack(
         ctx.resource_name("ns", "metabase"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
             name=cfg.namespace_name,
-            labels=ctx.k8s_labels("namespace-metabase"),
+            labels={
+                **ctx.k8s_labels("namespace-metabase"),
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted",
+            },
         ),
         opts=pulumi.ResourceOptions(provider=k8s_provider),
     )

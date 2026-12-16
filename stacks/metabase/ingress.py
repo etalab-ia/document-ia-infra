@@ -19,6 +19,7 @@ from metabase.workloads import (
 TRAEFIK_API_VERSION = "traefik.io/v1alpha1"
 TLS_OPTION_NAME = "docia-tls-options"
 SECURITY_HEADERS_MIDDLEWARE_NAME = "docia-security-headers"
+STRIP_AUTH_HEADERS_MIDDLEWARE_NAME = "docia-strip-auth-headers"
 OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME = "docia-oauth2-forwardauth"
 
 METABASE_INGRESS_NAME = "docia-metabase-ingress"
@@ -56,6 +57,7 @@ class MetabaseIngressBundle:
 
     tls_option: k8s.apiextensions.CustomResource
     security_headers_middleware: k8s.apiextensions.CustomResource
+    strip_auth_headers_middleware: k8s.apiextensions.CustomResource
     oauth2_forwardauth_middleware: k8s.apiextensions.CustomResource
     protected_ingress: k8s.networking.v1.Ingress
     oauth2_ingress: k8s.networking.v1.Ingress
@@ -157,6 +159,29 @@ def create_metabase_ingress(
         opts=crd_opts,
     )
 
+    # 2b. Défense en profondeur anti-spoofing d'en-têtes d'authentification sur l'Ingress public
+    strip_auth_headers_middleware = k8s.apiextensions.CustomResource(
+        ctx.resource_name("traefik-mw", "strip-auth-headers"),
+        api_version=TRAEFIK_API_VERSION,
+        kind="Middleware",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=STRIP_AUTH_HEADERS_MIDDLEWARE_NAME,
+            namespace=namespace,
+            labels=labels,
+        ),
+        spec={
+            "headers": {
+                "customRequestHeaders": {
+                    "X-Auth-Request-User": "",
+                    "X-Auth-Request-Email": "",
+                    "X-Forwarded-User": "",
+                    "X-Forwarded-Email": "",
+                }
+            }
+        },
+        opts=crd_opts,
+    )
+
     # 3. Middleware ForwardAuth natif Traefik -> oauth2-proxy /
     #    Avec OAUTH2_PROXY_UPSTREAMS=static://202 et OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true :
     #    retourne 202 si la session cookie ProConnect est valide, sinon 302 direct vers ProConnect
@@ -193,9 +218,11 @@ def create_metabase_ingress(
     tls_secret_name = f"docia-{ctx.env}-metabase-tls"
     tls_options_ref = f"{namespace}-{TLS_OPTION_NAME}@kubernetescrd"
     sec_headers_ref = f"{namespace}-{SECURITY_HEADERS_MIDDLEWARE_NAME}@kubernetescrd"
+    strip_auth_headers_ref = f"{namespace}-{STRIP_AUTH_HEADERS_MIDDLEWARE_NAME}@kubernetescrd"
     oauth2_forwardauth_ref = f"{namespace}-{OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME}@kubernetescrd"
 
     protected_middlewares = f"{sec_headers_ref},{oauth2_forwardauth_ref}"
+    public_middlewares = f"{sec_headers_ref},{strip_auth_headers_ref}"
 
     shared_tls = [
         k8s.networking.v1.IngressTLSArgs(
@@ -209,6 +236,7 @@ def create_metabase_ingress(
         oauth2_proxy_service,
         tls_option,
         security_headers_middleware,
+        strip_auth_headers_middleware,
         oauth2_forwardauth_middleware,
     ]
     if network_policies.cert_manager_http01 is not None:
@@ -292,7 +320,7 @@ def create_metabase_ingress(
                     "traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
                     "traefik.ingress.kubernetes.io/router.tls": "true",
                     "traefik.ingress.kubernetes.io/router.tls.options": tls_options_ref,
-                    "traefik.ingress.kubernetes.io/router.middlewares": sec_headers_ref,
+                    "traefik.ingress.kubernetes.io/router.middlewares": public_middlewares,
                 },
             ),
             spec=k8s.networking.v1.IngressSpecArgs(
@@ -314,6 +342,7 @@ def create_metabase_ingress(
     return MetabaseIngressBundle(
         tls_option=tls_option,
         security_headers_middleware=security_headers_middleware,
+        strip_auth_headers_middleware=strip_auth_headers_middleware,
         oauth2_forwardauth_middleware=oauth2_forwardauth_middleware,
         protected_ingress=protected_ingress,
         oauth2_ingress=oauth2_ingress,

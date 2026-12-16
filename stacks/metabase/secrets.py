@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -168,7 +169,7 @@ def build_oauth2_proxy_footer(
     )
     end_session_url = f"{issuer_url.rstrip('/')}/session/end?{end_session_query}"
     sign_out_href = f"/oauth2/sign_out?{urlencode({'rd': end_session_url})}"
-    return f'<a href="{sign_out_href}">Se déconnecter</a>'
+    return f'<a href="{html.escape(sign_out_href, quote=True)}">Se déconnecter</a>'
 
 
 def build_dockerconfigjson(

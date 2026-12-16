@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import os
 import re
@@ -50,6 +51,7 @@ from metabase.ingress import (
     METABASE_PUBLIC_PATHS,
     OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME,
     SECURITY_HEADERS_MIDDLEWARE_NAME,
+    STRIP_AUTH_HEADERS_MIDDLEWARE_NAME,
     TLS_OPTION_NAME,
 )
 from metabase.network_policies import PRIVATE_EGRESS_EXCEPT_CIDRS
@@ -75,6 +77,7 @@ from metabase.workloads import (
     METABASE_PORT,
     OAUTH2_PROXY_APP_NAME,
     OAUTH2_PROXY_HEALTH_PATH,
+    OAUTH2_PROXY_PDB_NAME,
     OAUTH2_PROXY_PORT,
     SECRET_CHECKSUM_ANNOTATION,
     build_non_secret_env_vars,
@@ -555,6 +558,39 @@ def test_build_oauth2_proxy_footer() -> None:
     assert footer_trailing_slash == footer
 
 
+def test_build_oauth2_proxy_footer_escapes_html_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    malicious_client_id = 'cid"><script>alert("xss")</script>&foo=bar'
+    footer = build_oauth2_proxy_footer(
+        issuer_url="https://auth.agentconnect.gouv.fr/api/v2",
+        client_id=malicious_client_id,
+        metabase_hostname="metabase.document-ia.beta.gouv.fr",
+    )
+    assert footer.count('"') == 2
+    assert "<script>" not in footer
+    href_raw = footer.split('href="', 1)[1].split('"', 1)[0]
+    parsed_href = urlparse(html.unescape(href_raw))
+    rd_url = parse_qs(parsed_href.query)["rd"][0]
+    assert parse_qs(urlparse(rd_url).query)["client_id"] == [malicious_client_id]
+
+    # Vérification directe de `html.escape(..., quote=True)` si un caractère HTML brut atteint href
+    monkeypatch.setattr(
+        "metabase.secrets.urlencode",
+        lambda _params: "rd=https://issuer.test/end?a=1&b=\"><'",
+    )
+    escaped_footer = build_oauth2_proxy_footer(
+        issuer_url="https://auth.agentconnect.gouv.fr/api/v2",
+        client_id="cid",
+        metabase_hostname="metabase.document-ia.beta.gouv.fr",
+    )
+    assert (
+        escaped_footer
+        == '<a href="/oauth2/sign_out?rd=https://issuer.test/end?a=1&amp;b=&quot;&gt;&lt;&#x27;">'
+        "Se déconnecter</a>"
+    )
+
+
 # ===========================================================================
 # 4. Déploiement complet `build_metabase_stack` (Option 1B ForwardAuth)
 # ===========================================================================
@@ -585,12 +621,14 @@ def test_build_metabase_stack_full_nominal() -> None:
         await resolve_output(resources["workloads"].metabase_service.id)
         await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
         await resolve_output(resources["workloads"].oauth2_proxy_service.id)
+        await resolve_output(resources["workloads"].oauth2_proxy_pdb.id)
         for pol in resources["network_policies"].all_policies():
             await resolve_output(pol.id)
         ingress_bundle = resources["ingress"]
         assert ingress_bundle is not None
         await resolve_output(ingress_bundle.tls_option.id)
         await resolve_output(ingress_bundle.security_headers_middleware.id)
+        await resolve_output(ingress_bundle.strip_auth_headers_middleware.id)
         await resolve_output(ingress_bundle.oauth2_forwardauth_middleware.id)
         await resolve_output(ingress_bundle.protected_ingress.id)
         await resolve_output(ingress_bundle.oauth2_ingress.id)
@@ -694,7 +732,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert mb_env["HOME"] == "/tmp"
         assert (
             mb_env["JAVA_OPTS"]
-            == "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=75.0"
+            == "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=65.0"
         )
         assert "MB_DB_PASS" not in mb_env
         assert "MB_ENCRYPTION_SECRET_KEY" not in mb_env
@@ -702,7 +740,7 @@ def test_build_metabase_stack_full_nominal() -> None:
 
         # 3b. oauth2-proxy Deployment
         o2p_spec = deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]
-        assert o2p_spec["replicas"] == 1
+        assert o2p_spec["replicas"] == 2
         o2p_pod_meta = o2p_spec["template"]["metadata"]
         assert len(o2p_pod_meta["annotations"][SECRET_CHECKSUM_ANNOTATION]) == 64
         o2p_pod_spec = o2p_spec["template"]["spec"]
@@ -744,8 +782,8 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert o2p_env["OAUTH2_PROXY_COOKIE_SECURE"] == "true"
         assert o2p_env["OAUTH2_PROXY_COOKIE_HTTPONLY"] == "true"
         assert o2p_env["OAUTH2_PROXY_COOKIE_SAMESITE"] == "lax"
-        assert o2p_env["OAUTH2_PROXY_COOKIE_EXPIRE"] == "12h"
-        assert o2p_env["OAUTH2_PROXY_COOKIE_REFRESH"] == "1h"
+        assert o2p_env["OAUTH2_PROXY_COOKIE_EXPIRE"] == "8h"
+        assert o2p_env["OAUTH2_PROXY_COOKIE_REFRESH"] == "0"
         assert (
             o2p_env["OAUTH2_PROXY_WHITELIST_DOMAINS"]
             == "metabase.document-ia.beta.gouv.fr,auth.agentconnect.gouv.fr"
@@ -802,7 +840,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         )
         assert o2p_np["egress"][0]["ports"] == [{"protocol": "TCP", "port": 443}]
 
-        # 6. Traefik v3 Option 1B : TLSOption + 2 Middlewares + 3 Ingresses
+        # 6. Traefik v3 Option 1B : TLSOption + 3 Middlewares + 3 Ingresses
         crds = {
             r.inputs["metadata"]["name"]: r
             for r in mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:TLSOption")
@@ -811,6 +849,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert set(crds.keys()) == {
             TLS_OPTION_NAME,
             SECURITY_HEADERS_MIDDLEWARE_NAME,
+            STRIP_AUTH_HEADERS_MIDDLEWARE_NAME,
             OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME,
         }
         assert crds[TLS_OPTION_NAME].inputs["spec"]["minVersion"] == "VersionTLS12"
@@ -866,9 +905,9 @@ def test_build_metabase_stack_full_nominal() -> None:
         # 6c. Ingress public sans ForwardAuth, sans regex `.*` (immunisé CVE-2025-54576)
         pub_ann = ingresses[METABASE_PUBLIC_INGRESS_NAME].inputs["metadata"]["annotations"]
         assert "cert-manager.io/cluster-issuer" not in pub_ann
-        assert (
-            pub_ann["traefik.ingress.kubernetes.io/router.middlewares"]
-            == "docia-metabase-docia-security-headers@kubernetescrd"
+        assert pub_ann["traefik.ingress.kubernetes.io/router.middlewares"] == (
+            "docia-metabase-docia-security-headers@kubernetescrd,"
+            "docia-metabase-docia-strip-auth-headers@kubernetescrd"
         )
         pub_paths = ingresses[METABASE_PUBLIC_INGRESS_NAME].inputs["spec"]["rules"][0]["http"][
             "paths"
@@ -969,6 +1008,134 @@ def test_build_metabase_stack_normalizes_proconnect_scopes() -> None:
         o2p_ctr = deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]["template"]["spec"]["containers"][0]
         o2p_env = {e["name"]: e["value"] for e in o2p_ctr["env"]}
         assert o2p_env["OAUTH2_PROXY_SCOPE"] == "openid email profile"
+
+    run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
+
+
+def test_strip_auth_headers_middleware_and_public_ingress_attachment() -> None:
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_metabase_stack(
+            _metabase_ctx(),
+            _valid_cfg(public_dashboards_enabled=True),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            postgres_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            postgres_analytics_secrets=pulumi.Output.secret(_mock_pg_analytics_secrets()),
+            cluster_output=pulumi.Output.from_input(_mock_cluster_output()),
+            cluster_secrets=pulumi.Output.secret(_mock_cluster_secrets()),
+        )
+        ingress_bundle = resources["ingress"]
+        assert ingress_bundle is not None
+        assert ingress_bundle.public_ingress is not None
+        await resolve_output(ingress_bundle.strip_auth_headers_middleware.id)
+        await resolve_output(ingress_bundle.protected_ingress.id)
+        await resolve_output(ingress_bundle.oauth2_ingress.id)
+        await resolve_output(ingress_bundle.public_ingress.id)
+
+        middlewares = {
+            r.inputs["metadata"]["name"]: r
+            for r in mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:Middleware")
+        }
+        assert STRIP_AUTH_HEADERS_MIDDLEWARE_NAME in middlewares
+        strip_mw = middlewares[STRIP_AUTH_HEADERS_MIDDLEWARE_NAME]
+        assert strip_mw.inputs["metadata"]["namespace"] == "docia-metabase"
+        assert strip_mw.inputs["spec"] == {
+            "headers": {
+                "customRequestHeaders": {
+                    "X-Auth-Request-User": "",
+                    "X-Auth-Request-Email": "",
+                    "X-Forwarded-User": "",
+                    "X-Forwarded-Email": "",
+                }
+            }
+        }
+
+        ingresses = {
+            r.inputs["metadata"]["name"]: r
+            for r in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress")
+        }
+        pub_mw = ingresses[METABASE_PUBLIC_INGRESS_NAME].inputs["metadata"]["annotations"][
+            "traefik.ingress.kubernetes.io/router.middlewares"
+        ]
+        assert pub_mw == (
+            "docia-metabase-docia-security-headers@kubernetescrd,"
+            "docia-metabase-docia-strip-auth-headers@kubernetescrd"
+        )
+        assert (
+            STRIP_AUTH_HEADERS_MIDDLEWARE_NAME
+            not in ingresses[METABASE_INGRESS_NAME].inputs["metadata"]["annotations"][
+                "traefik.ingress.kubernetes.io/router.middlewares"
+            ]
+        )
+        assert (
+            STRIP_AUTH_HEADERS_MIDDLEWARE_NAME
+            not in ingresses[METABASE_OAUTH2_INGRESS_NAME].inputs["metadata"]["annotations"][
+                "traefik.ingress.kubernetes.io/router.middlewares"
+            ]
+        )
+
+    run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
+
+
+def test_oauth2_proxy_pdb_and_ha_replicas() -> None:
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_metabase_stack(
+            _metabase_ctx(),
+            _valid_cfg(),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            postgres_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            postgres_analytics_secrets=pulumi.Output.secret(_mock_pg_analytics_secrets()),
+            cluster_output=pulumi.Output.from_input(_mock_cluster_output()),
+            cluster_secrets=pulumi.Output.secret(_mock_cluster_secrets()),
+        )
+        await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
+        await resolve_output(resources["workloads"].oauth2_proxy_pdb.id)
+
+        deploys = {
+            r.inputs["metadata"]["name"]: r
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+        }
+        assert deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]["replicas"] == 2
+
+        pdbs = {
+            r.inputs["metadata"]["name"]: r
+            for r in mocks.resources_by_type("kubernetes:policy/v1:PodDisruptionBudget")
+        }
+        assert set(pdbs.keys()) == {OAUTH2_PROXY_PDB_NAME}
+        pdb = pdbs[OAUTH2_PROXY_PDB_NAME]
+        assert pdb.inputs["metadata"]["namespace"] == "docia-metabase"
+        assert pdb.inputs["spec"]["minAvailable"] == 1
+        assert pdb.inputs["spec"]["selector"] == {
+            "matchLabels": {"app.kubernetes.io/name": OAUTH2_PROXY_APP_NAME}
+        }
+
+    run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
+
+
+def test_metabase_namespace_pod_security_admission_restricted_labels() -> None:
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_metabase_stack(
+            _metabase_ctx(),
+            _valid_cfg(),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            postgres_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            postgres_analytics_secrets=pulumi.Output.secret(_mock_pg_analytics_secrets()),
+            cluster_output=pulumi.Output.from_input(_mock_cluster_output()),
+            cluster_secrets=pulumi.Output.secret(_mock_cluster_secrets()),
+        )
+        await resolve_output(resources["namespace"].id)
+
+        ns = mocks.find_resource("ns-metabase-documentia-shared")
+        assert ns is not None
+        labels = ns.inputs["metadata"]["labels"]
+        assert labels["pod-security.kubernetes.io/enforce"] == "restricted"
+        assert labels["pod-security.kubernetes.io/audit"] == "restricted"
+        assert labels["pod-security.kubernetes.io/warn"] == "restricted"
 
     run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
 

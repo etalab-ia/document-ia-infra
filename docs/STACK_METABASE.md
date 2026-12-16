@@ -11,7 +11,7 @@ This document specifies the architecture, singleton design, **Traefik v3 `Forwar
 It replaces the legacy Scaleway Serverless Container previously hosted in `stacks/postgres_analytics` (which is now dedicated strictly to PostgreSQL 16 analytics schemas and RBAC).
 
 ### Why Kubernetes Kapsule + Traefik `ForwardAuth` + `oauth2-proxy`?
-1. **Perimeter ProConnect OIDC Authentication**: Metabase Open Source (OSS) does not support native OIDC/SAML/JWT SSO. Running `oauth2-proxy` (`v7.15.5`, matching the `betagouv/oauth2-deploy-demo` pattern) behind Traefik's native `ForwardAuth` middleware enforces ProConnect authentication (`beta.gouv.fr`, `numerique.gouv.fr`) with **PKCE (`S256`)** and bounded session cookies (`OAUTH2_PROXY_COOKIE_EXPIRE=12h`, `OAUTH2_PROXY_COOKIE_REFRESH=1h`) on the entire Metabase UI and `/api/*` surface before reaching Metabase's native login screen.
+1. **Perimeter ProConnect OIDC Authentication**: Metabase Open Source (OSS) does not support native OIDC/SAML/JWT SSO. Running `oauth2-proxy` (`v7.15.5`, matching the `betagouv/oauth2-deploy-demo` pattern) behind Traefik's native `ForwardAuth` middleware enforces ProConnect authentication (`beta.gouv.fr`, `ext.beta.gouv.fr`, `numerique.gouv.fr`) with **PKCE (`S256`)** and bounded session cookies (`OAUTH2_PROXY_COOKIE_EXPIRE=8h`, `OAUTH2_PROXY_COOKIE_REFRESH=0`, as ProConnect does not issue a `refresh_token` on `openid email profile`) on the entire Metabase UI and `/api/*` surface before reaching Metabase's native login screen.
 2. **Safe Public Dashboards (Immune to CVE-2025-54576)**: Instead of relying on `OAUTH2_PROXY_SKIP_AUTH_ROUTES` wildcard regexes (`.*`), Traefik exposes Metabase's public sharing routes (`/public`, `/api/public`) and strict static frontend asset prefixes (`/app/assets`, `/app/dist`, `/app/locales`, `/app/img`, `/app/fonts`, `/favicon.ico`) through a dedicated `Ingress` without `ForwardAuth`.
 3. **Zero Third-Party Traefik Plugins & No `401` Interception**: Uses Traefik v3's built-in `ForwardAuth` CRD targeting `oauth2-proxy` directly at `/` with `OAUTH2_PROXY_UPSTREAMS=static://202` and `OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true` — zero interpreted Yaegi plugins inside the shared Traefik ingress controller serving `api.*` and `console.*`, and **no `Errors(401)` middleware**, ensuring Metabase's own legitimate `401 Unauthorized` responses (e.g., `GET /api/user/current` during `/setup` or `/auth/login`) are never intercepted and never invalidate the `_oauth2_proxy` session cookie.
 4. **Strict Zero-Egress Isolation for Metabase**: Thanks to Cilium `NetworkPolicy`, the `metabase` pod has **zero Internet egress** (only `<analytics_db_private_host>/32:5432` and `kube-dns`), while `oauth2-proxy` only reaches public HTTPS `:443` (ProConnect) with RFC 1918 / CGNAT / link-local CIDRs explicitly blocked.
@@ -30,12 +30,12 @@ flowchart TB
 
     KPROV["k8s.Provider<br/>(secret kubeconfig from prod Kapsule)"]
 
-    subgraph NS["Dedicated Namespace: docia-metabase"]
+    subgraph NS["Dedicated Namespace: docia-metabase (Pod Security Admission: restricted)"]
         SECS["3 Least-Privilege Secrets<br/>docia-metabase-registry-pull (.dockerconfigjson)<br/>docia-metabase-secret (MB_DB_PASS, MB_ENCRYPTION_SECRET_KEY, MB_SESSION_SECRET_KEY)<br/>docia-oauth2-proxy-secret (ProConnect & cookie secret)"]
         NP["5 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>allow-cert-manager-http01-solver<br/>netpol-metabase (Traefik :3000 / PG Analytics /32:5432)<br/>netpol-oauth2-proxy (Traefik :4180 / Public HTTPS :443)"]
-        MB["Deployment + Service: metabase (:3000)<br/>1 replica (Recreate) · UID 2000 · RO rootfs · /tmp emptyDir<br/>1-2 GiB RAM (-XX:MaxRAMPercentage=75.0) · Probes: /api/health"]
-        O2P["Deployment + Service: oauth2-proxy (:4180)<br/>1 replica · UID 2000 · RO rootfs · static://202<br/>64-128 MiB RAM · Probes: /ping"]
-        ING["Traefik v3 Option 1B<br/>TLSOption (ANSSI) · SecurityHeaders · ForwardAuth (direct /)<br/>Ingress / (protected) · Ingress /oauth2 · Ingress /public/* (optional)"]
+        MB["Deployment + Service: metabase (:3000)<br/>1 replica (Recreate) · UID 2000 · RO rootfs · /tmp emptyDir<br/>1-2 GiB RAM (-XX:MaxRAMPercentage=65.0) · Probes: /api/health"]
+        O2P["Deployment + Service: oauth2-proxy (:4180)<br/>2 replicas + PDB (minAvailable: 1) · UID 2000 · RO rootfs · static://202<br/>64-128 MiB RAM · Probes: /ping"]
+        ING["Traefik v3 Option 1B<br/>TLSOption (ANSSI) · SecurityHeaders · StripAuthHeaders · ForwardAuth (direct /)<br/>Ingress / (protected) · Ingress /oauth2 · Ingress /public/* (optional)"]
     end
 
     OUT[["Export stack_data: MetabaseStackOutput<br/>(env, cluster_boundary, namespace, metabase_url,<br/>metabase_image, oauth2_proxy_image, public_dashboards_enabled)"]]
@@ -74,7 +74,7 @@ sequenceDiagram
             User->>Traefik: GET /oauth2/callback (oauth2 Ingress, no ForwardAuth)
             Traefik->>O2P: Proxy /oauth2/callback
             O2P->>PC: Exchange code -> ID Token & email domain check
-            O2P-->>User: Set-Cookie _oauth2_proxy (HttpOnly, Secure, SameSite=Lax, 12h / refresh 1h) + 302 /
+            O2P-->>User: Set-Cookie _oauth2_proxy (HttpOnly, Secure, SameSite=Lax, 8h / refresh disabled) + 302 /
         else Authenticated user with disallowed email domain
             O2P-->>Traefik: 403 Forbidden
             Traefik-->>User: 403 Forbidden (no redirect loop)
@@ -92,10 +92,15 @@ sequenceDiagram
 |---|---|---|
 | `docia-tls-options` | `TLSOption` | TLS 1.2+/1.3 ANSSI cipher suites + `sniStrict: true` |
 | `docia-security-headers` | `Middleware` | HSTS (1 year, subdomains), `nosniff`, `SAMEORIGIN`, `frame-ancestors 'self'`, strict `Permissions-Policy` & `Referrer-Policy` |
+| `docia-strip-auth-headers` | `Middleware` | Defense-in-depth anti-spoofing `Headers` middleware stripping `X-Auth-Request-User`, `X-Auth-Request-Email`, `X-Forwarded-User`, and `X-Forwarded-Email` (`customRequestHeaders` set to `""`) on `docia-metabase-public-ingress` |
 | `docia-oauth2-forwardauth` | `Middleware` | Calls `http://oauth2-proxy.docia-metabase.svc.cluster.local:4180/` directly with `trustForwardHeader: true` and forwards `X-Auth-Request-User`, `X-Auth-Request-Email`, `Set-Cookie`. With `OAUTH2_PROXY_UPSTREAMS=static://202` and `OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true`, returns `202` on a valid session or `302` directly to ProConnect when unauthenticated — native Metabase `401` responses (e.g., `GET /api/user/current` during `/setup` or `/auth/login`) are never intercepted |
 | `docia-metabase-ingress` | `Ingress` | Path `/` (`Prefix`) → `metabase:3000`. Applies `security-headers,oauth2-forwardauth`. Carries `cert-manager.io/cluster-issuer` managing TLS secret `docia-shared-metabase-tls` |
 | `docia-metabase-oauth2-ingress` | `Ingress` | Path `/oauth2` (`Prefix`) → `oauth2-proxy:4180`. Applies `security-headers` only (no `ForwardAuth`) |
-| `docia-metabase-public-ingress` | `Ingress` *(optional)* | Created when `public_dashboards_enabled=true`. Exact `Prefix` routes `/public`, `/api/public`, `/app/assets`, `/app/dist`, `/app/locales`, `/app/img`, `/app/fonts`, `/favicon.ico` → `metabase:3000` with `security-headers` only |
+| `docia-metabase-public-ingress` | `Ingress` *(optional)* | Created when `public_dashboards_enabled=true`. Exact `Prefix` routes `/public`, `/api/public`, `/app/assets`, `/app/dist`, `/app/locales`, `/app/img`, `/app/fonts`, `/favicon.ico` → `metabase:3000` with `security-headers,strip-auth-headers` |
+
+> [!NOTE]
+> - **Deep-link trade-off (no `Errors(401)` middleware)**: Because Traefik calls `oauth2-proxy` directly at `/` without `Errors(401)` interception, unauthenticated requests to deep links (e.g., `/question/42`) are redirected to `/` after ProConnect sign-in. This trade-off is deliberate to guarantee Metabase's native `401 Unauthorized` responses (e.g., `GET /api/user/current` during `/setup` or `/auth/login`) are never intercepted.
+> - **Manual logout & ProConnect `/session/end` limitation**: Operators can sign out manually via `https://metabase.document-ia.beta.gouv.fr/oauth2/sign_out`. Note that `oauth2-proxy` does not inject a dynamic `id_token_hint` into the static `OAUTH2_PROXY_FOOTER` redirect toward ProConnect's `/api/v2/session/end` endpoint (`<proconnect_issuer_url>/session/end`), so ProConnect SSO single-logout may still require confirming sign-out on ProConnect depending on session state.
 
 ---
 
@@ -176,12 +181,13 @@ Point `metabase.document-ia.beta.gouv.fr` to the production Kapsule Load Balance
 make mirror-oauth2-proxy version=v7.15.5
 
 # 2. Initialize Pulumi secrets (once, see Section 3)
-# 3. Remove legacy Serverless Container from postgres_analytics (if previously deployed)
+# 3. Preview & deploy stacks/metabase first (Layer 4D, zero SSH) and cut over DNS (Section 5.3)
+#    for zero-downtime migration if a legacy Serverless Container previously existed
+make preview stack=metabase env=shared
+make up stack=metabase env=shared
+
+# 4. Once traffic is served by stacks/metabase, remove legacy Serverless Container from postgres_analytics (if previously deployed)
 #    Note: the legacy `metabase-encryption-key` RandomPassword had `protect=True` — unprotect it first:
 #    pulumi -C stacks/postgres_analytics state unprotect --stack shared '<URN_of_metabase-encryption-key>'
 make up stack=postgres_analytics env=shared
-
-# 4. Preview & deploy stacks/metabase (Layer 4D, zero SSH)
-make preview stack=metabase env=shared
-make up stack=metabase env=shared
 ```
