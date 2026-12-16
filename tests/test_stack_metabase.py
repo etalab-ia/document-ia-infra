@@ -326,6 +326,8 @@ def test_validate_metabase_config_rejects_non_shared(bad_env: str) -> None:
         ),
         ({"proconnect_scopes": "email profile"}, "openid"),
         ({"proconnect_scopes": "openid profile"}, "email"),
+        ({"proconnect_scopes": "openid email\nprofile"}, "caractères de contrôle"),
+        ({"proconnect_scopes": "openid\remail"}, "caractères de contrôle"),
         ({"proconnect_email_domains": ()}, "liste non vide"),
         ({"proconnect_email_domains": ("*",)}, "wildcard '\\*' est strictement interdit"),
         ({"proconnect_email_domains": ("*.gouv.fr",)}, "wildcard '\\*' est strictement interdit"),
@@ -415,6 +417,22 @@ def test_misc_validators() -> None:
         "beta.gouv.fr",
         "numerique.gouv.fr",
     )
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://auth.agentconnect.gouv.fr/api/v2 with-space",
+        "https://auth.agentconnect.gouv.fr/api/v2\nX-Injected: 1",
+        "https://auth.agentconnect.gouv.fr/api/v2\r\n",
+        "https://auth.agentconnect.gouv.fr/api/v2\tfoo",
+        "https://auth.agentconnect.gouv.fr/api/v2\x00",
+    ],
+)
+def test_validate_https_url_rejects_whitespace_and_control_chars(bad_url: str) -> None:
+    with pytest.raises(ValueError, match="espaces et caractères de contrôle interdits") as exc_info:
+        validate_https_url(bad_url, "proconnect_issuer_url")
+    assert bad_url not in str(exc_info.value)
 
 
 # ===========================================================================
@@ -589,6 +607,8 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert mb_env["MB_PASSWORD_COMPLEXITY"] == "strong"
         assert mb_env["MB_PASSWORD_LENGTH"] == "12"
         assert mb_env["MB_SITE_URL"] == "https://metabase.document-ia.beta.gouv.fr"
+        assert mb_env["HOME"] == "/tmp"
+        assert mb_env["JAVA_OPTS"] == "-Djava.io.tmpdir=/tmp -Duser.home=/tmp"
         assert "MB_DB_PASS" not in mb_env
         assert "MB_ENCRYPTION_SECRET_KEY" not in mb_env
 
@@ -621,6 +641,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert o2p_env["OAUTH2_PROXY_PROVIDER"] == "oidc"
         assert o2p_env["OAUTH2_PROXY_OIDC_ISSUER_URL"] == "https://auth.agentconnect.gouv.fr/api/v2"
         assert o2p_env["OAUTH2_PROXY_SCOPE"] == "openid email profile"
+        assert o2p_env["OAUTH2_PROXY_CODE_CHALLENGE_METHOD"] == "S256"
         assert o2p_env["OAUTH2_PROXY_PROMPT"] == "login"
         assert o2p_env["OAUTH2_PROXY_EMAIL_DOMAINS"] == "beta.gouv.fr,numerique.gouv.fr"
         assert (
@@ -635,6 +656,8 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert o2p_env["OAUTH2_PROXY_COOKIE_SECURE"] == "true"
         assert o2p_env["OAUTH2_PROXY_COOKIE_HTTPONLY"] == "true"
         assert o2p_env["OAUTH2_PROXY_COOKIE_SAMESITE"] == "lax"
+        assert o2p_env["OAUTH2_PROXY_COOKIE_EXPIRE"] == "12h"
+        assert o2p_env["OAUTH2_PROXY_COOKIE_REFRESH"] == "1h"
         assert o2p_env["OAUTH2_PROXY_WHITELIST_DOMAINS"] == "metabase.document-ia.beta.gouv.fr"
         assert o2p_env["OAUTH2_PROXY_SKIP_PROVIDER_BUTTON"] == "false"
         assert "/oauth2/sign_out" in o2p_env["OAUTH2_PROXY_FOOTER"]
@@ -840,6 +863,31 @@ def test_build_metabase_stack_ingress_disabled() -> None:
         assert resources["network_policies"].cert_manager_http01 is None
         assert data_out["metabase_url"] is None
         assert mocks.resources_by_type("kubernetes:networking.k8s.io/v1:Ingress") == []
+
+    run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
+
+
+def test_build_metabase_stack_normalizes_proconnect_scopes() -> None:
+    mocks = DocumentIAMocks()
+
+    async def _run() -> None:
+        resources = build_metabase_stack(
+            _metabase_ctx(),
+            _valid_cfg(proconnect_scopes="  openid   email   profile  "),
+            base_output=pulumi.Output.from_input(_mock_base_output()),
+            postgres_analytics_output=pulumi.Output.from_input(_mock_pg_analytics_output()),
+            postgres_analytics_secrets=pulumi.Output.secret(_mock_pg_analytics_secrets()),
+            cluster_output=pulumi.Output.from_input(_mock_cluster_output()),
+            cluster_secrets=pulumi.Output.secret(_mock_cluster_secrets()),
+        )
+        await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
+        deploys = {
+            r.inputs["metadata"]["name"]: r
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+        }
+        o2p_ctr = deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]["template"]["spec"]["containers"][0]
+        o2p_env = {e["name"]: e["value"] for e in o2p_ctr["env"]}
+        assert o2p_env["OAUTH2_PROXY_SCOPE"] == "openid email profile"
 
     run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
 

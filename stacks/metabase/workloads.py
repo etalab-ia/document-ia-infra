@@ -148,12 +148,15 @@ def create_metabase_workloads(
         "MB_SITE_URL": f"https://{metabase_hostname}",
         "MB_JETTY_PORT": str(METABASE_PORT),
         "MB_PLUGINS_DIR": "/tmp/metabase-plugins",
+        "HOME": "/tmp",
+        "JAVA_OPTS": "-Djava.io.tmpdir=/tmp -Duser.home=/tmp",
     }
 
     oauth2_proxy_env_map: dict[str, pulumi.Input[str]] = {
         "OAUTH2_PROXY_PROVIDER": "oidc",
         "OAUTH2_PROXY_OIDC_ISSUER_URL": cfg.proconnect_issuer_url,
-        "OAUTH2_PROXY_SCOPE": cfg.proconnect_scopes,
+        "OAUTH2_PROXY_SCOPE": " ".join(cfg.proconnect_scopes.split()),
+        "OAUTH2_PROXY_CODE_CHALLENGE_METHOD": "S256",
         "OAUTH2_PROXY_PROMPT": "login",
         "OAUTH2_PROXY_EMAIL_DOMAINS": ",".join(validated_email_domains),
         "OAUTH2_PROXY_REDIRECT_URL": f"https://{metabase_hostname}/oauth2/callback",
@@ -165,6 +168,8 @@ def create_metabase_workloads(
         "OAUTH2_PROXY_COOKIE_SECURE": "true",
         "OAUTH2_PROXY_COOKIE_HTTPONLY": "true",
         "OAUTH2_PROXY_COOKIE_SAMESITE": "lax",
+        "OAUTH2_PROXY_COOKIE_EXPIRE": "12h",
+        "OAUTH2_PROXY_COOKIE_REFRESH": "1h",
         "OAUTH2_PROXY_WHITELIST_DOMAINS": metabase_hostname,
         "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON": "false",
         "OAUTH2_PROXY_FOOTER": '<a href="/oauth2/sign_out">Se déconnecter</a>',

@@ -11,7 +11,7 @@ This document specifies the architecture, singleton design, **Traefik v3 `Forwar
 It replaces the legacy Scaleway Serverless Container previously hosted in `stacks/postgres_analytics` (which is now dedicated strictly to PostgreSQL 16 analytics schemas and RBAC).
 
 ### Why Kubernetes Kapsule + Traefik `ForwardAuth` + `oauth2-proxy`?
-1. **Perimeter ProConnect OIDC Authentication**: Metabase Open Source (OSS) does not support native OIDC/SAML/JWT SSO. Running `oauth2-proxy` (`v7.15.5`, matching the `betagouv/oauth2-deploy-demo` pattern) behind Traefik's native `ForwardAuth` middleware enforces ProConnect authentication (`beta.gouv.fr`, `numerique.gouv.fr`) on the entire Metabase UI and `/api/*` surface before reaching Metabase's native login screen.
+1. **Perimeter ProConnect OIDC Authentication**: Metabase Open Source (OSS) does not support native OIDC/SAML/JWT SSO. Running `oauth2-proxy` (`v7.15.5`, matching the `betagouv/oauth2-deploy-demo` pattern) behind Traefik's native `ForwardAuth` middleware enforces ProConnect authentication (`beta.gouv.fr`, `numerique.gouv.fr`) with **PKCE (`S256`)** and bounded session cookies (`OAUTH2_PROXY_COOKIE_EXPIRE=12h`, `OAUTH2_PROXY_COOKIE_REFRESH=1h`) on the entire Metabase UI and `/api/*` surface before reaching Metabase's native login screen.
 2. **Safe Public Dashboards (Immune to CVE-2025-54576)**: Instead of relying on `OAUTH2_PROXY_SKIP_AUTH_ROUTES` wildcard regexes (`.*`), Traefik exposes Metabase's public sharing routes (`/public`, `/api/public`) and strict static frontend asset prefixes (`/app/assets`, `/app/dist`, `/app/locales`, `/app/img`, `/app/fonts`, `/favicon.ico`) through a dedicated `Ingress` without `ForwardAuth`.
 3. **Zero Third-Party Traefik Plugins**: Uses Traefik v3's built-in `ForwardAuth` and `Errors` CRDs — zero interpreted Yaegi plugins inside the shared Traefik ingress controller serving `api.*` and `console.*`.
 4. **Strict Zero-Egress Isolation for Metabase**: Thanks to Cilium `NetworkPolicy`, the `metabase` pod has **zero Internet egress** (only `<analytics_db_private_host>/32:5432` and `kube-dns`), while `oauth2-proxy` only reaches public HTTPS `:443` (ProConnect) with RFC 1918 / CGNAT / link-local CIDRs explicitly blocked.
@@ -75,7 +75,7 @@ sequenceDiagram
             User->>Traefik: GET /oauth2/callback (oauth2 Ingress, no ForwardAuth)
             Traefik->>O2P: Proxy /oauth2/callback
             O2P->>PC: Exchange code -> ID Token & email domain check
-            O2P-->>User: Set-Cookie _oauth2_proxy (HttpOnly, Secure, SameSite=Lax) + 302 /
+            O2P-->>User: Set-Cookie _oauth2_proxy (HttpOnly, Secure, SameSite=Lax, 12h / refresh 1h) + 302 /
         else Authenticated user with disallowed email domain
             O2P-->>Traefik: 403 Forbidden (NOT intercepted by 401 Errors middleware)
             Traefik-->>User: 403 Forbidden (no redirect loop)
@@ -167,6 +167,11 @@ Point `metabase.document-ia.beta.gouv.fr` to the production Kapsule Load Balance
 - **Target**: `lb_public_ip` from `make output stack=network env=prod`
 
 ### 5.4. Deployment Sequence
+
+> [!WARNING]
+> **`MB_ENCRYPTION_SECRET_KEY` continuity on existing Metabase databases**: `stacks/metabase` provisions a new `random.RandomPassword` for `MB_ENCRYPTION_SECRET_KEY`.
+> - **Fresh / unused `docia_analytics` database**: no migration needed — Metabase initializes a clean schema with the new key.
+> - **Existing Metabase state in `docia_analytics`**: starting the new Metabase pod with a different encryption key will fail decryption on startup (`CrashLoopBackOff`). Before removing the legacy `metabase-encryption-key` resource from `stacks/postgres_analytics`, either retrieve/migrate the existing key (via `pulumi state`), run Metabase's `rotate-encryption-key` command, or reset the Metabase application tables in `public`.
 
 ```bash
 # 1. Mirror oauth2-proxy image (and metabase if upgrading)

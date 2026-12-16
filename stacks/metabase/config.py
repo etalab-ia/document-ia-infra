@@ -307,6 +307,8 @@ def validate_https_url(value: object, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name} invalide : URL HTTPS non vide requise.")
     cleaned = value.strip()
+    if any(ord(ch) < 32 for ch in value) or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"{field_name} invalide : espaces et caractères de contrôle interdits.")
     parsed = urlparse(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(
@@ -602,6 +604,11 @@ def validate_metabase_config(ctx: InfraContext, cfg: MetabaseStackConfig) -> tup
         raise ValueError(
             f"proconnect_scopes invalide : chaîne non vide requise (reçu : "
             f"{cfg.proconnect_scopes!r})."
+        )
+    if any(ord(ch) < 32 for ch in cfg.proconnect_scopes):
+        raise ValueError(
+            "proconnect_scopes invalide : caractères de contrôle interdits "
+            f"(reçu : {cfg.proconnect_scopes!r})."
         )
     scopes = set(cfg.proconnect_scopes.split())
     if "openid" not in scopes or "email" not in scopes:
