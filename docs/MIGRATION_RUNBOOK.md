@@ -52,7 +52,7 @@ All 3 Scaleway Load Balancer IPv4 addresses are **already statically reserved** 
 | `api.sandbox.documentia.numerique.gouv.fr` | `A` | `51.159.8.24` | `300` | `stacks/network` (`sandbox` / `lb-ip-documentia-sandbox`) | `cert-manager` (HTTP-01) + Traefik |
 | `api.staging.documentia.numerique.gouv.fr` | `A` | `51.159.11.168` | `300` | `stacks/network` (`staging` / `lb-ip-documentia-staging`) | `cert-manager` (HTTP-01) + Traefik |
 | `api.documentia.numerique.gouv.fr` | `A` | `51.158.74.216` | `300` | `stacks/network` (`prod` / `lb-ip-documentia-prod`) | `cert-manager` (HTTP-01) + Traefik |
-| `console.documentia.numerique.gouv.fr` | `A` | `51.159.11.168` *(or `51.158.74.216` if moved to `prod`)* | `300` | `stacks/evals` (`shared`, currently on `staging` cluster) | `cert-manager` (HTTP-01) + Traefik |
+| `console.documentia.numerique.gouv.fr` | `A` | `51.159.11.168` | `300` | `stacks/evals` (`shared`, hosted on `staging` cluster) | `cert-manager` (HTTP-01) + Traefik |
 | `metabase.documentia.numerique.gouv.fr` | `A` | `51.158.74.216` (`lb-ip-documentia-prod`) | `300` | `stacks/metabase` (`shared`, on `prod` cluster) | `cert-manager` (HTTP-01) + Traefik |
 
 ### DNS & CAA Pre-Flight Check
@@ -82,11 +82,13 @@ done
 
 Run all infrastructure commands from the repository root inside `nix develop` (which automatically sources `scripts/load_env.sh` with isolated credentials and tool paths).
 
-1. **Verify container images in the private Shared Registry (`rg.fr-par.scw.cloud/docia-shared`)**:
+1. **Verify container images in the private Shared Registry (`rg.fr-par.scw.cloud/registry-documentia-shared`)**:
    ```bash
    # Confirm target release tags (e.g. v1.1.1 or target SemVer) exist using the supported short aliases
    make registry-tags app=api
    make registry-tags app=worker
+   make registry-tags app=remove-ppi
+   make registry-tags app=replicate-analytics
    make registry-tags app=evals
    make registry-tags app=dbt
 
@@ -153,9 +155,10 @@ done
 ### Step 1.3 — Migrate `sandbox` PostgreSQL Database from Scalingo
 
 > [!IMPORTANT]
-> Perform the database migration **before** deploying `stacks/apps` (`sandbox`) (or with API/Worker scaled to 0) so `AUTO_MIGRATE=true` runs cleanly on the restored schema without concurrent write contention.
+> - Perform the database migration **before** deploying `stacks/apps` (`sandbox`) (or with API/Worker scaled to 0) so `AUTO_MIGRATE=true` runs cleanly on the restored schema without concurrent write contention.
+> - **Selective migration strategy**: We export the full `public` schema structure and all reference/client tables (`alembic_version`, `organization`, `api_key`, `webhook`, etc.) while **excluding `event_store` data** (`--schema=public --exclude-table-data='public.event_store*'`). If recent events on Scalingo must be captured in analytics, trigger a final analytics replication on Scalingo **before** starting the freeze window.
 
-1. **Freeze writes on Scalingo `sandbox`**:
+1. **Freeze writes on Scalingo `sandbox`** (after running a final Scalingo analytics replication if recent events are needed):
    ```bash
    # Scale down Scalingo sandbox API & workers (record previous counts for rollback)
    scalingo --app document-ia-api-sandbox ps
@@ -167,9 +170,11 @@ done
    DUMP_DIR="$(mktemp -d /tmp/docia-mig-sandbox.XXXXXX)"
    chmod 700 "${DUMP_DIR}"
    # Open a Scalingo DB tunnel in another terminal (`scalingo --app document-ia-api-sandbox db-tunnel SCALINGO_POSTGRESQL_URL`)
-   # then dump using custom compressed format without Scalingo-specific roles/ACLs:
+   # then dump the full public schema + reference/client tables, excluding event_store data:
    PGSSLMODE=require pg_dump "$SCALINGO_SANDBOX_PG_TUNNEL_URL" \
      --format=custom \
+     --schema=public \
+     --exclude-table-data='public.event_store*' \
      --no-owner \
      --no-acl \
      --file="${DUMP_DIR}/document_ia_sandbox.dump"
@@ -182,6 +187,8 @@ done
    ```
 4. **Restore into Scaleway `pg-main` (`sandbox`)** in Terminal B (enter the `docia_sandbox_api` password from the clipboard when prompted, then clear the clipboard):
    ```bash
+   # Note: --schema=public in pg_dump avoids non-superuser extension errors on Scaleway Managed RDB.
+   # Omit --clean --if-exists on a freshly provisioned DB (only add them if re-restoring onto an already-populated DB).
    PGSSLMODE=require pg_restore \
      --host=127.0.0.1 \
      --port=15433 \
@@ -189,20 +196,20 @@ done
      --dbname=document_ia \
      --no-owner \
      --no-acl \
-     --clean \
-     --if-exists \
      --exit-on-error \
      "${DUMP_DIR}/document_ia_sandbox.dump"
    ```
-5. **Verify restored schema & row counts**, then securely remove the local dump:
+5. **Verify restored schema & row counts** (run `ANALYZE;` first so `pg_stat_user_tables.n_live_tup` is freshly populated instead of `0`; confirm `event_store` has `0` rows while reference/client tables match Scalingo), then securely remove the local dump:
    ```bash
    PGSSLMODE=require psql "postgresql://docia_sandbox_api@127.0.0.1:15433/document_ia" \
+     -c "ANALYZE;" \
      -c "SELECT version_num FROM alembic_version;" \
      -c "SELECT relname, n_live_tup FROM pg_stat_user_tables ORDER BY relname;"
    rm -rf "${DUMP_DIR}"
    ```
-6. **Close Terminal A (`Ctrl+C`)** and **re-apply `stacks/postgres_main` (`sandbox`)** so `docia_sandbox_worker` receives explicit privileges on every newly restored table and sequence:
+6. **Close Terminal A (`Ctrl+C`)**, then **refresh and re-apply `stacks/postgres_main` (`sandbox`)** so Pulumi detects the newly restored tables/sequences and applies `postgresql.Grant` to `docia_sandbox_worker`:
    ```bash
+   make refresh stack=postgres_main env=sandbox
    make up stack=postgres_main env=sandbox
    ```
 
@@ -235,7 +242,8 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 **`sandbox` Smoke-Test Gate**:
 - [ ] `GET /api/v1/health` returns `200 OK` with a valid Let's Encrypt certificate.
 - [ ] Authenticated API request using an existing migrated API key succeeds (validates PostgreSQL migration + `API_KEY_PEPPER_*` parity).
-- [ ] Document submission triggers Worker processing via Redis Stream and writes anonymized analytics to `pg-analytics` (`data_sandbox`).
+- [ ] Document submission triggers Worker processing via Redis Stream and writes execution events to `pg-main`.
+- [ ] Trigger `replicate-analytics` CronJob on demand (`kubectl -n docia-sandbox create job --from=cronjob/replicate-analytics replicate-analytics-smoke`) and confirm anonymized analytics appear in `pg-analytics` (`data_sandbox`).
 - [ ] Logs and Kubernetes metrics appear in Scaleway Cockpit Grafana dashboards (`env=sandbox`).
 - [ ] Zero `CrashLoopBackOff`, zero `ImagePullBackOff`, zero cert-manager challenge errors.
 
@@ -253,7 +261,8 @@ dig +short A api.staging.documentia.numerique.gouv.fr
 
 # Update Pulumi config for staging
 pulumi -C stacks/apps config set --stack staging apps:base_domain "documentia.numerique.gouv.fr"
-pulumi -C stacks/apps config set --stack staging apps:api_hostname "api.staging.documentia.numerique.gouv.fr"
+# Remove any temporary hostname override so resolve_api_hostname automatically resolves api.staging.<base_domain>
+pulumi -C stacks/apps config rm --stack staging apps:api_hostname
 pulumi -C stacks/apps config set --stack staging apps:base_url "https://api.staging.documentia.numerique.gouv.fr"
 
 # Deploy and verify TLS
@@ -266,11 +275,13 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 ### Step 2.2 — Switch Shared `console` (`stacks/evals`)
 
-1. **Register the new Redirect URI in ProConnect** (`https://console.documentia.numerique.gouv.fr/oauth2callback`) **before** updating the console hostname to prevent OIDC callback errors.
+1. **Register both new ProConnect URIs** **before** updating `console_hostname` to prevent OIDC callback or logout errors:
+   - **Redirect URI**: `https://console.documentia.numerique.gouv.fr/oauth2callback`
+   - **Post-logout Redirect URI**: `https://console.documentia.numerique.gouv.fr/`
 2. *(Optional)* If `evals_users` from the Scalingo console must be preserved, open the SSH tunnel to `pg-main` via `scripts/dbMainConnection.sh <data_env> api` (`dbMainConnection.sh` accepts `api|worker` to establish the tunnel on `127.0.0.1:15433`), then restore the `document_ia_evals` database using the `docia_<data_env>_evals` credentials from `stacks/data` (`pg_main_evals_password`).
 3. **Update `stacks/evals/Pulumi.shared.yaml`** and deploy:
    ```bash
-   # Verify DNS resolves to the host cluster LB IP (51.159.11.168 on staging, or 51.158.74.216 if moved to prod)
+   # Verify DNS resolves to 51.159.11.168 (staging cluster LB IP)
    dig +short A console.documentia.numerique.gouv.fr
 
    pulumi -C stacks/evals config set --stack shared evals:console_hostname "console.documentia.numerique.gouv.fr"
@@ -302,7 +313,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
      make preview stack=cluster env=prod
      make up stack=cluster env=prod
      ```
-   - Ensure both `metabase` and `oauth2-proxy` OCI images are mirrored and pinned by immutable `@sha256:` digest in the private registry (`rg.fr-par.scw.cloud/docia-shared`):
+   - Ensure both `metabase` and `oauth2-proxy` OCI images are mirrored and pinned by immutable `@sha256:` digest in the private registry (`rg.fr-par.scw.cloud/registry-documentia-shared`):
      ```bash
      make mirror-metabase version=v0.65.7
      make mirror-oauth2-proxy version=v7.15.5
@@ -315,7 +326,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 3. **Register the `prod` ProConnect URIs** on the ProConnect partner portal (`https://partenaires.proconnect.gouv.fr/apps`) **before** switching the hostname:
    - **Redirect URI**: `https://metabase.documentia.numerique.gouv.fr/oauth2/callback`
    - **Post-logout Redirect URI**: `https://metabase.documentia.numerique.gouv.fr/oauth2/sign_out`
-4. **Configure `stacks/metabase/Pulumi.shared.yaml`** (pass all 4 secrets interactively via `--secret`, never as CLI arguments):
+4. **Configure `stacks/metabase/Pulumi.shared.yaml`** (all 4 secrets are already encrypted in `stacks/metabase/Pulumi.shared.yaml`; only re-run the `for key in ...` loop below when rotating secrets or switching to a new ProConnect application — always via interactive `--secret`, never as CLI arguments):
    ```bash
    pulumi -C stacks/metabase config set --stack shared metabase:metabase_hostname "metabase.documentia.numerique.gouv.fr"
    pulumi -C stacks/metabase config set --stack shared metabase:cluster_env "prod"
@@ -324,7 +335,8 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    # Confirm allowed domains in stacks/metabase/Pulumi.shared.yaml (metabase:proconnect_email_domains)
    pulumi -C stacks/metabase config get --stack shared metabase:proconnect_email_domains
 
-   # Initialize / rotate all 4 encrypted secrets via interactive hidden prompt
+   # Optional: only needed when rotating secrets or creating a new ProConnect application
+   # (all 4 secrets are already encrypted in stacks/metabase/Pulumi.shared.yaml)
    for key in \
      metabase:proconnect_client_id \
      metabase:proconnect_client_secret \
@@ -338,9 +350,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    make preview stack=metabase env=shared
    make up stack=metabase env=shared
    ```
-6. *(Optional)* If existing Metabase dashboards/questions from Scalingo must be migrated, open the analytics tunnel via `scripts/dbAnalyticsConnection.sh metabase` (local port `15432`) and restore the Metabase metadata tables into the `public` schema.
-   > [!NOTE]
-   > In `stacks/metabase`, both `MB_ENCRYPTION_SECRET_KEY` and `MB_SESSION_SECRET_KEY` are auto-generated by `random.RandomPassword` with `protect=True` (not overridden from Scalingo). After restoring Metabase metadata from Scalingo, re-enter the `pg-analytics` (`metabase` read-only user) database connection credentials inside the Metabase Admin UI (or use Metabase serialization/export) rather than importing encrypted connection strings.
+6. **Complete clean-start Metabase initialization (no Scalingo metadata restore)**:
+   - Metabase starts fresh on a clean `public` schema in `docia_analytics`, with `MB_ENCRYPTION_SECRET_KEY` and `MB_SESSION_SECRET_KEY` auto-generated by `random.RandomPassword` (`protect=True`).
+   - Complete the initial admin setup wizard and configure the `pg-analytics` (`dbt_prod` read-only) data source directly via the Metabase Admin UI.
+   - > [!NOTE]
+     > If a legacy Metabase Serverless Container still exists in `stacks/postgres_analytics` state, clean it up per [`docs/STACK_METABASE.md`](STACK_METABASE.md) §5.4 once `stacks/metabase` is live and validated.
 7. **Verify Pods, Certificate, ProConnect OIDC & Public Dashboards**:
    ```bash
    # Extract isolated prod kubeconfig (chmod 600) and export KUBECONFIG
@@ -357,7 +371,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    ```
    - **Browser E2E validation**:
      - Sign in via **ProConnect** (PKCE `S256`) on `https://metabase.documentia.numerique.gouv.fr/` with an authorized email domain and verify access to Metabase.
-     - Test **SSO logout** (`/session/end`) and confirm the session cookie is cleared and re-authentication is required.
+     - Test **SSO logout** via `https://metabase.documentia.numerique.gouv.fr/oauth2/sign_out` (redirects to ProConnect `/session/end`; note that `oauth2-proxy` does not inject `id_token_hint` dynamically so ProConnect may prompt to confirm sign-out) and confirm the `_oauth2_proxy` session cookie is cleared and re-authentication is required.
      - Open a **public dashboard** (`/public/dashboard/<uuid>`) in a private/incognito window and confirm it renders without ProConnect login.
 8. **Obtain CTO validation**:
    - **Mandatory Gate**: Obtain formal **CTO validation of Metabase OSS** on `https://metabase.documentia.numerique.gouv.fr` before scheduling the `prod` cutover.
@@ -417,23 +431,26 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    ```bash
    make up stack=postgres_main env=prod
    ```
-3. **Start the freeze window on Scalingo `prod`** (prevents split-brain writes during dump/restore):
+3. **Start the freeze window on Scalingo `prod`** (trigger a final Scalingo analytics replication before freezing if recent events must be captured in analytics; freezing prevents split-brain writes during dump/restore):
    ```bash
    scalingo --app document-ia-api-prod ps
    scalingo --app document-ia-api-prod scale web:0 worker:0
    ```
-4. **Dump Scalingo `prod` PostgreSQL and restore into Scaleway `pg-main` (`prod`)**:
-   - Follow the exact same `PGSSLMODE=require pg_dump --format=custom --no-owner --no-acl` → `scripts/dbMainConnection.sh prod api` → `PGSSLMODE=require pg_restore --no-owner --no-acl --clean --if-exists --exit-on-error` sequence validated in Phase 1 (Step 1.3), inside a `chmod 700` temporary directory.
-   - Verify `alembic_version` and table row counts, clear the clipboard, and `rm -rf "${DUMP_DIR}"`.
-5. **Re-apply `postgres_main` (`prod`)** to grant `docia_prod_worker` access to all restored tables/sequences:
+4. **Dump Scalingo `prod` PostgreSQL (selective migration) and restore into Scaleway `pg-main` (`prod`)**:
+   - Follow the exact same selective sequence validated in Phase 1 (Step 1.3), inside a `chmod 700` temporary directory:
+     `PGSSLMODE=require pg_dump --format=custom --schema=public --exclude-table-data='public.event_store*' --no-owner --no-acl` → `scripts/dbMainConnection.sh prod api` → `PGSSLMODE=require pg_restore --no-owner --no-acl --exit-on-error`.
+   - Run `ANALYZE;`, verify `alembic_version` and reference/client table row counts match Scalingo (with `event_store` at `0` rows), clear the clipboard, and `rm -rf "${DUMP_DIR}"`.
+5. **Refresh and re-apply `postgres_main` (`prod`)** so Pulumi detects restored tables/sequences and grants `docia_prod_worker` access to all of them:
    ```bash
+   make refresh stack=postgres_main env=prod
    make up stack=postgres_main env=prod
    ```
-6. **Immediately disable break-glass Bastion on `network/prod`** (restore zero-SSH surface):
+6. **Immediately disable break-glass Bastion on `network/prod`** (restore zero-SSH surface and verify no temporary toggle or personal IP remains in Git):
    ```bash
    pulumi -C stacks/network config set --stack prod network:bastion_enabled false
    pulumi -C stacks/network config rm --stack prod network:bastion_allowed_ips
    make up stack=network env=prod
+   git diff stacks/network/Pulumi.prod.yaml
    ```
 7. **Deploy `stacks/apps` (`prod`) and `stacks/dbt` (`shared`), then verify TLS / API health**:
    ```bash
@@ -462,7 +479,6 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 - Keep Scalingo `prod` dynos stopped (`web:0 worker:0`) and database intact as a cold safety net for **7 days**.
 - Verify scheduled CronJobs succeed over the first 24–48h: `replicate-analytics`, `remove-ppi` (GDPR 7-day retention), and `dbt-transform` (`stacks/dbt`).
-- Optionally move `stacks/evals` (`console.documentia.numerique.gouv.fr`) to `cluster_env=prod` if desired (updating DNS `A` from `51.159.11.168` to `51.158.74.216`).
 - After 7 days of clean operation, raise DNS TTL from `300s` to `3600s` (optional) and decommission legacy Scalingo applications and add-ons.
 
 ---
@@ -471,9 +487,9 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 | Domain | Verification Criterion | Mandatory Before |
 |---|---|---|
-| **Registry** | `api`, `worker`, `evals`, `dbt` (`@sha256:...`), `metabase` (`@sha256:...`), and `oauth2-proxy` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/docia-shared` | Phase 1 (`sandbox`) |
+| **Registry** | `api`, `worker`, `remove-ppi`, `replicate-analytics`, `evals`, `dbt` (`@sha256:...`), `metabase` (`@sha256:...`), and `oauth2-proxy` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/registry-documentia-shared` | Phase 1 (`sandbox`) |
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
-| **Database** | `pg_restore` exits `0`; `alembic_version` & row counts match Scalingo; `stacks/postgres_main` re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
+| **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
 | **Security** | `prod` break-glass Bastion disabled immediately after `pg_restore`; `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
@@ -489,7 +505,7 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 - Let's Encrypt certificate fails to issue or Traefik serves invalid TLS.
 - Persistent `5xx` error rate or API/Worker startup failure (`CrashLoopBackOff`).
 - Data integrity mismatch or authentication failure for existing client API keys.
-- Critical ProConnect login failure on `console.documentia.numerique.gouv.fr`.
+- Critical ProConnect login failure on `console.documentia.numerique.gouv.fr` or `metabase.documentia.numerique.gouv.fr`.
 
 ### Execution Steps (Target RTO: < 5 minutes)
 
@@ -505,6 +521,9 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
    # Scale API to 0 replicas and confirm zero active API/worker pods
    kubectl -n docia-<env> scale deployment/document-ia-api --replicas=0
    kubectl -n docia-<env> get pods
+
+   # If rollback occurs near 03:00 UTC before post-rollback reconciliation, suspend remove-ppi
+   kubectl -n docia-<env> patch cronjob/remove-ppi -p '{"spec":{"suspend":true}}'
    ```
 2. **Revert DNS record(s) to Scalingo** (with TTL `300s`, propagation takes ≤ 5 minutes):
    - Restore the previous Scalingo `CNAME` (`*.osc-secnum-fr1.scalingo.io.`) on the affected hostname(s), or notify clients to keep using the legacy `*.document-ia.beta.gouv.fr` hostname if they have not yet switched.
@@ -515,5 +534,5 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 4. **Verify service restoration** on Scalingo (`/api/v1/health` HTTP 200) and communicate status in the incident channel.
 5. **Post-rollback reconciliation**:
    - Because Scalingo was frozen at T-0, any transactions committed on Scaleway between T-0 and rollback must be audited/reconciled from Scaleway `pg-main` before re-attempting the cutover.
-   - Before re-attempting Scaleway cutover later, unpause KEDA by removing the annotation (`kubectl -n docia-<env> annotate scaledobject/document-ia-worker-scaler autoscaling.keda.sh/paused-replicas-`).
+   - Before re-attempting Scaleway cutover later, unpause KEDA by removing the annotation (`kubectl -n docia-<env> annotate scaledobject/document-ia-worker-scaler autoscaling.keda.sh/paused-replicas-`) and unsuspend `cronjob/remove-ppi` if it was suspended (`kubectl -n docia-<env> patch cronjob/remove-ppi -p '{"spec":{"suspend":false}}'`).
    - Ensure `network:bastion_enabled=false` on `prod` if rollback occurred during `prod` cutover.
