@@ -108,8 +108,10 @@ Standard S3 requests (`ListBuckets`, `CreateBucket`, `GetObject`, `PutObject`) d
    ```
 2. **Update the encrypted allowlist in `stacks/base/Pulumi.shared.yaml`** (single encrypted JSON array — Option A):
    ```bash
-   pulumi -C stacks/base config set --stack shared --secret      base:state_bucket_name "$PULUMI_STATE_BUCKET"
-   pulumi -C stacks/base config set --stack shared --secret      base:state_bucket_allowed_principals '["application_id:<UUID_DOCUMENT_IA>","application_id:<UUID_DOCUMENT_IA_CI>"]'
+   pulumi -C stacks/base config set --stack shared --secret \
+     base:state_bucket_name "$PULUMI_STATE_BUCKET"
+   pulumi -C stacks/base config set --stack shared --secret \
+     base:state_bucket_allowed_principals '["application_id:<UUID_DOCUMENT_IA>","application_id:<UUID_DOCUMENT_IA_CI>"]'
    ```
 3. **Anti-lockout rule when removing or rotating an identity**:
    * **Never remove the currently executing principal** in the same `pulumi up` run: `PutBucketPolicy` takes effect immediately before Pulumi writes the updated state checkpoint (`PutObject`) and releases `.pulumi/locks/...` (`DeleteObject`).
@@ -125,11 +127,17 @@ Standard S3 requests (`ListBuckets`, `CreateBucket`, `GetObject`, `PutObject`) d
 If an allowlist misconfiguration ever blocks S3 state backend operations (requires a Scaleway admin / operator with `ObjectStorageFullAccess` on project `DocumentIA`):
 1. **Remove the `BucketPolicy` out-of-band**:
    ```bash
-   aws --profile scw-pulumi-backend      --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud"      --region "${SCW_DEFAULT_REGION}"      s3api delete-bucket-policy --bucket "${PULUMI_STATE_BUCKET}"
+   aws --profile scw-pulumi-backend \
+     --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud" \
+     --region "${SCW_DEFAULT_REGION}" \
+     s3api delete-bucket-policy --bucket "${PULUMI_STATE_BUCKET}"
    ```
 2. **Inspect and clear any orphaned Pulumi state lock** (if lockout occurred mid-`up`):
    ```bash
-   aws --profile scw-pulumi-backend      --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud"      --region "${SCW_DEFAULT_REGION}"      s3 ls "s3://${PULUMI_STATE_BUCKET}/.pulumi/locks/" --recursive
+   aws --profile scw-pulumi-backend \
+     --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud" \
+     --region "${SCW_DEFAULT_REGION}" \
+     s3 ls "s3://${PULUMI_STATE_BUCKET}/.pulumi/locks/" --recursive
    # If a stale lock remains:
    pulumi -C stacks/base cancel --stack shared
    ```

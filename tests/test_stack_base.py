@@ -590,6 +590,18 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
     )
 
     async def _scenario() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+
+        def _capture_depends_on(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_depends_on)
+
         resources = build_base_stack(ctx, cfg)
 
         # Résolution des outputs pour garantir la fin des RPCs mockés
@@ -695,6 +707,19 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert await is_output_secret(resources["state_bucket_policy"].bucket) is True
         assert await is_output_secret(resources["state_bucket_policy"].policy) is True
         assert await resolve_output(resources["state_bucket_policy"].bucket) == _TEST_STATE_BUCKET
+
+        # Ordonnancement explicite anti-lockout : BucketPolicy appliquée après BucketAcl et SSE
+        assert recorded_depends_on.get("state-bucket-policy-documentia-shared") == [
+            resources["state_bucket_acl"],
+            resources["state_bucket_sse"],
+        ]
+        resource_names = [r.name for r in mocks.resources]
+        assert resource_names.index("state-bucket-acl-documentia-shared") < resource_names.index(
+            "state-bucket-policy-documentia-shared"
+        )
+        assert resource_names.index("state-bucket-sse-documentia-shared") < resource_names.index(
+            "state-bucket-policy-documentia-shared"
+        )
 
         expected_policy_json = _build_state_bucket_policy_json(
             _TEST_STATE_BUCKET,

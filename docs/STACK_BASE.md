@@ -185,7 +185,10 @@ Verify each Stage Gate criterion:
    - `scw registry namespace list region=fr-par` confirms `registry-documentia-shared` with `is_public: false`.
    - Test `docker login rg.fr-par.scw.cloud -u nologin --password-stdin` using the API key provisioned by the DINUM organization administrator for `ci-registry-documentia-shared`.
 4. **Cockpit & Loki**: Open `cockpit_grafana_url` via Scaleway IAM SSO and confirm the custom `logs-documentia-shared` Loki datasource is listed.
-5. **Idempotence (0 diff)**: Re-run `make preview stack=base env=shared` and confirm **0 resources to create/update/replace/delete**.
+5. **Pulumi State Bucket Isolation (`SEC-01`)**:
+   - Run `make refresh stack=base env=shared` (confirms `GetBucketAcl`, `GetBucketPolicy`, and S3 backend R/W remain operational for `document-ia`).
+   - Using `s3-app-documentia-staging` credentials, verify `aws s3 ls "s3://${PULUMI_STATE_BUCKET}" --endpoint-url https://s3.fr-par.scw.cloud` returns **`403 AccessDenied`**.
+6. **Idempotence (0 diff)**: Re-run `make preview stack=base env=shared` and confirm **0 resources to create/update/replace/delete**.
 
 ### 5.3 CI Registry API Key Rotation Procedure
 
