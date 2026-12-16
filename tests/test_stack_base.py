@@ -40,7 +40,7 @@ def _shared_context(*, project_id: str = _PROJECT_ID) -> InfraContext:
 
 def _topology_a_config(
     *,
-    retention_days: int = 30,
+    retention_days: int = 90,
     metrics_retention_days: int = 30,
 ) -> BaseStackConfig:
     return BaseStackConfig(
@@ -65,98 +65,118 @@ def test_validate_ipam_config_topology_a_nominal() -> None:
     validate_ipam_config(_topology_a_config())
 
 
+@pytest.mark.parametrize("valid_logs_retention", [90, 180])
+def test_validate_ipam_config_accepts_cnil_compliant_logs_retention(
+    valid_logs_retention: int,
+) -> None:
+    """`validate_ipam_config` accepte une rétention logs >= 90 jours (conformité CNIL)."""
+    validate_ipam_config(_topology_a_config(retention_days=valid_logs_retention))
+
+
 @pytest.mark.parametrize(
     ("analytics_cidr", "boundaries", "retention", "error_fragment"),
     [
         (
             "172.16.0.0/24",
             {"staging": "172.16.0.0/22"},
-            30,
+            90,
             "Chevauchement IPAM",
         ),
         (
             "172.16.0.0/24",
             {"staging": "172.16.4.0/22", "sandbox": "172.16.4.0/23"},
-            30,
+            90,
             "Chevauchement IPAM",
         ),
         (
             "172.16.0.1/24",
             {"staging": "172.16.4.0/22"},
-            30,
+            90,
             "CIDR IPv4 strict invalide",
         ),
         (
             "172.16.0.0/24",
             {"staging": "172.16.4.1/22"},
-            30,
+            90,
             "CIDR IPv4 strict invalide",
         ),
         (
             "8.8.8.0/24",
             {"staging": "172.16.4.0/22"},
-            30,
+            90,
             "RFC 1918",
         ),
         (
             "172.16.0.0/24",
             {"staging": "127.0.0.0/24"},
-            30,
+            90,
             "RFC 1918",
         ),
         (
             "fd00::/64",
             {"staging": "172.16.4.0/22"},
-            30,
+            90,
             "CIDR IPv4 strict invalide",
         ),
         (
             "172.16.0.0/24",
             {},
-            30,
+            90,
             "ne peut pas être vide",
         ),
         (
             "172.16.0.0/24",
             {"   ": "172.16.4.0/22"},
-            30,
+            90,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
             {"Staging": "172.16.4.0/22"},
-            30,
+            90,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
             {"prod/eu": "172.16.4.0/22"},
-            30,
+            90,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
             {"prod\ninjected": "172.16.4.0/22"},
-            30,
+            90,
             "Nom d'environnement invalide",
         ),
         (
             "172.16.0.0/24",
             {"staging": "172.16.4.0/22"},
             0,
-            "cockpit_logs_retention_days",
+            "cockpit_logs_retention_days.*90.*CNIL",
         ),
         (
             "172.16.0.0/24",
             {"staging": "172.16.4.0/22"},
-            -7,
-            "cockpit_logs_retention_days",
+            30,
+            "cockpit_logs_retention_days.*90.*CNIL",
+        ),
+        (
+            "172.16.0.0/24",
+            {"staging": "172.16.4.0/22"},
+            89,
+            "cockpit_logs_retention_days.*90.*CNIL",
+        ),
+        (
+            "172.16.0.0/24",
+            {"staging": "172.16.4.0/22"},
+            -1,
+            "cockpit_logs_retention_days.*90.*CNIL",
         ),
         (
             "172.16.0.0/24",
             {"staging": "172.16.4.0/22"},
             True,
-            "cockpit_logs_retention_days",
+            "cockpit_logs_retention_days.*90.*CNIL",
         ),
     ],
 )
@@ -191,7 +211,7 @@ def test_pulumi_shared_yaml_loads_and_validates() -> None:
         "prod": "172.16.12.0/22",
     }
     retention_days = int(config_map["base:cockpit_logs_retention_days"])
-    assert retention_days == 30
+    assert retention_days == 90
     metrics_retention_days = int(config_map["base:cockpit_metrics_retention_days"])
     assert metrics_retention_days == 30
 
@@ -205,7 +225,7 @@ def test_pulumi_shared_yaml_loads_and_validates() -> None:
 
 
 def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
-    """`load_base_config` lit la configuration Pulumi et applique la rétention par défaut (30j)."""
+    """`load_base_config` lit la configuration Pulumi et applique les rétentions par défaut."""
 
     class _FakeConfig:
         def __init__(self, values: dict[str, Any]) -> None:
@@ -228,7 +248,7 @@ def test_load_base_config_reads_pulumi_config_and_default_retention() -> None:
         }
     )
     cfg = load_base_config(cast(pulumi.Config, fake))
-    assert cfg.cockpit_logs_retention_days == 30
+    assert cfg.cockpit_logs_retention_days == 90
     assert cfg.cockpit_metrics_retention_days == 30
     assert cfg.boundary_subnet_cidrs == {"staging": "172.16.4.0/22"}
 
@@ -319,7 +339,7 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         assert logs_inputs["type"] == "logs"
         assert logs_inputs["projectId"] == _PROJECT_ID
         assert logs_inputs["region"] == "fr-par"
-        assert logs_inputs["retentionDays"] == 30
+        assert logs_inputs["retentionDays"] == 90
         assert getattr(resources["logs_source"], "_protect", None) is True
 
         metrics_inputs = sources_by_name["metrics-documentia-shared"].inputs
@@ -490,7 +510,7 @@ def test_build_base_stack_rejects_retention_below_custom_cockpit_min() -> None:
         return {
             "id": f"{region}/cockpit-config",
             "region": region,
-            "customLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
+            "customLogsRetentions": [{"minDays": 120, "maxDays": 365, "defaultDays": 120}],
             "customMetricsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
             "customTracesRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
             "productLogsRetentions": [{"minDays": 7, "maxDays": 90, "defaultDays": 30}],
@@ -501,12 +521,12 @@ def test_build_base_stack_rejects_retention_below_custom_cockpit_min() -> None:
         call_handlers={"scaleway:observability/getConfig:getConfig": _custom_config}
     )
     ctx = _shared_context()
-    cfg = _topology_a_config(retention_days=3)
+    cfg = _topology_a_config(retention_days=90)
 
     def _scenario() -> None:
         build_base_stack(ctx, cfg)
 
-    with pytest.raises(ValueError, match="7 et 90"):
+    with pytest.raises(ValueError, match="120 et 365"):
         run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
 
     logs_sources = [
@@ -536,7 +556,7 @@ def test_build_base_stack_rejects_empty_cockpit_retention_bounds() -> None:
         call_handlers={"scaleway:observability/getConfig:getConfig": _empty_config}
     )
     ctx = _shared_context()
-    cfg = _topology_a_config(retention_days=30)
+    cfg = _topology_a_config(retention_days=90)
 
     def _scenario() -> None:
         build_base_stack(ctx, cfg)

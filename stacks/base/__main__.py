@@ -22,7 +22,8 @@ _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("192.168.0.0/16"),
 )
 
-_DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 30
+_MIN_COCKPIT_LOGS_RETENTION_DAYS = 90
+_DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 90
 _DEFAULT_COCKPIT_METRICS_RETENTION_DAYS = 30
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(BaseStackOutput.__annotations__)
@@ -137,19 +138,26 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
                     f"Chevauchement IPAM détecté entre {name_a} ({net_a}) et {name_b} ({net_b})."
                 )
 
-    for field_name, retention_value in (
-        ("cockpit_logs_retention_days", cfg.cockpit_logs_retention_days),
-        ("cockpit_metrics_retention_days", cfg.cockpit_metrics_retention_days),
+    if (
+        isinstance(cfg.cockpit_logs_retention_days, bool)
+        or not isinstance(cfg.cockpit_logs_retention_days, int)
+        or cfg.cockpit_logs_retention_days < _MIN_COCKPIT_LOGS_RETENTION_DAYS
     ):
-        if (
-            isinstance(retention_value, bool)
-            or not isinstance(retention_value, int)
-            or retention_value < 1
-        ):
-            raise ValueError(
-                f"{field_name} doit être un entier strictement positif "
-                f"(>= 1, reçu : {retention_value!r})."
-            )
+        raise ValueError(
+            "cockpit_logs_retention_days doit être un entier supérieur ou égal à "
+            f"{_MIN_COCKPIT_LOGS_RETENTION_DAYS} jours (conformité CNIL >= 3 mois, "
+            f"reçu : {cfg.cockpit_logs_retention_days!r})."
+        )
+
+    if (
+        isinstance(cfg.cockpit_metrics_retention_days, bool)
+        or not isinstance(cfg.cockpit_metrics_retention_days, int)
+        or cfg.cockpit_metrics_retention_days < 1
+    ):
+        raise ValueError(
+            "cockpit_metrics_retention_days doit être un entier strictement positif "
+            f"(>= 1, reçu : {cfg.cockpit_metrics_retention_days!r})."
+        )
 
 
 def _validate_cockpit_retention(

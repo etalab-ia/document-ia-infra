@@ -21,7 +21,7 @@ All Scaleway and Pulumi resources managed by Document IA follow the canonical na
 It provisions the **project-wide shared foundation** inside the single Scaleway Project (`DocumentIA`, region `fr-par`) under **Topology A** (three symmetric isolated environments: `staging`, `sandbox`, `prod`):
 
 1. **Shared Regional VPC** (`vpc-documentia-shared`, native Scaleway VPC v2 routing enabled by default, `enable_transitivity=False`, `protect=True`) hosting all non-overlapping Private Networks.
-2. **Scaleway Cockpit v2 & Custom Loki Log Source** (`observability.get_grafana_output` + `observability.get_config_output` + `observability.Source` `logs-documentia-shared`, `type="logs"`, `retention_days=30`, `protect=True`).
+2. **Scaleway Cockpit v2 & Custom Loki Log Source** (`observability.get_grafana_output` + `observability.get_config_output` + `observability.Source` `logs-documentia-shared`, `type="logs"`, `retention_days=90` for CNIL ≥ 3 months compliance, `protect=True`, alongside `metrics-documentia-shared`, `type="metrics"`, `retention_days=30`, `protect=True`).
 3. **Shared Private Container Registry** (`registry-documentia-shared`, `is_public=False`, `protect=True`).
 
 > **Note (DINUM Organization IAM Governance):** In the DINUM Scaleway Organization, organization-level IAM Applications (`scaleway.iam.Application`, `Policy`, `ApiKey`) are **pre-created by the DINUM organization administrator** — Pulumi operators do not hold organization-level `IAMManager` privileges. Consequently, `stacks/base` creates **zero** `scaleway:iam/*` and **zero** `scaleway:secrets/*` resources. The GitHub Actions CI push IAM Application (`ci-registry-documentia-shared`, with policy `ContainerRegistryFullAccess` scoped strictly to Project `DocumentIA`) is provisioned out-of-band by the DINUM organization administrator.
@@ -33,17 +33,17 @@ It provisions the **project-wide shared foundation** inside the single Scaleway 
 
 ```mermaid
 flowchart LR
-    GUARD["Singleton Guard<br/>ctx.env == 'shared'"] --> VAL["validate_ipam_config()<br/>RFC 1918 + Slugs + Non-Overlap + Retention >= 1"]
+    GUARD["Singleton Guard<br/>ctx.env == 'shared'"] --> VAL["validate_ipam_config()<br/>RFC 1918 + Slugs + Non-Overlap + Logs Retention >= 90d (CNIL)"]
     CFG["Pulumi.shared.yaml<br/>IPAM + retention_days"] --> VAL
     VAL --> VPC["scaleway.network.Vpc<br/>vpc-documentia-shared<br/>enable_transitivity=False, protect=True"]
 
     GRAF["observability.get_grafana_output<br/>project_id=DocumentIA"] --> OUT
-    CCFG["observability.get_config_output<br/>region=fr-par (min_days..max_days)"] --> LOGS["scaleway.observability.Source<br/>logs-documentia-shared<br/>type='logs', retention=30d, protect=True"]
+    CCFG["observability.get_config_output<br/>region=fr-par (min_days..max_days)"] --> LOGS["scaleway.observability.Source<br/>logs-documentia-shared<br/>type='logs', retention=90d, protect=True"]
     LOGS --> OUT
 
     REG["scaleway.registry.Namespace<br/>registry-documentia-shared (is_public=False, protect=True)"] --> OUT
 
-    VPC --> OUT[["Export: BaseStackOutput<br/>(stack_data — 8 keys, 100% non-sensitive)"]]
+    VPC --> OUT[["Export: BaseStackOutput<br/>(stack_data — 9 keys, 100% non-sensitive)"]]
 ```
 
 ---
@@ -58,14 +58,15 @@ flowchart LR
 | `base:boundary_subnet_cidrs.staging` | `172.16.4.0/22` | Private Network for `staging` (`stacks/network`) |
 | `base:boundary_subnet_cidrs.sandbox` | `172.16.8.0/22` | Private Network for `sandbox` (`stacks/network`) |
 | `base:boundary_subnet_cidrs.prod` | `172.16.12.0/22` | Private Network for `prod` (`stacks/network`) |
-| `base:cockpit_logs_retention_days` | `30` | Retention window (days) for custom application Loki logs (zero PPI) |
+| `base:cockpit_logs_retention_days` | `90` | Retention window (days) for custom application Loki logs (CNIL ≥ 3 months compliance, zero PPI) |
+| `base:cockpit_metrics_retention_days` | `30` | Retention window (days) for custom Prometheus metrics |
 
 Before any Scaleway resource is created, `build_base_stack()` and `validate_ipam_config()` enforce:
 - **Singleton environment guard**: `ctx.env == "shared"` is mandatory.
 - **Strict RFC 1918 IPv4 CIDRs**: every subnet CIDR is a valid strict IPv4 network (`strict=True`, no host bits set) within RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
 - **Strict boundary names**: `boundary_subnet_cidrs` is non-empty and every key matches `^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$` (lowercase slug, 1–32 chars).
 - **Zero pairwise subnet overlap**: `net_a.overlaps(net_b)` is rejected across `{analytics_subnet_cidr} ∪ boundary_subnet_cidrs`.
-- **Dynamically bounded Cockpit logs retention**: `validate_ipam_config()` enforces that `cockpit_logs_retention_days` is a strictly positive non-boolean integer (`>= 1`), and `build_base_stack()` queries `scaleway.observability.get_config_output(region=ctx.region)` to validate `custom_logs_retentions[0].min_days <= retention_days <= custom_logs_retentions[0].max_days` dynamically before creating `observability.Source`.
+- **Fail-closed CNIL guardrail & dynamically bounded Cockpit retention**: `validate_ipam_config()` enforces fail-closed that `cockpit_logs_retention_days` is a non-boolean integer `>= 90` (CNIL ≥ 3 months minimum requirement; any lower value raises `ValueError` at plan time), while `cockpit_metrics_retention_days` must be a strictly positive non-boolean integer (`>= 1`, default `30`). In addition, `build_base_stack()` queries `scaleway.observability.get_config_output(region=ctx.region)` to dynamically validate both retentions against the region's `custom_logs_retentions` and `custom_metrics_retentions` bounds (`min_days <= retention_days <= max_days`) before creating each `observability.Source`.
 
 ---
 
@@ -88,7 +89,8 @@ Because `stacks/base` runs with `env="shared"` (`ctx.is_prod == False`), it expl
 | Resource | Pulumi `protect` | Rationale |
 |---|---|---|
 | `vpc` (`vpc-documentia-shared`) | `True` | Root regional VPC for `staging`, `sandbox`, `prod`, and `analytics` |
-| `logs_source` (`logs-documentia-shared`) | `True` | Protects 30-day production Loki log history and ingestion endpoints |
+| `logs_source` (`logs-documentia-shared`) | `True` | Protects 90-day production Loki log history (CNIL ≥ 3 months compliance) and ingestion endpoints |
+| `metrics_source` (`metrics-documentia-shared`) | `True` | Protects 30-day Prometheus metrics history and remote-write ingestion endpoints |
 | `registry` (`registry-documentia-shared`) | `True` | Protects all production container images against accidental deletion or namespace recreation |
 
 ### 3.3 Scaleway Cockpit v2 & Application Logs
@@ -96,7 +98,7 @@ Because `stacks/base` runs with `env="shared"` (`ctx.is_prod == False`), it expl
 In `pulumiverse-scaleway >= 1.62`, Scaleway Cockpit is automatically provisioned per project (the legacy `scaleway.observability.Cockpit` activation resource no longer exists). `stacks/base`:
 - Queries `scaleway.observability.get_grafana_output(project_id=project_id)` to export the project's IAM-authenticated Grafana URL (`cockpit_grafana_url`).
 - Queries `scaleway.observability.get_config_output(region=ctx.region)` to dynamically validate `cockpit_logs_retention_days` against the region's `custom_logs_retentions` bounds (`min_days`..`max_days`) before provisioning the log source.
-- Provisions a dedicated custom Loki log source `scaleway.observability.Source` (`name="logs-documentia-shared"`, `type="logs"`, `retention_days=30`, `protect=True`), automatically wired into Cockpit Grafana and exporting its ingestion endpoint (`cockpit_loki_url`).
+- Provisions a dedicated custom Loki log source `scaleway.observability.Source` (`name="logs-documentia-shared"`, `type="logs"`, `retention_days=90` for CNIL ≥ 3 months compliance, `protect=True`), automatically wired into Cockpit Grafana and exporting its ingestion endpoint (`cockpit_loki_url`).
 - Provisions a dedicated custom Prometheus metrics source `scaleway.observability.Source` (`name="metrics-documentia-shared"`, `type="metrics"`, `retention_days=30` validated against `custom_metrics_retentions`, `protect=True`), automatically wired into Cockpit Grafana and exporting its remote-write ingestion endpoint (`cockpit_metrics_url`).
 - Per-boundary write-only push tokens (`scaleway.observability.Token`) are provisioned separately in `stacks/network` (Layer 1A) so each boundary has an isolated, revocable write-only credential.
 
@@ -128,7 +130,7 @@ class BaseStackOutput(TypedDict):
     registry_endpoint: str
 ```
 
-Every field in `BaseStackOutput` (8 fields) is strictly non-sensitive (`is_secret == False`), ensuring `pulumi preview` and `make output stack=base env=shared` display all coordinates in plaintext without `[secret]` tainting.
+Every field in `BaseStackOutput` (9 fields) is strictly non-sensitive (`is_secret == False`), ensuring `pulumi preview` and `make output stack=base env=shared` display all coordinates in plaintext without `[secret]` tainting.
 
 ---
 
@@ -154,7 +156,7 @@ make output stack=base env=shared
 ```
 
 Verify each Stage Gate criterion:
-1. **Non-sensitive outputs**: `make output stack=base env=shared` prints all 8 `BaseStackOutput` fields in plaintext (zero `[secret]` values).
+1. **Non-sensitive outputs**: `make output stack=base env=shared` prints all 9 `BaseStackOutput` fields in plaintext (zero `[secret]` values).
 2. **VPC routing & non-transitivity**: `scw vpc vpc get <vpc_id> region=fr-par` confirms `routing_enabled: true` and `enable_transitivity: false`. (IPv4 + IPv6 VPC Network ACLs are deployed and verified in `stacks/analytics`, Issue #9.)
 3. **Private Registry**:
    - `scw registry namespace list region=fr-par` confirms `registry-documentia-shared` with `is_public: false`.
