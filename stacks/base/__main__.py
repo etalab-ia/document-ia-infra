@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, TypedDict
 
 import pulumi
 import pulumiverse_scaleway as scaleway
 
-from infra_lib import InfraContext, export_stack_data
+from infra_lib import InfraContext, S3BucketServerSideEncryption, export_stack_data
 
 try:
     from base.outputs import BaseStackOutput
@@ -26,6 +28,33 @@ _MIN_COCKPIT_LOGS_RETENTION_DAYS = 90
 _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS = 90
 _DEFAULT_COCKPIT_METRICS_RETENTION_DAYS = 30
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+_STATE_BUCKET_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+_SCW_PRINCIPAL_RE = re.compile(
+    r"^(?:application_id|user_id):[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+_NIL_UUID = "00000000-0000-0000-0000-000000000000"
+_STATE_BUCKET_POLICY_VERSION = "2023-04-17"
+_STATE_BUCKET_POLICY_ID = "docia-shared-pulumi-state-allowlist"
+_STATE_BUCKET_MANAGEMENT_ACTIONS: tuple[str, ...] = (
+    "s3:ListBucket",
+    "s3:GetBucketLocation",
+    "s3:ListBucketMultipartUploads",
+    "s3:ListBucketVersions",
+    "s3:GetBucketVersioning",
+    "s3:PutBucketVersioning",
+    "s3:GetBucketAcl",
+    "s3:PutBucketAcl",
+    "s3:GetEncryptionConfiguration",
+    "s3:PutEncryptionConfiguration",
+)
+_STATE_BUCKET_OBJECT_ACTIONS: tuple[str, ...] = (
+    "s3:GetObject",
+    "s3:GetObjectVersion",
+    "s3:PutObject",
+    "s3:DeleteObject",
+    "s3:AbortMultipartUpload",
+    "s3:ListMultipartUploadParts",
+)
 _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(BaseStackOutput.__annotations__)
 
 
@@ -41,10 +70,12 @@ class _RetentionBounds(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class BaseStackConfig:
-    """Configuration IPAM et observabilité de la stack Layer 0 `base`."""
+    """Configuration IPAM, observabilité et durcissement state S3 de la stack Layer 0 `base`."""
 
     analytics_subnet_cidr: str
     boundary_subnet_cidrs: Mapping[str, str]
+    state_bucket_name: str | pulumi.Output[str] = field(repr=False)
+    state_bucket_allowed_principals: Sequence[str] | pulumi.Output[Any] = field(repr=False)
     cockpit_logs_retention_days: int = _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS
     cockpit_metrics_retention_days: int = _DEFAULT_COCKPIT_METRICS_RETENTION_DAYS
 
@@ -57,6 +88,9 @@ class BaseStackResources(TypedDict):
     logs_source: scaleway.observability.Source
     metrics_source: scaleway.observability.Source
     registry: scaleway.registry.Namespace
+    state_bucket_acl: scaleway.object.BucketAcl
+    state_bucket_sse: S3BucketServerSideEncryption
+    state_bucket_policy: scaleway.object.BucketPolicy
     stack_data: dict[str, Any]
 
 
@@ -75,6 +109,11 @@ def load_base_config(config: pulumi.Config) -> BaseStackConfig:
             )
         boundary_subnet_cidrs[key] = value
 
+    state_bucket_name = config.require_secret("state_bucket_name")
+    state_bucket_allowed_principals = config.require_secret_object(
+        "state_bucket_allowed_principals"
+    )
+
     raw_logs_retention = config.get_int("cockpit_logs_retention_days")
     cockpit_logs_retention_days = (
         _DEFAULT_COCKPIT_LOGS_RETENTION_DAYS if raw_logs_retention is None else raw_logs_retention
@@ -90,6 +129,8 @@ def load_base_config(config: pulumi.Config) -> BaseStackConfig:
     return BaseStackConfig(
         analytics_subnet_cidr=analytics_subnet_cidr,
         boundary_subnet_cidrs=boundary_subnet_cidrs,
+        state_bucket_name=state_bucket_name,
+        state_bucket_allowed_principals=state_bucket_allowed_principals,
         cockpit_logs_retention_days=cockpit_logs_retention_days,
         cockpit_metrics_retention_days=cockpit_metrics_retention_days,
     )
@@ -160,6 +201,109 @@ def validate_ipam_config(cfg: BaseStackConfig) -> None:
         )
 
 
+def _validate_state_bucket_name(
+    value: object,
+    *,
+    expected_env_bucket: str | None = None,
+) -> str:
+    """Valide le nom du bucket S3 de state Pulumi (DNS-1123 strict, messages redactés)."""
+    if (
+        not isinstance(value, str)
+        or value != value.strip()
+        or not _STATE_BUCKET_NAME_RE.fullmatch(value)
+    ):
+        raise ValueError(
+            "base:state_bucket_name invalide (attendu : nom S3 DNS-1123 strict "
+            "^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$, valeur masquée)."
+        )
+
+    normalized_expected = (expected_env_bucket or "").strip()
+    if normalized_expected and value != normalized_expected:
+        raise ValueError(
+            "Incohérence détectée entre base:state_bucket_name et la variable "
+            "d'environnement PULUMI_STATE_BUCKET (valeurs masquées)."
+        )
+    return value
+
+
+def _validate_state_bucket_allowed_principals(raw: object) -> tuple[str, ...]:
+    """Valide l'allowlist d'identités IAM Scaleway sur le bucket de state (messages redactés)."""
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            "base:state_bucket_allowed_principals doit être une liste non vide "
+            "d'identités Scaleway au format 'application_id:<uuid>' ou 'user_id:<uuid>' "
+            "(valeur masquée)."
+        )
+    if not raw:
+        raise ValueError(
+            "base:state_bucket_allowed_principals ne peut pas être vide "
+            "(au moins une identité 'application_id:<uuid>' ou 'user_id:<uuid>' est requise)."
+        )
+
+    seen: set[str] = set()
+    normalized_items: list[str] = []
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"base:state_bucket_allowed_principals[{index}] doit être une chaîne "
+                "au format 'application_id:<uuid>' ou 'user_id:<uuid>' (valeur masquée)."
+            )
+        normalized = entry.strip().lower()
+        if normalized.endswith(f":{_NIL_UUID}"):
+            raise ValueError(
+                f"base:state_bucket_allowed_principals[{index}] invalide : "
+                "UUID nul interdit (valeur masquée)."
+            )
+        if not _SCW_PRINCIPAL_RE.fullmatch(normalized):
+            raise ValueError(
+                f"base:state_bucket_allowed_principals[{index}] invalide "
+                "(attendu : 'application_id:<uuid-rfc4122>' ou 'user_id:<uuid-rfc4122>', "
+                "sans wildcard, valeur masquée)."
+            )
+        if normalized in seen:
+            raise ValueError(
+                f"Doublon détecté dans base:state_bucket_allowed_principals à l'index {index} "
+                "(chaque identité Scaleway doit être unique, valeur masquée)."
+            )
+        seen.add(normalized)
+        normalized_items.append(normalized)
+
+    return tuple(sorted(normalized_items))
+
+
+def _build_state_bucket_policy_json(
+    bucket_name: str,
+    allowed_principals: Sequence[str],
+) -> str:
+    """Génère la BucketPolicy Scaleway S3 (2023-04-17) en allowlist stricte pour le state Pulumi."""
+    principals = list(allowed_principals)
+    policy = {
+        "Version": _STATE_BUCKET_POLICY_VERSION,
+        "Id": _STATE_BUCKET_POLICY_ID,
+        "Statement": [
+            {
+                "Sid": "AllowPulumiStateBucketManagement",
+                "Effect": "Allow",
+                "Principal": {
+                    "SCW": principals,
+                },
+                "Action": list(_STATE_BUCKET_MANAGEMENT_ACTIONS),
+                "Resource": [bucket_name],
+            },
+            {
+                "Sid": "AllowPulumiStateObjectOperations",
+                "Effect": "Allow",
+                "Principal": {
+                    "SCW": principals,
+                },
+                "Action": list(_STATE_BUCKET_OBJECT_ACTIONS),
+                "Resource": [f"{bucket_name}/*"],
+            },
+        ],
+    }
+    return json.dumps(policy, indent=2)
+
+
 def _validate_cockpit_retention(
     retention_days: int,
     retentions: Sequence[_RetentionBounds],
@@ -193,6 +337,33 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
 
     validate_ipam_config(cfg)
     project_id = ctx.require_project_id()
+
+    expected_env_bucket = os.environ.get("PULUMI_STATE_BUCKET", "").strip() or None
+    if isinstance(cfg.state_bucket_name, pulumi.Output):
+        state_bucket_name_out: pulumi.Output[str] = pulumi.Output.secret(
+            cfg.state_bucket_name
+        ).apply(
+            lambda val: _validate_state_bucket_name(
+                val,
+                expected_env_bucket=expected_env_bucket,
+            )
+        )
+    else:
+        validated_bucket_name = _validate_state_bucket_name(
+            cfg.state_bucket_name,
+            expected_env_bucket=expected_env_bucket,
+        )
+        state_bucket_name_out = pulumi.Output.secret(validated_bucket_name)
+
+    if isinstance(cfg.state_bucket_allowed_principals, pulumi.Output):
+        allowed_principals_out: pulumi.Output[tuple[str, ...]] = pulumi.Output.secret(
+            cfg.state_bucket_allowed_principals
+        ).apply(_validate_state_bucket_allowed_principals)
+    else:
+        validated_principals = _validate_state_bucket_allowed_principals(
+            cfg.state_bucket_allowed_principals
+        )
+        allowed_principals_out = pulumi.Output.secret(validated_principals)
 
     vpc = scaleway.network.Vpc(
         ctx.resource_name("vpc"),
@@ -253,6 +424,52 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         opts=ctx.protect_options(protect=True),
     )
 
+    # Durcissement S3 du bucket de state Pulumi (SEC-01) : ACL private + SSE-S3 + BucketPolicy
+    state_bucket_acl = scaleway.object.BucketAcl(
+        ctx.resource_name("state-bucket-acl"),
+        bucket=state_bucket_name_out,
+        acl="private",
+        project_id=project_id,
+        region=ctx.region,
+        opts=ctx.protect_options(
+            protect=True,
+            opts=pulumi.ResourceOptions(additional_secret_outputs=["bucket"]),
+        ),
+    )
+
+    state_bucket_sse = S3BucketServerSideEncryption(
+        ctx.resource_name("state-bucket-sse"),
+        bucket_name=state_bucket_name_out,
+        region=ctx.region,
+        sse_algorithm="AES256",
+        opts=ctx.protect_options(
+            protect=True,
+            opts=pulumi.ResourceOptions(additional_secret_outputs=["bucket_name"]),
+        ),
+    )
+
+    state_bucket_policy_json = pulumi.Output.all(
+        state_bucket_name_out,
+        allowed_principals_out,
+    ).apply(lambda values: _build_state_bucket_policy_json(values[0], values[1]))
+
+    # Sur Scaleway Object Storage, la BucketPolicy restreint immédiatement l'accès
+    # au bucket : elle doit donc être appliquée en dernier (après ACL et SSE).
+    state_bucket_policy = scaleway.object.BucketPolicy(
+        ctx.resource_name("state-bucket-policy"),
+        bucket=state_bucket_name_out,
+        policy=state_bucket_policy_json,
+        project_id=project_id,
+        region=ctx.region,
+        opts=ctx.protect_options(
+            protect=True,
+            opts=pulumi.ResourceOptions(
+                depends_on=[state_bucket_acl, state_bucket_sse],
+                additional_secret_outputs=["bucket", "policy"],
+            ),
+        ),
+    )
+
     stack_data: dict[str, Any] = {
         "region": ctx.region,
         "vpc_id": vpc.id,
@@ -278,6 +495,9 @@ def build_base_stack(ctx: InfraContext, cfg: BaseStackConfig) -> BaseStackResour
         "logs_source": logs_source,
         "metrics_source": metrics_source,
         "registry": registry,
+        "state_bucket_acl": state_bucket_acl,
+        "state_bucket_sse": state_bucket_sse,
+        "state_bucket_policy": state_bucket_policy,
         "stack_data": stack_data,
     }
 
