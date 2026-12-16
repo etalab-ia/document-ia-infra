@@ -278,7 +278,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 1. **Register both new ProConnect URIs** **before** updating `console_hostname` to prevent OIDC callback or logout errors:
    - **Redirect URI**: `https://console.documentia.numerique.gouv.fr/oauth2callback`
    - **Post-logout Redirect URI**: `https://console.documentia.numerique.gouv.fr/`
-2. *(Optional)* If `evals_users` from the Scalingo console must be preserved, open the SSH tunnel to `pg-main` via `scripts/dbMainConnection.sh <data_env> api` (`dbMainConnection.sh` accepts `api|worker` to establish the tunnel on `127.0.0.1:15433`), then restore the `document_ia_evals` database using the `docia_<data_env>_evals` credentials from `stacks/data` (`pg_main_evals_password`).
+2. **Clean database initialization (no Scalingo data migration)**: `document_ia_evals` on `pg-main` (`staging`) starts fresh — **do not restore** any dump from Scalingo (`evals_users`, `evals_access_logs`, `experiments`, `observations`). Alembic initializes the schema automatically on pod startup (`start_evals.sh`).
 3. **Update `stacks/evals/Pulumi.shared.yaml`** and deploy:
    ```bash
    # Verify DNS resolves to 51.159.11.168 (staging cluster LB IP)
