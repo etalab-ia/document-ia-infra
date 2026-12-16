@@ -34,7 +34,7 @@ flowchart TB
         SECS["3 Least-Privilege Secrets<br/>docia-metabase-registry-pull (.dockerconfigjson)<br/>docia-metabase-secret (MB_DB_PASS, MB_ENCRYPTION_SECRET_KEY, MB_SESSION_SECRET_KEY)<br/>docia-oauth2-proxy-secret (ProConnect & cookie secret)"]
         NP["5 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>allow-cert-manager-http01-solver<br/>netpol-metabase (Traefik :3000 / PG Analytics /32:5432)<br/>netpol-oauth2-proxy (Traefik :4180 / Public HTTPS :443)"]
         MB["Deployment + Service: metabase (:3000)<br/>1 replica (Recreate) · UID 2000 · RO rootfs · /tmp emptyDir<br/>1-2 GiB RAM (-XX:MaxRAMPercentage=65.0) · Probes: /api/health"]
-        O2P["Deployment + Service: oauth2-proxy (:4180)<br/>2 replicas + PDB (minAvailable: 1) · UID 2000 · RO rootfs · static://202<br/>64-128 MiB RAM · Probes: /ping"]
+        O2P["Deployment + Service: oauth2-proxy (:4180)<br/>1 replica · UID 2000 · RO rootfs · static://202<br/>64-128 MiB RAM · Probes: /ping"]
         ING["Traefik v3 Option 1B<br/>TLSOption (ANSSI) · SecurityHeaders · StripAuthHeaders · ForwardAuth (direct /)<br/>Ingress / (protected) · Ingress /oauth2 · Ingress /public/* (optional)"]
     end
 

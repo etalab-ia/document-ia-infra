@@ -77,7 +77,6 @@ from metabase.workloads import (
     METABASE_PORT,
     OAUTH2_PROXY_APP_NAME,
     OAUTH2_PROXY_HEALTH_PATH,
-    OAUTH2_PROXY_PDB_NAME,
     OAUTH2_PROXY_PORT,
     SECRET_CHECKSUM_ANNOTATION,
     build_non_secret_env_vars,
@@ -621,7 +620,6 @@ def test_build_metabase_stack_full_nominal() -> None:
         await resolve_output(resources["workloads"].metabase_service.id)
         await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
         await resolve_output(resources["workloads"].oauth2_proxy_service.id)
-        await resolve_output(resources["workloads"].oauth2_proxy_pdb.id)
         for pol in resources["network_policies"].all_policies():
             await resolve_output(pol.id)
         ingress_bundle = resources["ingress"]
@@ -740,7 +738,7 @@ def test_build_metabase_stack_full_nominal() -> None:
 
         # 3b. oauth2-proxy Deployment
         o2p_spec = deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]
-        assert o2p_spec["replicas"] == 2
+        assert o2p_spec["replicas"] == 1
         o2p_pod_meta = o2p_spec["template"]["metadata"]
         assert len(o2p_pod_meta["annotations"][SECRET_CHECKSUM_ANNOTATION]) == 64
         o2p_pod_spec = o2p_spec["template"]["spec"]
@@ -1078,7 +1076,7 @@ def test_strip_auth_headers_middleware_and_public_ingress_attachment() -> None:
     run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
 
 
-def test_oauth2_proxy_pdb_and_ha_replicas() -> None:
+def test_oauth2_proxy_single_replica_without_pdb() -> None:
     mocks = DocumentIAMocks()
 
     async def _run() -> None:
@@ -1092,25 +1090,13 @@ def test_oauth2_proxy_pdb_and_ha_replicas() -> None:
             cluster_secrets=pulumi.Output.secret(_mock_cluster_secrets()),
         )
         await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
-        await resolve_output(resources["workloads"].oauth2_proxy_pdb.id)
 
         deploys = {
             r.inputs["metadata"]["name"]: r
             for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
         }
-        assert deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]["replicas"] == 2
-
-        pdbs = {
-            r.inputs["metadata"]["name"]: r
-            for r in mocks.resources_by_type("kubernetes:policy/v1:PodDisruptionBudget")
-        }
-        assert set(pdbs.keys()) == {OAUTH2_PROXY_PDB_NAME}
-        pdb = pdbs[OAUTH2_PROXY_PDB_NAME]
-        assert pdb.inputs["metadata"]["namespace"] == "docia-metabase"
-        assert pdb.inputs["spec"]["minAvailable"] == 1
-        assert pdb.inputs["spec"]["selector"] == {
-            "matchLabels": {"app.kubernetes.io/name": OAUTH2_PROXY_APP_NAME}
-        }
+        assert deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]["replicas"] == 1
+        assert mocks.resources_by_type("kubernetes:policy/v1:PodDisruptionBudget") == []
 
     run_with_pulumi_mocks(mocks, _run, project="metabase", stack="shared")
 
