@@ -178,6 +178,24 @@ def test_validate_ipam_config_accepts_cnil_compliant_logs_retention(
             True,
             "cockpit_logs_retention_days.*90.*CNIL",
         ),
+        (
+            "172.16.0.0/24",
+            {"staging": "172.16.4.0/22"},
+            False,
+            "cockpit_logs_retention_days.*90.*CNIL",
+        ),
+        (
+            "172.16.0.0/24",
+            {"staging": "172.16.4.0/22"},
+            None,
+            "cockpit_logs_retention_days.*90.*CNIL",
+        ),
+        (
+            "172.16.0.0/24",
+            {"staging": "172.16.4.0/22"},
+            "90",
+            "cockpit_logs_retention_days.*90.*CNIL",
+        ),
     ],
 )
 def test_validate_ipam_config_rejects_invalid_inputs(
@@ -405,6 +423,21 @@ def test_build_base_stack_provisions_all_layer0_resources_and_invariants() -> No
         serialized_stack_data = json.dumps(resolved_data)
         assert "mock-secret-key" not in serialized_stack_data
         assert "secret_key" not in serialized_stack_data
+
+    run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
+
+
+def test_build_base_stack_rejects_non_cnil_logs_retention_before_creating_resources() -> None:
+    """`build_base_stack` rejette fail-closed une rétention < 90j avant tout appel/ressource."""
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = _topology_a_config(retention_days=30)
+
+    def _scenario() -> None:
+        with pytest.raises(ValueError, match="cockpit_logs_retention_days.*90.*CNIL"):
+            build_base_stack(ctx, cfg)
+        assert mocks.resources == []
+        assert mocks.calls == []
 
     run_with_pulumi_mocks(mocks, _scenario, project="base", stack="shared")
 

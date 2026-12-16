@@ -160,7 +160,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
                         "origin": "custom",
                         "projectId": project_id,
                         "region": region,
-                        "retentionDays": 30,
+                        "retentionDays": 90 if source_type == "logs" else 30,
                         "synchronizedWithGrafana": True,
                         "url": source_url,
                         "pushUrl": f"{source_url}{push_path}",

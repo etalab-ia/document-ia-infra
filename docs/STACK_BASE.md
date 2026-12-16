@@ -40,6 +40,8 @@ flowchart LR
     GRAF["observability.get_grafana_output<br/>project_id=DocumentIA"] --> OUT
     CCFG["observability.get_config_output<br/>region=fr-par (min_days..max_days)"] --> LOGS["scaleway.observability.Source<br/>logs-documentia-shared<br/>type='logs', retention=90d, protect=True"]
     LOGS --> OUT
+    CCFG --> METRICS["scaleway.observability.Source<br/>metrics-documentia-shared<br/>type='metrics', retention=30d, protect=True"]
+    METRICS --> OUT
 
     REG["scaleway.registry.Namespace<br/>registry-documentia-shared (is_public=False, protect=True)"] --> OUT
 
