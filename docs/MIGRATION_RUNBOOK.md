@@ -4,7 +4,7 @@ This runbook defines the end-to-end operational procedure to migrate **Document 
 
 **Architecture & Stack References**:
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-008 Break-Glass Bastion, ADR-013 DNS & Let's Encrypt TLS, ADR-014 Backups & DR, §4.5, §4.8, §5.1)
-- [`docs/STACK_NETWORK.md`](STACK_NETWORK.md) · [`docs/STACK_DATA.md`](STACK_DATA.md) · [`docs/STACK_POSTGRES_MAIN.md`](STACK_POSTGRES_MAIN.md) · [`docs/STACK_CLUSTER.md`](STACK_CLUSTER.md) · [`docs/STACK_APPS.md`](STACK_APPS.md) · [`docs/STACK_EVALS.md`](STACK_EVALS.md) · [`docs/STACK_ANALYTICS.md`](STACK_ANALYTICS.md) · [`docs/STACK_DBT.md`](STACK_DBT.md)
+- [`docs/STACK_NETWORK.md`](STACK_NETWORK.md) · [`docs/STACK_DATA.md`](STACK_DATA.md) · [`docs/STACK_POSTGRES_MAIN.md`](STACK_POSTGRES_MAIN.md) · [`docs/STACK_CLUSTER.md`](STACK_CLUSTER.md) · [`docs/STACK_APPS.md`](STACK_APPS.md) · [`docs/STACK_EVALS.md`](STACK_EVALS.md) · [`docs/STACK_ANALYTICS.md`](STACK_ANALYTICS.md) · [`docs/STACK_DBT.md`](STACK_DBT.md) · [`docs/STACK_METABASE.md`](STACK_METABASE.md)
 - [`docs/SECURITY_AND_SECRETS.md`](SECURITY_AND_SECRETS.md)
 
 ---
@@ -20,7 +20,7 @@ flowchart TD
     G1{"Go / No-Go<br/>sandbox green?"}
     P2["Phase 2: staging & console<br/>api.staging.documentia.numerique.gouv.fr<br/>console.documentia.numerique.gouv.fr (ProConnect)"]
     G2{"Go / No-Go<br/>staging + console green?"}
-    P3["Phase 3: metabase<br/>metabase.documentia.numerique.gouv.fr<br/>Custom domain + CTO Metabase OSS sign-off"]
+    P3["Phase 3: metabase (Layer 4D)<br/>metabase.documentia.numerique.gouv.fr<br/>Pre-provision network+cluster (prod, zero client impact) · stacks/metabase (prod Kapsule, ProConnect OIDC + public dashboards) + CTO sign-off"]
     G3{"Go / No-Go<br/>CTO sign-off?"}
     P4["Phase 4: prod & dbt<br/>api.documentia.numerique.gouv.fr<br/>J-1 TTL 300s · Freeze window · PG dump/restore · Cutover · dbt"]
     G4{"Post-cutover<br/>smoke tests OK?"}
@@ -42,10 +42,10 @@ flowchart TD
 
 ## 2. Target DNS Matrix (`documentia.numerique.gouv.fr`)
 
-All 3 Scaleway Load Balancer IPv4 addresses are **already statically reserved** in the Pulumi state (`stacks/network`), and the Metabase Serverless Container endpoint is live (`stacks/postgres_analytics`).
+All 3 Scaleway Load Balancer IPv4 addresses are **already statically reserved** in the Pulumi state (`stacks/network`), and all 5 target FQDNs use static `A` records pointing to those Load Balancers.
 
 > [!NOTE]
-> Since `stacks/evals` is deployed as a singleton (`env=shared`), only **5 static DNS records** are required (there are no `console.staging.*` or `console.sandbox.*` records).
+> Since `stacks/evals` and `stacks/metabase` are deployed as singletons (`env=shared`), only **5 static DNS `A` records** are required (there are no `console.staging.*` or `console.sandbox.*` records).
 
 | FQDN | Type | Scaleway Target | TTL (Migration) | Stack / Resource | TLS Automation |
 |---|---|---|---|---|---|
@@ -53,7 +53,7 @@ All 3 Scaleway Load Balancer IPv4 addresses are **already statically reserved** 
 | `api.staging.documentia.numerique.gouv.fr` | `A` | `51.159.11.168` | `300` | `stacks/network` (`staging` / `lb-ip-documentia-staging`) | `cert-manager` (HTTP-01) + Traefik |
 | `api.documentia.numerique.gouv.fr` | `A` | `51.158.74.216` | `300` | `stacks/network` (`prod` / `lb-ip-documentia-prod`) | `cert-manager` (HTTP-01) + Traefik |
 | `console.documentia.numerique.gouv.fr` | `A` | `51.159.11.168` *(or `51.158.74.216` if moved to `prod`)* | `300` | `stacks/evals` (`shared`, currently on `staging` cluster) | `cert-manager` (HTTP-01) + Traefik |
-| `metabase.documentia.numerique.gouv.fr` | `CNAME` | `metabasensdocumentia1bada453-metabase-documentia-shared.functions.fnc.fr-par.scw.cloud.` | `300` | `stacks/postgres_analytics` (`shared`) | Scaleway Serverless Containers (native Let's Encrypt) |
+| `metabase.documentia.numerique.gouv.fr` | `A` | `51.158.74.216` (`lb-ip-documentia-prod`) | `300` | `stacks/metabase` (`shared`, on `prod` cluster) | `cert-manager` (HTTP-01) + Traefik |
 
 ### DNS & CAA Pre-Flight Check
 
@@ -69,13 +69,11 @@ for host in \
   api.sandbox.documentia.numerique.gouv.fr \
   api.staging.documentia.numerique.gouv.fr \
   api.documentia.numerique.gouv.fr \
-  console.documentia.numerique.gouv.fr; do
+  console.documentia.numerique.gouv.fr \
+  metabase.documentia.numerique.gouv.fr; do
   echo "=== A $host ==="
   dig +short A "$host"
 done
-
-echo "=== CNAME metabase.documentia.numerique.gouv.fr ==="
-dig +short CNAME metabase.documentia.numerique.gouv.fr
 ```
 
 ---
@@ -92,10 +90,11 @@ Run all infrastructure commands from the repository root inside `nix develop` (w
    make registry-tags app=evals
    make registry-tags app=dbt
 
-   # Metabase is not listed by scripts/list_registry_images.sh; verify via scw CLI or pulumi preview
+   # Metabase and oauth2-proxy are not listed by scripts/list_registry_images.sh; verify via scw CLI or pulumi preview
    scw registry image list region=fr-par name=metabase
+   scw registry image list region=fr-par name=oauth2-proxy
    ```
-   - `metabase` is pinned by digest in `stacks/postgres_analytics/Pulumi.shared.yaml`.
+   - `metabase` and `oauth2-proxy` are pinned by digest in `stacks/metabase/Pulumi.shared.yaml` (mirrored via `make mirror-metabase` and `make mirror-oauth2-proxy`).
    - `docia-dbt` is pinned by digest in `stacks/dbt/Pulumi.shared.yaml`.
 2. **Verify local CLI tools**: `pulumi`, `scw`, `kubectl`, `psql`, `pg_dump`, `pg_restore`, `dig`, `jq`, `curl`, and the `scalingo` CLI (authenticated to the Scalingo region hosting the source apps).
 3. **Prepare encrypted secrets** (never commit plaintext secrets to Git and never pass secret values as CLI arguments where they would leak into shell history or `ps`):
@@ -288,32 +287,81 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 ---
 
-## 6. Phase 3 — `metabase` (`stacks/postgres_analytics`) Cutover & CTO Sign-Off
+## 6. Phase 3 — `metabase` (`stacks/metabase` Layer 4D) Cutover & CTO Sign-Off
 
-1. **Verify CNAME propagation**:
-   ```bash
-   dig +short CNAME metabase.documentia.numerique.gouv.fr
-   # Expected: metabasensdocumentia1bada453-metabase-documentia-shared.functions.fnc.fr-par.scw.cloud.
-   ```
-2. **Bind the custom domain on Scaleway Serverless Containers**:
-   ```bash
-   pulumi -C stacks/postgres_analytics config set --stack shared \
-     postgres_analytics:metabase_custom_domain "metabase.documentia.numerique.gouv.fr"
+`stacks/metabase` (`env=shared`, namespace `docia-metabase`) runs Metabase OSS and `oauth2-proxy` (ProConnect OIDC) on the `prod` Kapsule cluster behind Traefik v3 `ForwardAuth` (see [`docs/STACK_METABASE.md`](STACK_METABASE.md)).
 
-   make preview stack=postgres_analytics env=shared
-   make up stack=postgres_analytics env=shared
+1. **Prerequisites (`prod` network & cluster + mirrored OCI images)**:
+   - Provision `stacks/network` (`prod`) and `stacks/cluster` (`prod`) beforehand (**zero client impact** before the Phase 4 API cutover):
+     ```bash
+     # Layer 1A — prod network (reuses lb-ip-documentia-prod = 51.158.74.216 with 0 diff)
+     make preview stack=network env=prod
+     make up stack=network env=prod
+
+     # Layer 3 — prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, Traefik + cert-manager)
+     make preview stack=cluster env=prod
+     make up stack=cluster env=prod
+     ```
+   - Ensure both `metabase` and `oauth2-proxy` OCI images are mirrored and pinned by immutable `@sha256:` digest in the private registry (`rg.fr-par.scw.cloud/docia-shared`):
+     ```bash
+     make mirror-metabase version=v0.65.7
+     make mirror-oauth2-proxy version=v7.15.5
+     ```
+2. **Verify DNS `A` propagation**:
+   ```bash
+   dig +short A metabase.documentia.numerique.gouv.fr
+   # Expected: 51.158.74.216
    ```
-3. *(Optional)* If existing Metabase dashboards/questions from Scalingo must be migrated, open the analytics tunnel via `scripts/dbAnalyticsConnection.sh metabase` (local port `15432`) and restore the Metabase metadata tables into the `public` schema.
+3. **Register the `prod` ProConnect URIs** on the ProConnect partner portal (`https://partenaires.proconnect.gouv.fr/apps`) **before** switching the hostname:
+   - **Redirect URI**: `https://metabase.documentia.numerique.gouv.fr/oauth2/callback`
+   - **Post-logout Redirect URI**: `https://metabase.documentia.numerique.gouv.fr/oauth2/sign_out`
+4. **Configure `stacks/metabase/Pulumi.shared.yaml`** (pass all 4 secrets interactively via `--secret`, never as CLI arguments):
+   ```bash
+   pulumi -C stacks/metabase config set --stack shared metabase:metabase_hostname "metabase.documentia.numerique.gouv.fr"
+   pulumi -C stacks/metabase config set --stack shared metabase:cluster_env "prod"
+   pulumi -C stacks/metabase config set --stack shared metabase:network_env "prod"
+   pulumi -C stacks/metabase config set --stack shared metabase:proconnect_issuer_url "https://auth.agentconnect.gouv.fr/api/v2"
+   # Confirm allowed domains in stacks/metabase/Pulumi.shared.yaml (metabase:proconnect_email_domains)
+   pulumi -C stacks/metabase config get --stack shared metabase:proconnect_email_domains
+
+   # Initialize / rotate all 4 encrypted secrets via interactive hidden prompt
+   for key in \
+     metabase:proconnect_client_id \
+     metabase:proconnect_client_secret \
+     metabase:oauth2_proxy_cookie_secret \
+     metabase:registry_pull_password; do
+     pulumi -C stacks/metabase config set --stack shared --secret "$key"
+   done
+   ```
+5. **Deploy Layer 4D `stacks/metabase` (`shared`)**:
+   ```bash
+   make preview stack=metabase env=shared
+   make up stack=metabase env=shared
+   ```
+6. *(Optional)* If existing Metabase dashboards/questions from Scalingo must be migrated, open the analytics tunnel via `scripts/dbAnalyticsConnection.sh metabase` (local port `15432`) and restore the Metabase metadata tables into the `public` schema.
    > [!NOTE]
-   > In `stacks/postgres_analytics`, `MB_ENCRYPTION_SECRET_KEY` is auto-generated by `random.RandomPassword` (not overridden from Scalingo). After restoring Metabase metadata from Scalingo, re-enter the `pg-analytics` (`metabase` read-only user) database connection credentials inside the Metabase Admin UI (or use Metabase serialization/export) rather than importing encrypted connection strings.
-4. **Verify HTTPS & Health**:
+   > In `stacks/metabase`, both `MB_ENCRYPTION_SECRET_KEY` and `MB_SESSION_SECRET_KEY` are auto-generated by `random.RandomPassword` with `protect=True` (not overridden from Scalingo). After restoring Metabase metadata from Scalingo, re-enter the `pg-analytics` (`metabase` read-only user) database connection credentials inside the Metabase Admin UI (or use Metabase serialization/export) rather than importing encrypted connection strings.
+7. **Verify Pods, Certificate, ProConnect OIDC & Public Dashboards**:
    ```bash
-   curl -fsS https://metabase.documentia.numerique.gouv.fr/api/health
-   # Expected: {"status":"ok"}
+   # Extract isolated prod kubeconfig (chmod 600) and export KUBECONFIG
+   scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+   export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+
+   # Confirm metabase (1/1), oauth2-proxy (1/1), Ingresses, and certificate (Ready=True)
+   kubectl -n docia-metabase get pods,ingress,certificate
+
+   # Verify HTTPS + valid Let's Encrypt cert + ForwardAuth redirect (HTTP 302 to ProConnect, TLS verify: 0)
+   # Note: do NOT curl /api/health publicly — /api/health is protected by ForwardAuth and redirects to ProConnect.
+   curl -sS -o /dev/null -w "HTTP %{http_code} | Redirect: %{redirect_url} | TLS verify: %{ssl_verify_result}\n" \
+     https://metabase.documentia.numerique.gouv.fr/
    ```
-5. **Obtain CTO validation**:
+   - **Browser E2E validation**:
+     - Sign in via **ProConnect** (PKCE `S256`) on `https://metabase.documentia.numerique.gouv.fr/` with an authorized email domain and verify access to Metabase.
+     - Test **SSO logout** (`/session/end`) and confirm the session cookie is cleared and re-authentication is required.
+     - Open a **public dashboard** (`/public/dashboard/<uuid>`) in a private/incognito window and confirm it renders without ProConnect login.
+8. **Obtain CTO validation**:
    - **Mandatory Gate**: Obtain formal **CTO validation of Metabase OSS** on `https://metabase.documentia.numerique.gouv.fr` before scheduling the `prod` cutover.
-   - *(Note: `stacks/dbt` (`env=shared`) targets `cluster_env=prod` / `network_env=prod` and is deployed/verified in Phase 4 once the `prod` Kapsule cluster is provisioned.)*
+   - *(Note: `stacks/dbt` (`env=shared`) also targets `cluster_env=prod` / `network_env=prod` and is deployed/verified in Phase 4 alongside the `prod` API cutover.)*
 
 ---
 
@@ -323,20 +371,18 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 1. **Lower DNS TTL to `300s`** at least 24 hours in advance on any legacy `*.document-ia.beta.gouv.fr` records that will be switched or redirected.
 2. **Confirm all previous phases (`sandbox`, `staging`, `console`, `metabase`) are green** and CTO Metabase OSS sign-off is recorded.
-3. **Provision `prod` infrastructure layers (zero customer impact yet)**:
+3. **Provision remaining `prod` infrastructure layers (zero customer impact yet)**:
+   - `stacks/network` (`prod`) and `stacks/cluster` (`prod`) were already provisioned in Phase 3 for `stacks/metabase` (run `make preview` to confirm 0 drift). Provision Layer 2 `stacks/data` (`prod`):
    ```bash
-   # Layer 1A — Complete prod network (reuses lb-ip-documentia-prod = 51.158.74.216 with 0 diff)
-   # Note: Bastion SSH is disabled by default in prod (ADR-008 break-glass).
+   # Layer 1A — Confirm prod network (lb-ip-documentia-prod = 51.158.74.216; Bastion SSH disabled by default per ADR-008)
    make preview stack=network env=prod
-   make up stack=network env=prod
 
    # Layer 2 — Provision prod HA PG 16 Main, HA Redis 8.6.6 TLS, S3 (protect=True)
    make preview stack=data env=prod
    make up stack=data env=prod
 
-   # Layer 3 — Provision prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, protect=True)
+   # Layer 3 — Confirm prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, protect=True)
    make preview stack=cluster env=prod
-   make up stack=cluster env=prod
    ```
 4. **Configure `stacks/apps/Pulumi.prod.yaml`** domain, release tag, and all 6 encrypted secrets via interactive hidden prompts (reusing Scalingo `prod` `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY`):
    ```bash
@@ -425,12 +471,12 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 | Domain | Verification Criterion | Mandatory Before |
 |---|---|---|
-| **Registry** | `api`, `worker`, `evals`, `dbt` (`@sha256:...`), and `metabase` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/docia-shared` | Phase 1 (`sandbox`) |
-| **DNS & TLS** | `dig +short` matches exact reserved Scaleway IPs / CNAME; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
+| **Registry** | `api`, `worker`, `evals`, `dbt` (`@sha256:...`), `metabase` (`@sha256:...`), and `oauth2-proxy` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/docia-shared` | Phase 1 (`sandbox`) |
+| **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | `pg_restore` exits `0`; `alembic_version` & row counts match Scalingo; `stacks/postgres_main` re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
 | **Security** | `prod` break-glass Bastion disabled immediately after `pg_restore`; `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 4 (`prod`) |
-| **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
+| **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
 
 ---
