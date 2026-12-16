@@ -1,0 +1,37 @@
+config:
+  metabase:cluster_env: "prod"
+  metabase:network_env: "prod"
+  metabase:base_env: "shared"
+  metabase:postgres_analytics_env: "shared"
+  metabase:metabase_hostname: "metabase.document-ia.beta.gouv.fr"
+  metabase:ingress_enabled: "true"
+  metabase:public_dashboards_enabled: "true"
+  metabase:metabase_version: "v0.65.7"
+  metabase:metabase_image_digest: "sha256:a01f885103e59a752633b2f043b60db9f82add8735d607e9c4eb6c2372f3e2f0"
+  metabase:oauth2_proxy_version: "v7.15.5"
+  metabase:oauth2_proxy_image_digest: "sha256:0d989b27d90d5e527fb2b045d864c4001c3104bdd763b3211b7e9ba2110380ea"
+  metabase:proconnect_issuer_url: "https://auth.agentconnect.gouv.fr/api/v2"
+  metabase:proconnect_scopes: "openid email profile"
+  metabase:proconnect_email_domains:
+    - "beta.gouv.fr"
+    - "ext.beta.gouv.fr"
+    - "numerique.gouv.fr"
+  metabase:registry_pull_username: "nologin"
+  # ---------------------------------------------------------------------------
+  # Parametres sensibles a initialiser/renouveler via `pulumi config set --secret`
+  # (NE JAMAIS commiter de secret en clair dans ce fichier ; voir docs/STACK_METABASE.md) :
+  #   pulumi -C stacks/metabase config set metabase:proconnect_client_id "<PROCONNECT_CLIENT_ID>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:proconnect_client_secret "<PROCONNECT_CLIENT_SECRET>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:oauth2_proxy_cookie_secret "<32_BYTES_BASE64URL_SECRET>" --stack shared --secret
+  #   pulumi -C stacks/metabase config set metabase:registry_pull_password "<SCW_REGISTRY_SECRET_KEY>" --stack shared --secret
+  # ---------------------------------------------------------------------------
+
+  metabase:proconnect_client_id:
+    secure: v1:Bl3XWbSW3UQ8Gn56:lCL9XJYswA9dOvwBTTGCKg47c4cm0WUHLnb1dErUzPtD8d2YgxLHyQldESsWyYLNS5AqfA==
+  metabase:proconnect_client_secret:
+    secure: v1:gkHr7KkcfcC2JSkF:5rGt3/MJweu/ew+hEh1DbKxtGDFuWZlZp7nuLXLswCGO1Qm+tgawSo+VvEBco0EIsKhACWqDwnselKe1WetNuWHQYUvMKppHsfvzj2s1uEw=
+  metabase:oauth2_proxy_cookie_secret:
+    secure: v1:U3kulZ9evjMKm6+L:qL3L3iMPQ0gIptlESdJreVFUrmOAuI4FUvJbjZIDTDHklDN9xRnmrOJurPefUjxeg4t+3B1vXiqIa+MV
+  metabase:registry_pull_password:
+    secure: v1:J5CBbqmrViDqNMN+:mHtpTK8A9T1mRlZERBQ799ca5Q7d3VZzf99fUrBHZBruFMlx0YluGUo=
+encryptionsalt: v1:SpRfkFFLxSg=:v1:+tS7xJmNj2NzJmt1:3oFyHOrv3xefVjRL5nzvuAEJoI/PqA==

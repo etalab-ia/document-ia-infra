@@ -126,8 +126,6 @@ def _mock_pg_analytics_output() -> PostgresAnalyticsStackOutput:
         "analytics_db_private_host": "172.16.0.10",
         "analytics_db_port": 5432,
         "analytics_db_name": "docia_analytics",
-        "metabase_cname_target": "metabase-documentia-shared.functions.fnc.fr-par.scw.cloud",
-        "metabase_url": "https://metabase-documentia-shared.functions.fnc.fr-par.scw.cloud",
         "metabase_db_user": "metabase",
         "dbt_db_user": "dbt",
         "dbt_schemas": {"dev": "dbt_dev", "prod": "dbt_prod"},

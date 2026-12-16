@@ -243,7 +243,7 @@ def test_deploy_steps_pass_github_token() -> None:
                     "GITHUB_TOKEN: ${{ github.token }}"
                 )
                 checked_steps += 1
-    assert checked_steps == 11
+    assert checked_steps == 12
 
 
 # =============================================================================
@@ -404,6 +404,26 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     assert deploy_dbt["steps"][2]["env"]["PULUMI_ENV"] == "shared"
     assert (
         deploy_dbt["steps"][2]["run"]
+        == 'bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"'
+    )
+
+    deploy_metabase = prod["jobs"]["deploy-metabase"]
+    assert deploy_metabase["name"] == "Deploy metabase (shared)"
+    assert deploy_metabase["needs"] == ["verify-release-tag", "deploy-shared", "deploy-prod"]
+    assert deploy_metabase["runs-on"] == "ubuntu-latest"
+    assert deploy_metabase["timeout-minutes"] == 30
+    assert deploy_metabase["environment"] == "production"
+    assert deploy_metabase["permissions"] == {"contents": "read"}
+    assert (
+        deploy_metabase["steps"][0]["with"]["ref"]
+        == "${{ needs.verify-release-tag.outputs.verified_sha }}"
+    )
+    assert deploy_metabase["steps"][0]["with"]["persist-credentials"] is False
+    assert deploy_metabase["steps"][1]["uses"] == "./.github/actions/setup-pulumi-env"
+    assert deploy_metabase["steps"][2]["env"]["STACK_NAME"] == "metabase"
+    assert deploy_metabase["steps"][2]["env"]["PULUMI_ENV"] == "shared"
+    assert (
+        deploy_metabase["steps"][2]["run"]
         == 'bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"'
     )
 
@@ -618,7 +638,13 @@ def _run_ci_deploy(
 
 def _prepare_isolated_deploy_workspace(
     tmp_path: Path,
-    stacks: tuple[str, ...] = ("network", "postgres_main", "postgres_analytics", "evals"),
+    stacks: tuple[str, ...] = (
+        "network",
+        "postgres_main",
+        "postgres_analytics",
+        "evals",
+        "metabase",
+    ),
 ) -> tuple[Path, Path, Path]:
     """Copie scripts + infra.env dans un workspace isolé (sans .env.local) avec stubs bin."""
     ws = tmp_path / "repo"
@@ -649,6 +675,8 @@ def _make_executable(path: Path, content: str) -> None:
         ("postgres_analytics", "staging"),
         ("evals", "staging"),
         ("evals", "prod"),
+        ("metabase", "staging"),
+        ("metabase", "prod"),
         ("network", "shared"),
         ("postgres_main", "shared"),
         ("unknown\n::notice::injected", "staging"),
@@ -773,6 +801,7 @@ def test_ci_pulumi_deploy_masks_backend_in_github_actions_and_cleans_up(tmp_path
         ("postgres_analytics", "shared", "", "1"),
         ("network", "staging", "", ""),
         ("evals", "shared", "", ""),
+        ("metabase", "shared", "", ""),
     ],
 )
 def test_ci_pulumi_deploy_sets_direct_connect_env_for_postgres_stacks(

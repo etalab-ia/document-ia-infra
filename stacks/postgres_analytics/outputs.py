@@ -20,8 +20,6 @@ class PostgresAnalyticsStackOutput(TypedDict):
     analytics_db_private_host: str
     analytics_db_port: int
     analytics_db_name: str
-    metabase_cname_target: str
-    metabase_url: str
     metabase_db_user: str
     dbt_db_user: str
     dbt_schemas: dict[str, str]

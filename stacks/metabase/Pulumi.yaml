@@ -1,0 +1,8 @@
+name: metabase
+description: Layer 4D Document IA — Stack singleton (env=shared) pour Metabase OSS derriere oauth2-proxy + Traefik ForwardAuth (ProConnect OIDC) dans le namespace dedie docia-metabase
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

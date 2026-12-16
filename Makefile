@@ -4,7 +4,7 @@ version ?=
 app ?=
 limit ?= 20
 
-.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase registry-tags lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase mirror-oauth2-proxy registry-tags lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -48,9 +48,8 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo ""
 	@echo "  Layer 1B-2 (singleton, SSH via Bastion staging) : stacks/postgres_analytics (env=shared)"
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (staging), stacks/analytics (shared)"
-	@echo "           ├── Schémas SQL (data_*, dbt_dev, dbt_prod), RBAC PG 16, Metabase Serverless"
-	@echo "           ├── 1) Miroirer Metabase : make mirror-metabase version=v0.65.7"
-	@echo "           └── 2) Déployer          : make up stack=postgres_analytics env=shared"
+	@echo "           ├── Schémas SQL (data_*, dbt_dev, dbt_prod), RBAC PG 16 (rôles applicatifs, dbt, metabase)"
+	@echo "           └── Commande : make up stack=postgres_analytics env=shared"
 	@echo "               (Fallback Bastion : ANALYTICS_BASTION_ENV=sandbox make up stack=postgres_analytics env=shared)"
 	@echo ""
 	@echo "  Layer 1C (singleton, 0 SSH) : stacks/observability (env=shared)"
@@ -110,6 +109,16 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           │   NetworkPolicies Cilium (Traefik :8501, PG Main /32:5432, Public :443),"
 	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.2+/1.3 ANSSI (SAMEORIGIN)"
 	@echo "           └── Commande : make up stack=evals env=shared"
+	@echo ""
+	@echo "  Layer 4D (singleton, 0 SSH) : stacks/metabase (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
+	@echo "           │               stacks/network (network_env), stacks/cluster (cluster_env)"
+	@echo "           ├── Namespace dédié docia-metabase, Metabase OSS + oauth2-proxy (ProConnect OIDC),"
+	@echo "           │   Traefik ForwardAuth + Ingresses (protégé / + /oauth2 + dashboards publics),"
+	@echo "           │   NetworkPolicies Cilium (Metabase -> PG Analytics /32 uniquement, oauth2-proxy -> HTTPS :443)"
+	@echo "           ├── 1) Miroirer Metabase     : make mirror-metabase version=v0.65.7"
+	@echo "           ├── 2) Miroirer oauth2-proxy : make mirror-oauth2-proxy version=v7.15.5"
+	@echo "           └── 3) Déployer              : make up stack=metabase env=shared"
 	@echo "================================================================================"
 
 preview: ## Lance un pulumi preview sur stacks/$(stack) pour $(env)
@@ -162,6 +171,10 @@ output: ## Affiche les outputs de stacks/$(stack) pour $(env)
 mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
 	@if [ -z "$(version)" ]; then echo "Usage: make mirror-metabase version=v0.65.7" >&2; exit 1; fi
 	@bash scripts/mirror_metabase.sh "$(version)"
+
+mirror-oauth2-proxy: ## Miroire l'image oauth2-proxy (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
+	@if [ -z "$(version)" ]; then echo "Usage: make mirror-oauth2-proxy version=v7.15.5" >&2; exit 1; fi
+	@bash scripts/mirror_oauth2_proxy.sh "$(version)"
 
 registry-tags: ## Liste les tags et digests d'un sous-projet dans le registry (app=api|worker|eval|dbt|remove-ppi|replicate-analytics [limit=20])
 	@if [ -z "$(app)" ]; then echo "Usage: make registry-tags app=<api|worker|eval|dbt|remove-ppi|replicate-analytics> [limit=20]" >&2; exit 1; fi
