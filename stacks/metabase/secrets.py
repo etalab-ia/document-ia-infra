@@ -5,6 +5,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 import pulumi
 import pulumi_kubernetes as k8s
@@ -21,6 +22,7 @@ METABASE_SECRET_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "MB_DB_PASS",
         "MB_ENCRYPTION_SECRET_KEY",
+        "MB_SESSION_SECRET_KEY",
     }
 )
 
@@ -30,6 +32,7 @@ OAUTH2_PROXY_SECRET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "OAUTH2_PROXY_CLIENT_ID",
         "OAUTH2_PROXY_CLIENT_SECRET",
         "OAUTH2_PROXY_COOKIE_SECRET",
+        "OAUTH2_PROXY_FOOTER",
     }
 )
 
@@ -76,6 +79,7 @@ class MetabaseSecretsBundle:
 
     registry_pull_secret: k8s.core.v1.Secret
     metabase_encryption_key: random.RandomPassword
+    metabase_session_key: random.RandomPassword
     metabase_secret: k8s.core.v1.Secret
     oauth2_proxy_secret: k8s.core.v1.Secret
     metabase_secret_checksum: pulumi.Output[str]
@@ -148,6 +152,25 @@ def compute_secret_checksum(secret_data: Mapping[str, str]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def build_oauth2_proxy_footer(
+    *,
+    issuer_url: str,
+    client_id: str,
+    metabase_hostname: str,
+) -> str:
+    """Construit le lien HTML de déconnexion ProConnect SSO (`/session/end`)."""
+    post_logout_uri = f"https://{metabase_hostname}/oauth2/sign_out"
+    end_session_query = urlencode(
+        {
+            "client_id": client_id,
+            "post_logout_redirect_uri": post_logout_uri,
+        }
+    )
+    end_session_url = f"{issuer_url.rstrip('/')}/session/end?{end_session_query}"
+    sign_out_href = f"/oauth2/sign_out?{urlencode({'rd': end_session_url})}"
+    return f'<a href="{sign_out_href}">Se déconnecter</a>'
+
+
 def build_dockerconfigjson(
     *,
     registry_endpoint: str,
@@ -188,6 +211,8 @@ def create_metabase_secrets(
     namespace: str,
     namespace_resource: k8s.core.v1.Namespace,
     metabase_db_password: pulumi.Output[str],
+    proconnect_issuer_url: str,
+    metabase_hostname: str,
     proconnect_client_id: pulumi.Output[str],
     proconnect_client_secret: pulumi.Output[str],
     oauth2_proxy_cookie_secret: pulumi.Output[str],
@@ -202,22 +227,30 @@ def create_metabase_secrets(
         depends_on=[namespace_resource],
     )
 
-    # 1. Clé de chiffrement Metabase protégée contre toute suppression accidentelle
+    # 1. Clés cryptographiques Metabase protégées contre toute suppression accidentelle
     metabase_encryption_key = random.RandomPassword(
         ctx.resource_name("metabase-encryption-key"),
         length=32,
         special=False,
         opts=ctx.protect_options(protect=True),
     )
+    metabase_session_key = random.RandomPassword(
+        ctx.resource_name("metabase-session-key"),
+        length=32,
+        special=False,
+        opts=ctx.protect_options(protect=True),
+    )
 
-    # 2. Secret Metabase (`MB_DB_PASS`, `MB_ENCRYPTION_SECRET_KEY`)
+    # 2. Secret Metabase (`MB_DB_PASS`, `MB_ENCRYPTION_SECRET_KEY`, `MB_SESSION_SECRET_KEY`)
     raw_metabase_payload = pulumi.Output.all(
         metabase_db_password,
         metabase_encryption_key.result,
+        metabase_session_key.result,
     ).apply(
         lambda v: {
             "MB_DB_PASS": v[0],
             "MB_ENCRYPTION_SECRET_KEY": v[1],
+            "MB_SESSION_SECRET_KEY": v[2],
         }
     )
     validated_metabase_payload = pulumi.Output.secret(
@@ -238,7 +271,7 @@ def create_metabase_secrets(
         opts=secret_opts,
     )
 
-    # 3. Secret oauth2-proxy (`OAUTH2_PROXY_CLIENT_ID`, `_CLIENT_SECRET`, `_COOKIE_SECRET`)
+    # 3. Secret oauth2-proxy (`CLIENT_ID`, `CLIENT_SECRET`, `COOKIE_SECRET`, `FOOTER`)
     raw_oauth2_payload = pulumi.Output.all(
         proconnect_client_id,
         proconnect_client_secret,
@@ -248,6 +281,11 @@ def create_metabase_secrets(
             "OAUTH2_PROXY_CLIENT_ID": v[0],
             "OAUTH2_PROXY_CLIENT_SECRET": v[1],
             "OAUTH2_PROXY_COOKIE_SECRET": v[2],
+            "OAUTH2_PROXY_FOOTER": build_oauth2_proxy_footer(
+                issuer_url=proconnect_issuer_url,
+                client_id=v[0],
+                metabase_hostname=metabase_hostname,
+            ),
         }
     )
     validated_oauth2_payload = pulumi.Output.secret(
@@ -295,6 +333,7 @@ def create_metabase_secrets(
     return MetabaseSecretsBundle(
         registry_pull_secret=registry_pull_secret,
         metabase_encryption_key=metabase_encryption_key,
+        metabase_session_key=metabase_session_key,
         metabase_secret=metabase_secret,
         oauth2_proxy_secret=oauth2_proxy_secret,
         metabase_secret_checksum=metabase_secret_checksum,

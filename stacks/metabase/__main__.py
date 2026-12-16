@@ -200,6 +200,8 @@ def build_metabase_stack(
         namespace=cfg.namespace_name,
         namespace_resource=namespace_resource,
         metabase_db_password=metabase_db_password,
+        proconnect_issuer_url=cfg.proconnect_issuer_url,
+        metabase_hostname=metabase_hostname,
         proconnect_client_id=proconnect_client_id,
         proconnect_client_secret=proconnect_client_secret,
         oauth2_proxy_cookie_secret=oauth2_proxy_cookie_secret,
@@ -239,7 +241,7 @@ def build_metabase_stack(
         k8s_provider=k8s_provider,
     )
 
-    # 8. Exposition Traefik v3 Option 1B (`ForwardAuth` + `Errors` + 2/3 Ingresses)
+    # 8. Exposition Traefik v3 Option 1B (`ForwardAuth` + 2/3 Ingresses)
     ingress_bundle = create_metabase_ingress(
         ctx,
         cfg,

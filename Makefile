@@ -114,7 +114,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
 	@echo "           │               stacks/network (network_env), stacks/cluster (cluster_env)"
 	@echo "           ├── Namespace dédié docia-metabase, Metabase OSS + oauth2-proxy (ProConnect OIDC),"
-	@echo "           │   Traefik ForwardAuth + Errors + Ingresses (protégé / + /oauth2 + dashboards publics),"
+	@echo "           │   Traefik ForwardAuth + Ingresses (protégé / + /oauth2 + dashboards publics),"
 	@echo "           │   NetworkPolicies Cilium (Metabase -> PG Analytics /32 uniquement, oauth2-proxy -> HTTPS :443)"
 	@echo "           ├── 1) Miroirer Metabase     : make mirror-metabase version=v0.65.7"
 	@echo "           ├── 2) Miroirer oauth2-proxy : make mirror-oauth2-proxy version=v7.15.5"

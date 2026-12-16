@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import pulumi
 import pulumi_kubernetes as k8s
@@ -149,8 +150,20 @@ def create_metabase_workloads(
         "MB_JETTY_PORT": str(METABASE_PORT),
         "MB_PLUGINS_DIR": "/tmp/metabase-plugins",
         "HOME": "/tmp",
-        "JAVA_OPTS": "-Djava.io.tmpdir=/tmp -Duser.home=/tmp",
+        "JAVA_OPTS": "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=75.0",
     }
+
+    proconnect_host = urlparse(cfg.proconnect_issuer_url).hostname
+    if not proconnect_host:
+        raise ValueError(
+            "Impossible d'extraire le hostname de proconnect_issuer_url pour "
+            "OAUTH2_PROXY_WHITELIST_DOMAINS."
+        )
+    whitelist_domains = (
+        metabase_hostname
+        if proconnect_host == metabase_hostname
+        else f"{metabase_hostname},{proconnect_host}"
+    )
 
     oauth2_proxy_env_map: dict[str, pulumi.Input[str]] = {
         "OAUTH2_PROXY_PROVIDER": "oidc",
@@ -170,9 +183,8 @@ def create_metabase_workloads(
         "OAUTH2_PROXY_COOKIE_SAMESITE": "lax",
         "OAUTH2_PROXY_COOKIE_EXPIRE": "12h",
         "OAUTH2_PROXY_COOKIE_REFRESH": "1h",
-        "OAUTH2_PROXY_WHITELIST_DOMAINS": metabase_hostname,
-        "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON": "false",
-        "OAUTH2_PROXY_FOOTER": '<a href="/oauth2/sign_out">Se déconnecter</a>',
+        "OAUTH2_PROXY_WHITELIST_DOMAINS": whitelist_domains,
+        "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON": "true",
     }
 
     metabase_deps: list[pulumi.Resource] = [

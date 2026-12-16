@@ -3,11 +3,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import parse_qs, urlparse
 
 import pulumi
 import pytest
@@ -25,7 +27,6 @@ from metabase.config import (
     DEFAULT_NAMESPACE_NAME,
     DEFAULT_NETWORK_ENV,
     DEFAULT_OAUTH2_PROXY_VERSION,
-    DEFAULT_PROCONNECT_EMAIL_DOMAINS,
     DEFAULT_PROCONNECT_ISSUER_URL,
     DEFAULT_PROCONNECT_SCOPES,
     PLACEHOLDER_IMAGE_DIGEST,
@@ -47,7 +48,6 @@ from metabase.ingress import (
     METABASE_OAUTH2_INGRESS_NAME,
     METABASE_PUBLIC_INGRESS_NAME,
     METABASE_PUBLIC_PATHS,
-    OAUTH2_ERRORS_MIDDLEWARE_NAME,
     OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME,
     SECURITY_HEADERS_MIDDLEWARE_NAME,
     TLS_OPTION_NAME,
@@ -62,6 +62,7 @@ from metabase.secrets import (
     OAUTH2_PROXY_SECRET_NAME,
     REGISTRY_PULL_SECRET_NAME,
     build_dockerconfigjson,
+    build_oauth2_proxy_footer,
     compute_secret_checksum,
     validate_metabase_secret_payload,
     validate_oauth2_proxy_secret_payload,
@@ -224,28 +225,43 @@ def test_metabase_pulumi_yaml_and_shared_config(monkeypatch: pytest.MonkeyPatch)
     assert cfg_map["metabase:metabase_version"] == "v0.65.7"
     assert cfg_map["metabase:metabase_image_digest"] == _MB_DIGEST
     assert cfg_map["metabase:oauth2_proxy_version"] == "v7.15.5"
-    assert cfg_map["metabase:oauth2_proxy_image_digest"] == PLACEHOLDER_IMAGE_DIGEST
+    o2p_digest = cfg_map["metabase:oauth2_proxy_image_digest"]
+    assert o2p_digest != PLACEHOLDER_IMAGE_DIGEST
+    assert re.fullmatch(r"^sha256:[0-9a-f]{64}$", o2p_digest) is not None
+    assert o2p_digest == "sha256:0d989b27d90d5e527fb2b045d864c4001c3104bdd763b3211b7e9ba2110380ea"
     assert cfg_map["metabase:proconnect_issuer_url"] == "https://auth.agentconnect.gouv.fr/api/v2"
     assert cfg_map["metabase:proconnect_scopes"] == "openid email profile"
-    assert cfg_map["metabase:proconnect_email_domains"] == ["beta.gouv.fr", "numerique.gouv.fr"]
+    assert cfg_map["metabase:proconnect_email_domains"] == [
+        "beta.gouv.fr",
+        "ext.beta.gouv.fr",
+        "numerique.gouv.fr",
+    ]
     assert cfg_map["metabase:public_dashboards_enabled"] == "true"
 
-    # Aucun secret en clair commité dans Pulumi.shared.yaml
-    for secret_key in (
+    # Les 4 secrets doivent être présents et strictement chiffrés (zéro secret en clair)
+    secret_keys = (
         "metabase:proconnect_client_id",
         "metabase:proconnect_client_secret",
         "metabase:oauth2_proxy_cookie_secret",
         "metabase:registry_pull_password",
-    ):
-        assert secret_key not in cfg_map
+    )
+    for secret_key in secret_keys:
+        assert secret_key in cfg_map, f"Secret manquant dans Pulumi.shared.yaml : {secret_key}"
+        val = cfg_map[secret_key]
+        assert isinstance(val, dict) and set(val.keys()) == {"secure"}, (
+            f"Secret en clair détecté dans Pulumi.shared.yaml pour {secret_key}"
+        )
+        assert isinstance(val["secure"], str) and val["secure"].startswith("v1:")
 
-    # Charger avec des secrets injectés via PULUMI_CONFIG -> doit échouer sur le placeholder digest
+    # Charger avec des secrets injectés via PULUMI_CONFIG -> doit passer la validation complète
     injected = {k: (v if isinstance(v, str) else json.dumps(v)) for k, v in cfg_map.items()}
     injected["metabase:proconnect_client_id"] = "cid"
     injected["metabase:proconnect_client_secret"] = "csec"
     injected["metabase:oauth2_proxy_cookie_secret"] = _B64URL_32B_COOKIE_SECRET
     injected["metabase:registry_pull_password"] = "rpass"
     monkeypatch.setenv("PULUMI_CONFIG", json.dumps(injected))
+
+    expected_domains = ("beta.gouv.fr", "ext.beta.gouv.fr", "numerique.gouv.fr")
 
     def _check() -> None:
         loaded = load_metabase_config(pulumi.Config("metabase"))
@@ -255,11 +271,11 @@ def test_metabase_pulumi_yaml_and_shared_config(monkeypatch: pytest.MonkeyPatch)
         assert loaded.metabase_hostname == DEFAULT_METABASE_HOSTNAME
         assert loaded.metabase_version == DEFAULT_METABASE_VERSION
         assert loaded.oauth2_proxy_version == DEFAULT_OAUTH2_PROXY_VERSION
+        assert loaded.oauth2_proxy_image_digest == o2p_digest
         assert loaded.proconnect_issuer_url == DEFAULT_PROCONNECT_ISSUER_URL
         assert loaded.proconnect_scopes == DEFAULT_PROCONNECT_SCOPES
-        assert loaded.proconnect_email_domains == DEFAULT_PROCONNECT_EMAIL_DOMAINS
-        with pytest.raises(ValueError, match="make mirror-oauth2-proxy version=v7.15.5"):
-            validate_metabase_config(_metabase_ctx(), loaded)
+        assert loaded.proconnect_email_domains == expected_domains
+        assert validate_metabase_config(_metabase_ctx(), loaded) == expected_domains
 
     run_with_pulumi_mocks(DocumentIAMocks(), _check, project="metabase", stack="shared")
 
@@ -441,7 +457,11 @@ def test_validate_https_url_rejects_whitespace_and_control_chars(bad_url: str) -
 
 
 def test_secret_payload_validators_and_env_guard() -> None:
-    mb_valid = {"MB_DB_PASS": "p", "MB_ENCRYPTION_SECRET_KEY": "k"}
+    mb_valid = {
+        "MB_DB_PASS": "p",
+        "MB_ENCRYPTION_SECRET_KEY": "k",
+        "MB_SESSION_SECRET_KEY": "s",
+    }
     assert validate_metabase_secret_payload(mb_valid) == mb_valid
     assert len(compute_secret_checksum(mb_valid)) == 64
 
@@ -449,6 +469,11 @@ def test_secret_payload_validators_and_env_guard() -> None:
         "OAUTH2_PROXY_CLIENT_ID": "cid",
         "OAUTH2_PROXY_CLIENT_SECRET": "csec",
         "OAUTH2_PROXY_COOKIE_SECRET": _B64URL_32B_COOKIE_SECRET,
+        "OAUTH2_PROXY_FOOTER": build_oauth2_proxy_footer(
+            issuer_url=DEFAULT_PROCONNECT_ISSUER_URL,
+            client_id="cid",
+            metabase_hostname=DEFAULT_METABASE_HOSTNAME,
+        ),
     }
     assert validate_oauth2_proxy_secret_payload(o2p_valid) == o2p_valid
 
@@ -456,7 +481,11 @@ def test_secret_payload_validators_and_env_guard() -> None:
     with pytest.raises(ValueError, match="Violation moindre privilège"):
         validate_metabase_secret_payload({**mb_valid, "OAUTH2_PROXY_CLIENT_SECRET": "leak"})
     with pytest.raises(ValueError, match="Violation moindre privilège"):
+        validate_metabase_secret_payload({**mb_valid, "OAUTH2_PROXY_FOOTER": "leak"})
+    with pytest.raises(ValueError, match="Violation moindre privilège"):
         validate_oauth2_proxy_secret_payload({**o2p_valid, "MB_DB_PASS": "leak"})
+    with pytest.raises(ValueError, match="Violation moindre privilège"):
+        validate_oauth2_proxy_secret_payload({**o2p_valid, "MB_SESSION_SECRET_KEY": "leak"})
 
     # Clé manquante / inattendue
     with pytest.raises(ValueError, match="clés manquantes"):
@@ -468,8 +497,16 @@ def test_secret_payload_validators_and_env_guard() -> None:
     with pytest.raises(ValueError, match="Violation sécurité"):
         build_non_secret_env_vars({"MB_DB_PASS": "leak"})
     with pytest.raises(ValueError, match="Violation sécurité"):
+        build_non_secret_env_vars({"MB_SESSION_SECRET_KEY": "leak"})
+    with pytest.raises(ValueError, match="Violation sécurité"):
         build_non_secret_env_vars({"OAUTH2_PROXY_COOKIE_SECRET": "leak"})
+    with pytest.raises(ValueError, match="Violation sécurité"):
+        build_non_secret_env_vars({"OAUTH2_PROXY_FOOTER": "leak"})
 
+    assert "MB_SESSION_SECRET_KEY" in METABASE_SECRET_ALLOWED_KEYS
+    assert "MB_SESSION_SECRET_KEY" in OAUTH2_PROXY_SECRET_FORBIDDEN_KEYS
+    assert "OAUTH2_PROXY_FOOTER" in OAUTH2_PROXY_SECRET_ALLOWED_KEYS
+    assert "OAUTH2_PROXY_FOOTER" in METABASE_SECRET_FORBIDDEN_KEYS
     assert METABASE_SECRET_ALLOWED_KEYS.isdisjoint(METABASE_SECRET_FORBIDDEN_KEYS)
     assert OAUTH2_PROXY_SECRET_ALLOWED_KEYS.isdisjoint(OAUTH2_PROXY_SECRET_FORBIDDEN_KEYS)
 
@@ -481,6 +518,41 @@ def test_secret_payload_validators_and_env_guard() -> None:
     )
     parsed = json.loads(raw_docker)
     assert "rg.fr-par.scw.cloud" in parsed["auths"]
+
+
+def test_build_oauth2_proxy_footer() -> None:
+    footer = build_oauth2_proxy_footer(
+        issuer_url="https://auth.agentconnect.gouv.fr/api/v2",
+        client_id="client-id-123",
+        metabase_hostname="metabase.document-ia.beta.gouv.fr",
+    )
+    assert footer.startswith('<a href="/oauth2/sign_out?rd=')
+    assert footer.endswith('">Se déconnecter</a>')
+    assert "session%2Fend" in footer
+
+    href = footer.split('href="', 1)[1].split('"', 1)[0]
+    parsed_href = urlparse(href)
+    assert parsed_href.path == "/oauth2/sign_out"
+    rd_values = parse_qs(parsed_href.query)["rd"]
+    assert len(rd_values) == 1
+
+    end_session = urlparse(rd_values[0])
+    assert end_session.scheme == "https"
+    assert end_session.netloc == "auth.agentconnect.gouv.fr"
+    assert end_session.path == "/api/v2/session/end"
+    end_session_params = parse_qs(end_session.query)
+    assert end_session_params == {
+        "client_id": ["client-id-123"],
+        "post_logout_redirect_uri": ["https://metabase.document-ia.beta.gouv.fr/oauth2/sign_out"],
+    }
+
+    # Gestion du slash final sur issuer_url (pas de double slash `//session/end`)
+    footer_trailing_slash = build_oauth2_proxy_footer(
+        issuer_url="https://auth.agentconnect.gouv.fr/api/v2/",
+        client_id="client-id-123",
+        metabase_hostname="metabase.document-ia.beta.gouv.fr",
+    )
+    assert footer_trailing_slash == footer
 
 
 # ===========================================================================
@@ -508,6 +580,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         await resolve_output(resources["secrets"].oauth2_proxy_secret.id)
         await resolve_output(resources["secrets"].registry_pull_secret.id)
         await resolve_output(resources["secrets"].metabase_encryption_key.id)
+        await resolve_output(resources["secrets"].metabase_session_key.id)
         await resolve_output(resources["workloads"].metabase_deployment.id)
         await resolve_output(resources["workloads"].metabase_service.id)
         await resolve_output(resources["workloads"].oauth2_proxy_deployment.id)
@@ -519,7 +592,6 @@ def test_build_metabase_stack_full_nominal() -> None:
         await resolve_output(ingress_bundle.tls_option.id)
         await resolve_output(ingress_bundle.security_headers_middleware.id)
         await resolve_output(ingress_bundle.oauth2_forwardauth_middleware.id)
-        await resolve_output(ingress_bundle.oauth2_errors_middleware.id)
         await resolve_output(ingress_bundle.protected_ingress.id)
         await resolve_output(ingress_bundle.oauth2_ingress.id)
         assert ingress_bundle.public_ingress is not None
@@ -530,8 +602,13 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert ns is not None
         assert ns.inputs["metadata"]["name"] == "docia-metabase"
 
-        # 2. Secrets isolés + `MB_ENCRYPTION_SECRET_KEY` protégée
+        # 2. Secrets isolés + `MB_ENCRYPTION_SECRET_KEY` et `MB_SESSION_SECRET_KEY` protégées
         assert getattr(resources["secrets"].metabase_encryption_key, "_protect", None) is True
+        assert getattr(resources["secrets"].metabase_session_key, "_protect", None) is True
+        session_key_res = mocks.find_resource("metabase-session-key-documentia-shared")
+        assert session_key_res is not None
+        assert session_key_res.inputs["length"] == 32
+        assert session_key_res.inputs["special"] is False
         secrets_by_name = {
             r.inputs["metadata"]["name"]: r
             for r in mocks.resources_by_type("kubernetes:core/v1:Secret")
@@ -547,7 +624,11 @@ def test_build_metabase_stack_full_nominal() -> None:
         mb_sec_data = secrets_by_name[METABASE_SECRET_NAME].inputs["stringData"]
         if isinstance(mb_sec_data, dict) and "value" in mb_sec_data:
             mb_sec_data = mb_sec_data["value"]
-        assert set(mb_sec_data.keys()) == {"MB_DB_PASS", "MB_ENCRYPTION_SECRET_KEY"}
+        assert set(mb_sec_data.keys()) == {
+            "MB_DB_PASS",
+            "MB_ENCRYPTION_SECRET_KEY",
+            "MB_SESSION_SECRET_KEY",
+        }
 
         o2p_sec_data = secrets_by_name[OAUTH2_PROXY_SECRET_NAME].inputs["stringData"]
         if isinstance(o2p_sec_data, dict) and "value" in o2p_sec_data:
@@ -556,7 +637,10 @@ def test_build_metabase_stack_full_nominal() -> None:
             "OAUTH2_PROXY_CLIENT_ID",
             "OAUTH2_PROXY_CLIENT_SECRET",
             "OAUTH2_PROXY_COOKIE_SECRET",
+            "OAUTH2_PROXY_FOOTER",
         }
+        assert "/oauth2/sign_out?rd=" in o2p_sec_data["OAUTH2_PROXY_FOOTER"]
+        assert "session%2Fend" in o2p_sec_data["OAUTH2_PROXY_FOOTER"]
 
         # 3. Workloads `metabase` & `oauth2-proxy`
         deploys = {
@@ -608,9 +692,13 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert mb_env["MB_PASSWORD_LENGTH"] == "12"
         assert mb_env["MB_SITE_URL"] == "https://metabase.document-ia.beta.gouv.fr"
         assert mb_env["HOME"] == "/tmp"
-        assert mb_env["JAVA_OPTS"] == "-Djava.io.tmpdir=/tmp -Duser.home=/tmp"
+        assert (
+            mb_env["JAVA_OPTS"]
+            == "-Djava.io.tmpdir=/tmp -Duser.home=/tmp -XX:MaxRAMPercentage=75.0"
+        )
         assert "MB_DB_PASS" not in mb_env
         assert "MB_ENCRYPTION_SECRET_KEY" not in mb_env
+        assert "MB_SESSION_SECRET_KEY" not in mb_env
 
         # 3b. oauth2-proxy Deployment
         o2p_spec = deploys[OAUTH2_PROXY_APP_NAME].inputs["spec"]
@@ -658,9 +746,12 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert o2p_env["OAUTH2_PROXY_COOKIE_SAMESITE"] == "lax"
         assert o2p_env["OAUTH2_PROXY_COOKIE_EXPIRE"] == "12h"
         assert o2p_env["OAUTH2_PROXY_COOKIE_REFRESH"] == "1h"
-        assert o2p_env["OAUTH2_PROXY_WHITELIST_DOMAINS"] == "metabase.document-ia.beta.gouv.fr"
-        assert o2p_env["OAUTH2_PROXY_SKIP_PROVIDER_BUTTON"] == "false"
-        assert "/oauth2/sign_out" in o2p_env["OAUTH2_PROXY_FOOTER"]
+        assert (
+            o2p_env["OAUTH2_PROXY_WHITELIST_DOMAINS"]
+            == "metabase.document-ia.beta.gouv.fr,auth.agentconnect.gouv.fr"
+        )
+        assert o2p_env["OAUTH2_PROXY_SKIP_PROVIDER_BUTTON"] == "true"
+        assert "OAUTH2_PROXY_FOOTER" not in o2p_env
         assert "OAUTH2_PROXY_CLIENT_SECRET" not in o2p_env
         assert "OAUTH2_PROXY_COOKIE_SECRET" not in o2p_env
 
@@ -711,7 +802,7 @@ def test_build_metabase_stack_full_nominal() -> None:
         )
         assert o2p_np["egress"][0]["ports"] == [{"protocol": "TCP", "port": 443}]
 
-        # 6. Traefik v3 Option 1B : TLSOption + 3 Middlewares + 3 Ingresses
+        # 6. Traefik v3 Option 1B : TLSOption + 2 Middlewares + 3 Ingresses
         crds = {
             r.inputs["metadata"]["name"]: r
             for r in mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:TLSOption")
@@ -721,28 +812,19 @@ def test_build_metabase_stack_full_nominal() -> None:
             TLS_OPTION_NAME,
             SECURITY_HEADERS_MIDDLEWARE_NAME,
             OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME,
-            OAUTH2_ERRORS_MIDDLEWARE_NAME,
         }
         assert crds[TLS_OPTION_NAME].inputs["spec"]["minVersion"] == "VersionTLS12"
         assert crds[TLS_OPTION_NAME].inputs["spec"]["sniStrict"] is True
         assert crds[TLS_OPTION_NAME].inputs["spec"]["cipherSuites"] == list(ANSSI_TLS_CIPHER_SUITES)
 
         fa_spec = crds[OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME].inputs["spec"]["forwardAuth"]
-        assert (
-            fa_spec["address"]
-            == "http://oauth2-proxy.docia-metabase.svc.cluster.local:4180/oauth2/auth"
-        )
+        assert fa_spec["address"] == "http://oauth2-proxy.docia-metabase.svc.cluster.local:4180/"
         assert fa_spec["trustForwardHeader"] is True
         assert set(fa_spec["authResponseHeaders"]) == {
             "X-Auth-Request-User",
             "X-Auth-Request-Email",
             "Set-Cookie",
         }
-
-        err_spec = crds[OAUTH2_ERRORS_MIDDLEWARE_NAME].inputs["spec"]["errors"]
-        assert err_spec["status"] == ["401"]
-        assert err_spec["service"] == {"name": "oauth2-proxy", "port": 4180}
-        assert err_spec["query"] == "/oauth2/sign_in"
 
         ingresses = {
             r.inputs["metadata"]["name"]: r
@@ -759,7 +841,6 @@ def test_build_metabase_stack_full_nominal() -> None:
         assert prot_ann["cert-manager.io/cluster-issuer"] == "letsencrypt-prod"
         assert prot_ann["traefik.ingress.kubernetes.io/router.middlewares"] == (
             "docia-metabase-docia-security-headers@kubernetescrd,"
-            "docia-metabase-docia-oauth2-errors@kubernetescrd,"
             "docia-metabase-docia-oauth2-forwardauth@kubernetescrd"
         )
         assert ingresses[METABASE_INGRESS_NAME].inputs["spec"]["tls"] == [

@@ -20,7 +20,6 @@ TRAEFIK_API_VERSION = "traefik.io/v1alpha1"
 TLS_OPTION_NAME = "docia-tls-options"
 SECURITY_HEADERS_MIDDLEWARE_NAME = "docia-security-headers"
 OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME = "docia-oauth2-forwardauth"
-OAUTH2_ERRORS_MIDDLEWARE_NAME = "docia-oauth2-errors"
 
 METABASE_INGRESS_NAME = "docia-metabase-ingress"
 METABASE_OAUTH2_INGRESS_NAME = "docia-metabase-oauth2-ingress"
@@ -58,7 +57,6 @@ class MetabaseIngressBundle:
     tls_option: k8s.apiextensions.CustomResource
     security_headers_middleware: k8s.apiextensions.CustomResource
     oauth2_forwardauth_middleware: k8s.apiextensions.CustomResource
-    oauth2_errors_middleware: k8s.apiextensions.CustomResource
     protected_ingress: k8s.networking.v1.Ingress
     oauth2_ingress: k8s.networking.v1.Ingress
     public_ingress: k8s.networking.v1.Ingress | None
@@ -106,7 +104,7 @@ def create_metabase_ingress(
     network_policies: MetabaseNetworkPoliciesBundle,
     k8s_provider: k8s.Provider,
 ) -> MetabaseIngressBundle | None:
-    """Provisionne TLSOption ANSSI, Middlewares ForwardAuth/Errors et les Ingresses Traefik v3."""
+    """Provisionne TLSOption ANSSI, Middlewares ForwardAuth et les Ingresses Traefik v3."""
     if not cfg.ingress_enabled:
         return None
 
@@ -159,8 +157,10 @@ def create_metabase_ingress(
         opts=crd_opts,
     )
 
-    # 3. Middleware ForwardAuth natif Traefik -> oauth2-proxy /oauth2/auth
-    #    Retourne 202 si la session cookie ProConnect est valide, sinon 401.
+    # 3. Middleware ForwardAuth natif Traefik -> oauth2-proxy /
+    #    Avec OAUTH2_PROXY_UPSTREAMS=static://202 et OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true :
+    #    retourne 202 si la session cookie ProConnect est valide, sinon 302 direct vers ProConnect
+    #    (sans jamais intercepter les 401 applicatifs renvoyés par Metabase).
     oauth2_forwardauth_middleware = k8s.apiextensions.CustomResource(
         ctx.resource_name("traefik-mw", "oauth2-forwardauth"),
         api_version=TRAEFIK_API_VERSION,
@@ -174,7 +174,7 @@ def create_metabase_ingress(
             "forwardAuth": {
                 "address": (
                     f"http://{OAUTH2_PROXY_APP_NAME}.{namespace}.svc.cluster.local:"
-                    f"{OAUTH2_PROXY_PORT}/oauth2/auth"
+                    f"{OAUTH2_PROXY_PORT}/"
                 ),
                 "trustForwardHeader": True,
                 "authResponseHeaders": [
@@ -190,40 +190,12 @@ def create_metabase_ingress(
         ),
     )
 
-    # 4. Middleware Errors Traefik : intercepte 401 de ForwardAuth et sert /oauth2/sign_in
-    #    (un 403 pour domaine email non autorisé reste un 403 sans boucle de redirection).
-    oauth2_errors_middleware = k8s.apiextensions.CustomResource(
-        ctx.resource_name("traefik-mw", "oauth2-errors"),
-        api_version=TRAEFIK_API_VERSION,
-        kind="Middleware",
-        metadata=k8s.meta.v1.ObjectMetaArgs(
-            name=OAUTH2_ERRORS_MIDDLEWARE_NAME,
-            namespace=namespace,
-            labels=labels,
-        ),
-        spec={
-            "errors": {
-                "status": ["401"],
-                "service": {
-                    "name": OAUTH2_PROXY_APP_NAME,
-                    "port": OAUTH2_PROXY_PORT,
-                },
-                "query": "/oauth2/sign_in",
-            }
-        },
-        opts=pulumi.ResourceOptions(
-            provider=k8s_provider,
-            depends_on=[namespace_resource, oauth2_proxy_service],
-        ),
-    )
-
     tls_secret_name = f"docia-{ctx.env}-metabase-tls"
     tls_options_ref = f"{namespace}-{TLS_OPTION_NAME}@kubernetescrd"
     sec_headers_ref = f"{namespace}-{SECURITY_HEADERS_MIDDLEWARE_NAME}@kubernetescrd"
-    oauth2_errors_ref = f"{namespace}-{OAUTH2_ERRORS_MIDDLEWARE_NAME}@kubernetescrd"
     oauth2_forwardauth_ref = f"{namespace}-{OAUTH2_FORWARDAUTH_MIDDLEWARE_NAME}@kubernetescrd"
 
-    protected_middlewares = f"{sec_headers_ref},{oauth2_errors_ref},{oauth2_forwardauth_ref}"
+    protected_middlewares = f"{sec_headers_ref},{oauth2_forwardauth_ref}"
 
     shared_tls = [
         k8s.networking.v1.IngressTLSArgs(
@@ -238,7 +210,6 @@ def create_metabase_ingress(
         tls_option,
         security_headers_middleware,
         oauth2_forwardauth_middleware,
-        oauth2_errors_middleware,
     ]
     if network_policies.cert_manager_http01 is not None:
         common_deps.append(network_policies.cert_manager_http01)
@@ -248,7 +219,7 @@ def create_metabase_ingress(
         depends_on=common_deps,
     )
 
-    # 5. Ingress protégé (/) -> metabase:3000 derrière ForwardAuth + Errors + SecurityHeaders
+    # 4. Ingress protégé (/) -> metabase:3000 derrière SecurityHeaders + ForwardAuth
     #    Porte l'annotation cert-manager.io/cluster-issuer (un seul contrôleur pour le secret TLS).
     protected_ingress = k8s.networking.v1.Ingress(
         ctx.resource_name("ingress", "metabase"),
@@ -279,7 +250,7 @@ def create_metabase_ingress(
         opts=ingress_opts,
     )
 
-    # 6. Ingress OAuth2 (/oauth2) -> oauth2-proxy:4180 (SANS ForwardAuth pour éviter la boucle)
+    # 5. Ingress OAuth2 (/oauth2) -> oauth2-proxy:4180 (SANS ForwardAuth pour éviter la boucle)
     oauth2_ingress = k8s.networking.v1.Ingress(
         ctx.resource_name("ingress", "metabase-oauth2"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -308,7 +279,7 @@ def create_metabase_ingress(
         opts=ingress_opts,
     )
 
-    # 7. Ingress dashboards publics (conditionnel, SANS ForwardAuth, préfixes stricts sans regex)
+    # 6. Ingress dashboards publics (conditionnel, SANS ForwardAuth, préfixes stricts sans regex)
     public_ingress: k8s.networking.v1.Ingress | None = None
     if cfg.public_dashboards_enabled:
         public_ingress = k8s.networking.v1.Ingress(
@@ -344,7 +315,6 @@ def create_metabase_ingress(
         tls_option=tls_option,
         security_headers_middleware=security_headers_middleware,
         oauth2_forwardauth_middleware=oauth2_forwardauth_middleware,
-        oauth2_errors_middleware=oauth2_errors_middleware,
         protected_ingress=protected_ingress,
         oauth2_ingress=oauth2_ingress,
         public_ingress=public_ingress,
