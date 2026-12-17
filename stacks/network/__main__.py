@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -12,7 +11,13 @@ import pulumi
 import pulumi.dynamic
 import pulumiverse_scaleway as scaleway
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    export_stack_data,
+    export_stack_secrets,
+    load_cidr_list_config,
+    validate_public_ipv4_cidrs,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -27,19 +32,6 @@ _DEFAULT_GATEWAY_TYPE_PROD = "VPC-GW-M"
 _DEFAULT_BASTION_PORT = 61000
 _MIN_CUSTOM_BASTION_PORT = 1024
 _MAX_CUSTOM_BASTION_PORT = 59999
-_MIN_BASTION_IPV4_PREFIXLEN = 16
-
-_DISALLOWED_BASTION_IPV4_NETS: tuple[ipaddress.IPv4Network, ...] = (
-    ipaddress.IPv4Network("0.0.0.0/8"),  # This network / unspecified
-    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918
-    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
-    ipaddress.IPv4Network("127.0.0.0/8"),  # Loopback
-    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local
-    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918
-    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
-    ipaddress.IPv4Network("224.0.0.0/4"),  # Multicast
-    ipaddress.IPv4Network("240.0.0.0/4"),  # Reserved / broadcast
-)
 
 _ALLOWED_GATEWAY_TYPES: frozenset[str] = frozenset(
     {"VPC-GW-S", "VPC-GW-M", "VPC-GW-L", "VPC-GW-XL"}
@@ -322,23 +314,11 @@ def load_network_config(config: pulumi.Config, *, is_prod: bool = False) -> Netw
     raw_bastion_port = config.get_int("bastion_port")
     bastion_port = _DEFAULT_BASTION_PORT if raw_bastion_port is None else raw_bastion_port
 
-    raw_allowed_ips = config.get_object("bastion_allowed_ips")
-    bastion_allowed_ips: tuple[str, ...] | None
-    if raw_allowed_ips is None:
-        bastion_allowed_ips = None
-    else:
-        if not isinstance(raw_allowed_ips, list):
-            raise ValueError(
-                "network:bastion_allowed_ips doit être une liste de CIDRs (list[str])."
-            )
-        parsed_entries: list[str] = []
-        for entry in raw_allowed_ips:
-            if not isinstance(entry, str):
-                raise ValueError(
-                    "network:bastion_allowed_ips doit contenir uniquement des CIDRs de type str."
-                )
-            parsed_entries.append(entry)
-        bastion_allowed_ips = tuple(parsed_entries)
+    bastion_allowed_ips = load_cidr_list_config(
+        config,
+        "bastion_allowed_ips",
+        field_name="network:bastion_allowed_ips",
+    )
 
     return NetworkStackConfig(
         base_env=base_env,
@@ -355,16 +335,6 @@ def _is_valid_scaleway_bastion_port(port: int) -> bool:
         _MIN_CUSTOM_BASTION_PORT <= port <= _MAX_CUSTOM_BASTION_PORT
         or port == _DEFAULT_BASTION_PORT
     )
-
-
-def _parse_strict_ipv4_cidr(cidr: str) -> ipaddress.IPv4Network:
-    """Valide qu'un CIDR IPv4 est strictement formé (préfixe explicite, sans bits hôte)."""
-    if not isinstance(cidr, str) or not cidr or cidr != cidr.strip() or "/" not in cidr:
-        raise ValueError(f"CIDR IPv4 strict invalide dans bastion_allowed_ips : {cidr!r}")
-    try:
-        return ipaddress.IPv4Network(cidr, strict=True)
-    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError) as exc:
-        raise ValueError(f"CIDR IPv4 strict invalide dans bastion_allowed_ips : {cidr!r}") from exc
 
 
 def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> tuple[str, ...] | None:
@@ -406,43 +376,14 @@ def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> tuple
             f"(reçu : {cfg.bastion_port!r})."
         )
 
-    parsed_networks: list[ipaddress.IPv4Network] = []
-    if cfg.bastion_allowed_ips is not None:
-        if isinstance(cfg.bastion_allowed_ips, str):
-            raise ValueError(
-                "bastion_allowed_ips doit être une séquence de CIDRs, pas une chaîne brute."
-            )
-        if cfg.bastion_enabled and len(cfg.bastion_allowed_ips) == 0:
-            raise ValueError(
-                "Garde-fou sécurité Bastion (fail-closed) : bastion_allowed_ips ne peut pas être "
-                "une liste vide lorsque bastion_enabled=True (Scaleway interpréterait une valeur "
-                "absente comme 0.0.0.0/0 ; fournissez une allowlist IPv4 explicite ou définissez "
-                "bastion_enabled=False)."
-            )
-        for cidr in cfg.bastion_allowed_ips:
-            parsed_networks.append(_parse_strict_ipv4_cidr(cidr))
-
-    if cfg.bastion_enabled:
-        if not parsed_networks:
-            raise ValueError(
-                "Garde-fou sécurité Bastion (fail-closed) : bastion_allowed_ips est obligatoire "
-                "et non vide lorsque bastion_enabled=True (tous environnements)."
-            )
-        for net in parsed_networks:
-            if net.prefixlen < _MIN_BASTION_IPV4_PREFIXLEN:
-                raise ValueError(
-                    "Garde-fou sécurité Bastion (fail-closed) : préfixe CIDR trop large dans "
-                    f"bastion_allowed_ips (minimum /{_MIN_BASTION_IPV4_PREFIXLEN}, reçu : {net})."
-                )
-            if any(net.overlaps(blocked) for blocked in _DISALLOWED_BASTION_IPV4_NETS):
-                raise ValueError(
-                    "Garde-fou sécurité Bastion (fail-closed) : plage IPv4 non routable/privée "
-                    f"interdite dans bastion_allowed_ips (reçu : {net})."
-                )
-
+    validated_cidrs = validate_public_ipv4_cidrs(
+        cfg.bastion_allowed_ips,
+        field_name="bastion_allowed_ips",
+        require_non_empty=cfg.bastion_enabled,
+    )
     if cfg.bastion_allowed_ips is None:
         return None
-    return tuple(dict.fromkeys(str(net) for net in parsed_networks))
+    return validated_cidrs
 
 
 def _resolve_base_str(base_output: Mapping[str, object], key: str) -> str:

@@ -9,9 +9,9 @@ This document describes the automated continuous deployment (CD) architecture fo
 1. **Zero Scaleway secrets and zero self-hosted runners on Pull Requests**:
    - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`) on GitHub-hosted `ubuntu-latest` runners (`robin.yml` is triggered manually only via `/robin` PR comments).
    - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
-2. **Maximum GitHub-hosted runner usage (`ubuntu-latest`), minimal private VPC ARC surface**:
-   - **10 out of 12 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`, `evals`, `metabase`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
-   - **Only 2 stacks** (`postgres_main` and `postgres_analytics`) require private `TCP/5432` access inside the Scaleway VPC and execute on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) with `MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1` (no SSH bastion required in CI/CD; the SSH bastion remains reserved for local development and break-glass recovery).
+2. **Strict Scaleway API vs. Private VPC / Kubernetes API runner separation (`SEC-04`)**:
+   - **6 out of 13 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`) communicate exclusively with the public Scaleway Control API (`TCP/443`) and execute on GitHub-hosted **`ubuntu-latest`** runners. Keeping Layer 3A `stacks/cluster` on `ubuntu-latest` ensures Kapsule control plane, node pool, and `scaleway.kubernetes.Acl` management remains available even during day-0 bootstrap or ARC recovery.
+   - **7 stacks** require either private `TCP/5432` VPC access (`postgres_main`, `postgres_analytics`) or Kubernetes API Server `TCP/6443` access locked behind `scaleway.kubernetes.Acl` (`cluster_addons`, `apps`, `evals`, `dbt`, `metabase`), and execute exclusively on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) covered by `scaleway_ranges=True` and confined on egress `TCP/6443` to their own cluster's exact `apiserver_url` FQDN via `CiliumNetworkPolicy`.
 3. **Strict GitHub Actions hardening (Policy D7 & OWASP)**:
    - `permissions: {}` at workflow scope; minimal `contents: read` at job scope.
    - `secrets: inherit` is strictly restricted to local reusable workflows (`./.github/workflows/_reusable-*.yml`), where GitHub Actions requires it to resolve GitHub Environment secrets declared on called jobs (never used for external workflows).
@@ -30,19 +30,19 @@ This document describes the automated continuous deployment (CD) architecture fo
 | Target | Git Trigger | Tag Regex & Ancestor Guard (`scripts/verify_release_tag.sh`) | GitHub Environment | Stacks Deployed (DAG) | Private VPC ARC Runner |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Pull Request** | `pull_request` → `develop` (`robin.yml`: manual `/robin` comment only) | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`; `robin` manual via `/robin`) | None (`ubuntu-latest` only) |
-| **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `network/staging`) | `docia-arc-staging` (`postgres_main`) |
-| **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
-| **Shared + Prod + dbt + metabase** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` & `metabase` (`shared`)**: `dbt` ∥ `metabase` (depend on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-prod` (`postgres_analytics` + `postgres_main`) |
+| **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `cluster_addons/staging`, `network/staging`) | `docia-arc-staging` (`cluster_addons`, `postgres_main`, `apps`, `evals`) |
+| **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`cluster_addons`, `postgres_main`, `apps`) |
+| **Shared + Prod + dbt + metabase** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps`<br>**3. `dbt` & `metabase` (`shared`)**: `dbt` ∥ `metabase` (depend on `postgres_analytics`, `network/prod`, `cluster/prod`, `cluster_addons/prod`) | `docia-arc-prod` (`postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, `metabase`) |
 
 ### ARC Runner Isolation & Accepted Residual Risk (`SEC-02`)
 
 - **Strict environment boundary (`production` secrets never touch `staging`)**:
   - `deploy-prod.yml` executes both `postgres_analytics` (`_reusable-deploy-shared.yml`) and `postgres_main` (`_reusable-deploy-env.yml`) exclusively on **`docia-arc-prod`**.
-  - `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24`) is enforced fail-closed to **`prod` only** (`stacks/cluster/arc.py`): `docia-arc-staging` and `docia-arc-sandbox` have zero `NetworkPolicy` egress to `pg-analytics`.
+  - `cluster_addons:arc_analytics_subnet_cidr` (`172.16.0.0/24`) is enforced fail-closed to **`prod` only** (`stacks/cluster_addons/arc.py`): `docia-arc-staging` and `docia-arc-sandbox` have zero `NetworkPolicy` egress to `pg-analytics`.
 - **Initial bootstrap prerequisite**:
-  - Initial stack creations are always performed manually before CI/CD takes over. In particular, `make up stack=cluster env=prod` must be run once manually to provision `docia-arc-prod` before triggering the first `deploy-prod.yml` release (since `deploy-shared` → `postgres-analytics` executes before `deploy-prod` → `cluster`).
+  - Initial stack creations are always performed manually before CI/CD takes over. In particular, `make up stack=cluster env=prod && make up stack=cluster_addons env=prod` must be run once manually to provision `docia-arc-prod` before triggering the first `deploy-prod.yml` release (since `deploy-shared` → `postgres-analytics` executes before `deploy-prod` → `cluster` → `cluster-addons`).
 - **Accepted residual risk (shared GitHub App)**:
-  - Due to organizational constraints, a single GitHub App is currently shared across `staging`, `sandbox`, and `prod` (each cluster registers a unique `runnerScaleSetName`: `docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`, and each stack encrypts `cluster:arc_github_app_private_key` with its own Pulumi `encryptionsalt`).
+  - Due to organizational constraints, a single GitHub App is currently shared across `staging`, `sandbox`, and `prod` (each cluster registers a unique `runnerScaleSetName`: `docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`, and each stack encrypts `cluster_addons:arc_github_app_private_key` with its own Pulumi `encryptionsalt`).
   - **Risk**: Compromising the Kubernetes secret `arc-github-app-secret` in `staging` or `sandbox` would expose the shared GitHub App private key (`Administration: write` on `etalab-ia/document-ia-infra`), theoretically allowing an attacker to register a rogue runner on `docia-arc-prod`.
   - **Target mitigation**: Provision two separate GitHub Apps (`nonprod` for `staging`/`sandbox` and `prod` for `prod`) once organizationally approved.
 
@@ -59,7 +59,7 @@ flowchart TD
     end
 
     DEV --> STG_DAG
-    STG_DAG --> EVALS["deploy-evals: evals (shared, ubuntu-latest)"]
+    STG_DAG --> EVALS["deploy-evals: evals (shared, docia-arc-staging)"]
     SBX --> VER_SBX["verify_release_tag.sh sandbox<br/>Regex + is-ancestor origin/sandbox"] --> SBX_DAG
     PRD --> VER_PRD["verify_release_tag.sh prod<br/>Regex + is-ancestor origin/main"] --> SHARED_DAG
 
@@ -70,31 +70,34 @@ flowchart TD
     end
 
     SHARED_DAG --> PRD_DAG
-    PRD_DAG --> DBT["deploy-dbt: dbt (shared, ubuntu-latest)"]
-    PRD_DAG --> META["deploy-metabase: metabase (shared, ubuntu-latest)"]
+    PRD_DAG --> DBT["deploy-dbt: dbt (shared, docia-arc-prod)"]
+    PRD_DAG --> META["deploy-metabase: metabase (shared, docia-arc-prod)"]
 
     subgraph STG_DAG["Reusable: _reusable-deploy-env.yml (env=staging)"]
         SN["network (ubuntu-latest)"] --> SD["data (ubuntu-latest)"]
         SN --> SC["cluster (ubuntu-latest)"]
+        SC --> SCA["cluster_addons (docia-arc-staging)"]
         SD --> SP["postgres_main (docia-arc-staging)<br/>MAIN_DB_DIRECT_CONNECT=1"]
-        SC --> SP
-        SP --> SA["apps (ubuntu-latest)"]
+        SCA --> SP
+        SP --> SA["apps (docia-arc-staging)"]
     end
 
     subgraph SBX_DAG["Reusable: _reusable-deploy-env.yml (env=sandbox)"]
         BN["network (ubuntu-latest)"] --> BD["data (ubuntu-latest)"]
         BN --> BC["cluster (ubuntu-latest)"]
+        BC --> BCA["cluster_addons (docia-arc-sandbox)"]
         BD --> BP["postgres_main (docia-arc-sandbox)<br/>MAIN_DB_DIRECT_CONNECT=1"]
-        BC --> BP
-        BP --> BA["apps (ubuntu-latest)"]
+        BCA --> BP
+        BP --> BA["apps (docia-arc-sandbox)"]
     end
 
     subgraph PRD_DAG["Reusable: _reusable-deploy-env.yml (env=prod)"]
         PN["network (ubuntu-latest)"] --> PD["data (ubuntu-latest)"]
         PN --> PC["cluster (ubuntu-latest)"]
+        PC --> PCA["cluster_addons (docia-arc-prod)"]
         PD --> PP["postgres_main (docia-arc-prod)<br/>MAIN_DB_DIRECT_CONNECT=1"]
-        PC --> PP
-        PP --> PA["apps (ubuntu-latest)"]
+        PCA --> PP
+        PP --> PA["apps (docia-arc-prod)"]
     end
 ```
 

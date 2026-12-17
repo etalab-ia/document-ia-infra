@@ -243,7 +243,7 @@ def test_deploy_steps_pass_github_token() -> None:
                     "GITHUB_TOKEN: ${{ github.token }}"
                 )
                 checked_steps += 1
-    assert checked_steps == 12
+    assert checked_steps == 13
 
 
 # =============================================================================
@@ -252,11 +252,18 @@ def test_deploy_steps_pass_github_token() -> None:
 
 
 def test_reusable_deploy_env_dag_and_runners() -> None:
-    """Vérifie le DAG parallélisé (data || cluster) et l'usage du runner ARC sur postgres-main."""
+    """Vérifie le DAG Layer 3A/3B (cluster ubuntu-latest -> cluster-addons/pg/apps sur ARC)."""
     data = _load_yaml(WORKFLOWS_DIR / "_reusable-deploy-env.yml")
     jobs = data["jobs"]
 
-    assert set(jobs.keys()) == {"network", "data", "cluster", "postgres-main", "apps"}
+    assert set(jobs.keys()) == {
+        "network",
+        "data",
+        "cluster",
+        "cluster-addons",
+        "postgres-main",
+        "apps",
+    }
     assert "needs" not in jobs["network"]
     assert jobs["network"]["runs-on"] == "ubuntu-latest"
 
@@ -267,11 +274,15 @@ def test_reusable_deploy_env_dag_and_runners() -> None:
     assert jobs["cluster"]["runs-on"] == "ubuntu-latest"
     assert jobs["cluster"]["timeout-minutes"] == 45
 
-    assert jobs["postgres-main"]["needs"] == ["data", "cluster"]
+    assert jobs["cluster-addons"]["needs"] == ["network", "cluster"]
+    assert jobs["cluster-addons"]["runs-on"] == "${{ inputs.arc_runner }}"
+    assert jobs["cluster-addons"]["timeout-minutes"] == 45
+
+    assert jobs["postgres-main"]["needs"] == ["data", "cluster-addons"]
     assert jobs["postgres-main"]["runs-on"] == "${{ inputs.arc_runner }}"
 
-    assert jobs["apps"]["needs"] == ["data", "cluster", "postgres-main"]
-    assert jobs["apps"]["runs-on"] == "ubuntu-latest"
+    assert jobs["apps"]["needs"] == ["data", "cluster", "cluster-addons", "postgres-main"]
+    assert jobs["apps"]["runs-on"] == "${{ inputs.arc_runner }}"
 
 
 def test_reusable_deploy_shared_dag_and_runners() -> None:
@@ -313,7 +324,7 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     deploy_evals = staging["jobs"]["deploy-evals"]
     assert deploy_evals["name"] == "Deploy evals (shared)"
     assert deploy_evals["needs"] == ["deploy-staging"]
-    assert deploy_evals["runs-on"] == "ubuntu-latest"
+    assert deploy_evals["runs-on"] == "docia-arc-staging"
     assert deploy_evals["timeout-minutes"] == 30
     assert deploy_evals["environment"] == "staging"
     assert deploy_evals["permissions"] == {"contents": "read"}
@@ -390,7 +401,7 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
 
     deploy_dbt = prod["jobs"]["deploy-dbt"]
     assert deploy_dbt["needs"] == ["verify-release-tag", "deploy-shared", "deploy-prod"]
-    assert deploy_dbt["runs-on"] == "ubuntu-latest"
+    assert deploy_dbt["runs-on"] == "docia-arc-prod"
     assert deploy_dbt["timeout-minutes"] == 30
     assert deploy_dbt["environment"] == "production"
     assert deploy_dbt["permissions"] == {"contents": "read"}
@@ -410,7 +421,7 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     deploy_metabase = prod["jobs"]["deploy-metabase"]
     assert deploy_metabase["name"] == "Deploy metabase (shared)"
     assert deploy_metabase["needs"] == ["verify-release-tag", "deploy-shared", "deploy-prod"]
-    assert deploy_metabase["runs-on"] == "ubuntu-latest"
+    assert deploy_metabase["runs-on"] == "docia-arc-prod"
     assert deploy_metabase["timeout-minutes"] == 30
     assert deploy_metabase["environment"] == "production"
     assert deploy_metabase["permissions"] == {"contents": "read"}
@@ -1039,3 +1050,98 @@ def test_robin_workflow_triggers_only_on_manual_robin_comment() -> None:
     assert "github.event.comment.body == '/robin'" in condition
     assert "startsWith(github.event.comment.body, '/robin ')" in condition
     assert "pull_request" not in review_job.get("concurrency", {}).get("group", "")
+
+
+# =============================================================================
+# 5. Tests fonctionnels de scripts/with_k8s_access.sh (preflight ACL SEC-04)
+# =============================================================================
+
+WITH_K8S_SCRIPT = REPO_ROOT / "scripts" / "with_k8s_access.sh"
+
+
+def _run_with_k8s(
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+    }
+    if extra_env:
+        clean_env.update(extra_env)
+    return subprocess.run(
+        ["bash", str(WITH_K8S_SCRIPT), *args],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("cmd", "stack", "env_name"),
+    [
+        ("invalid", "apps", "staging"),
+        ("preview", "unknown", "staging"),
+        ("preview", "cluster_addons", "shared"),
+        ("preview", "apps", "shared"),
+        ("preview", "evals", "staging"),
+        ("preview", "dbt", "prod"),
+        ("preview", "metabase", "prod"),
+    ],
+)
+def test_with_k8s_access_rejects_invalid_args(cmd: str, stack: str, env_name: str) -> None:
+    result = _run_with_k8s([cmd, stack, env_name])
+    assert result.returncode != 0
+    assert "❌" in result.stderr
+
+
+def test_with_k8s_access_direct_connect_bypass(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "pulumi.log"
+    _make_executable(
+        bin_dir / "pulumi",
+        f'#!/usr/bin/env bash\necho "$@" >> "{log_file}"\nexit 0\n',
+    )
+    result = _run_with_k8s(
+        ["preview", "cluster_addons", "staging"],
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "K8S_DIRECT_CONNECT": "1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "K8S_DIRECT_CONNECT=1" in result.stdout
+    logged = log_file.read_text(encoding="utf-8")
+    assert "stack select staging --create" in logged
+    assert "preview --stack staging --diff" in logged
+
+
+def test_with_k8s_access_fails_fast_with_break_glass_help_when_blocked(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_executable(
+        bin_dir / "pulumi",
+        (
+            "#!/usr/bin/env bash\n"
+            'if [[ "$*" == *"stack output stack_data"* ]]; then\n'
+            '  printf "%s\\n" "{\\"apiserver_url\\":\\"https://127.0.0.1:6443\\"}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n"
+        ),
+    )
+    result = _run_with_k8s(
+        ["up", "apps", "staging"],
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "K8S_PREFLIGHT_TIMEOUT_SECONDS": "1",
+        },
+    )
+    assert result.returncode != 0
+    assert "API Server Kubernetes (staging) inaccessible" in result.stderr
+    assert "cluster:k8s_api_allowed_cidrs[0]" in result.stderr
+    assert "make up stack=cluster env=staging" in result.stderr
+    assert "config rm --stack staging cluster:k8s_api_allowed_cidrs" in result.stderr

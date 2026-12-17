@@ -151,7 +151,9 @@ flowchart TD
     L1C["Layer 1C : stacks/observability (shared — 0 SSH)<br/>Dashboards Grafana (IAM SSO), AlertManager (100 % Webhook), Loki Ruler"]
     L2["Layer 2 : stacks/data (staging / sandbox / prod — 0 SSH)<br/>S3 documents isolé (SSE-S3, RGPD 7j), PG 16 Main privé, Redis 8.6.6 TLS"]
     L2B["Layer 2B : stacks/postgres_main (staging / sandbox / prod — via Bastion)<br/>RBAC déclaratif PG 16 Main (docia_&lt;env&gt;_worker sur objets docia_&lt;env&gt;_api)"]
-    L34["Layers 3 → 4<br/>stacks/cluster → stacks/apps"]
+    L3A["Layer 3A : stacks/cluster (staging / sandbox / prod — Scaleway API :443)<br/>Kapsule Cilium, Node Pools privés, ACL API :6443 (SEC-04)"]
+    L3B["Layer 3B : stacks/cluster_addons (staging / sandbox / prod — ARC / K8s :6443)<br/>Namespaces, Traefik, cert-manager, KEDA, Alloy, ARC (+ CNP :6443)"]
+    L4["Layers 4 / 4B / 4C / 4D (ARC / K8s :6443)<br/>stacks/apps · stacks/dbt · stacks/evals · stacks/metabase"]
 
     L0 --> L1A
     L0 --> L1B1
@@ -163,9 +165,12 @@ flowchart TD
     L1B1 -- "Invariant sécurité : VPC ACLs actives avant Layer 2/3/4" --> L2
     L1A -- "pgw_public_ip (Bastion :61000)" --> L2B
     L2 -- "pg_main_private_host, pg_main_*" --> L2B
-    L1A --> L34
-    L2 --> L34
-    L2B --> L34
+    L1A --> L3A
+    L3A --> L3B
+    L1A --> L3B
+    L3B --> L4
+    L2 --> L4
+    L2B --> L4
 ```
 
 | Étape | Stack & environnement | Dépendances amont | Commande |
@@ -178,8 +183,13 @@ flowchart TD
 | **6. Layer 1C** | `stacks/observability` (`shared`) | `base (shared)` | `make up stack=observability env=shared` |
 | **7. Layer 2** | `stacks/data` (`staging`, `sandbox`, `prod`) | `network (network_env)`, `postgres_analytics (shared)` | `make up stack=data env=staging` *(puis `sandbox`, `prod`)* |
 | **8. Layer 2B** | `stacks/postgres_main` (`staging`, `sandbox`, `prod`) | `data (<env>)`, `network (network_boundary)` | `make up stack=postgres_main env=staging` *(puis `sandbox`, `prod`)* |
-| **9. Layer 4D** | `stacks/metabase` (`shared`) | `base (shared)`, `postgres_analytics (shared)`, `cluster (prod)` | `make up stack=metabase env=shared` |
+| **9. Layer 3A** | `stacks/cluster` (`staging`, `sandbox`, `prod`) | `network (network_env)` *(+ VPC ACLs `analytics`)* | `make up stack=cluster env=staging` *(puis `sandbox`, `prod`)* |
+| **10. Layer 3B** | `stacks/cluster_addons` (`staging`, `sandbox`, `prod`) | `cluster (cluster_env)`, `network (network_env)` | `make up stack=cluster_addons env=staging` *(puis `sandbox`, `prod`)* |
+| **11. Layer 4** | `stacks/apps` (`staging`, `sandbox`, `prod`) | `base`, `network`, `postgres_analytics`, `data`, `cluster`, `cluster_addons` | `make up stack=apps env=staging` *(puis `sandbox`, `prod`)* |
+| **12. Layer 4B/4C/4D** | `stacks/dbt`, `stacks/evals`, `stacks/metabase` (`shared`) | `base`, `network`, `cluster`, `cluster_addons` *(+ `postgres_analytics` ou `data`)* | `make up stack=dbt env=shared` · `evals` · `metabase` |
 
+> **Note ACL Kapsule `:6443` (SEC-04 — Break-glass partout)** : Les API Servers Kapsule (`:6443`) sont verrouillés par défaut via `scaleway.kubernetes.Acl` (`scaleway_ranges=True`, `protect=True` sur tous les environnements) ; en CI/CD, toutes les stacks Kubernetes (`cluster_addons`, `apps`, `evals`, `dbt`, `metabase`) s'exécutent sur les runners ARC in-VPC (`docia-arc-<env>`) confinés au FQDN `:6443` du cluster courant. En local, `make preview|up|refresh|destroy` sur ces stacks exécute le preflight `scripts/with_k8s_access.sh` (sonde TLS `:6443` de 3s, bypassable via `K8S_DIRECT_CONNECT=1`), qui échoue rapidement avec les commandes copier-coller d'ouverture temporaire IPv4 `/32` (`cluster:k8s_api_allowed_cidrs[0]`) et de révocation, également rappelées par `scripts/kubeconfig.sh`.
+>
 > **Note Bastion SSH (SEC-03 — Break-glass partout)** : Les Bastions SSH sont désactivés par défaut sur **tous** les environnements (`staging`, `sandbox`, `prod`) : en CI/CD, `postgres_analytics` et `postgres_main` s'exécutent en direct depuis les runners ARC in-VPC (`ANALYTICS_DIRECT_CONNECT=1` / `MAIN_DB_DIRECT_CONNECT=1`). Pour un accès opérateur local (debug / urgence), les scripts de tunnel (`scripts/dbMainConnection.sh`, `scripts/dbAnalyticsConnection.sh`, `scripts/redisConnection.sh`, `scripts/with_*_tunnel.sh`) vérifient l'état du Bastion avant toute lecture de secrets et affichent immédiatement les commandes copier-coller d'ouverture temporaire IPv4 `/32` et de fermeture. Par défaut `stacks/postgres_analytics` cible le Bastion `staging` (surchargeable via `ANALYTICS_BASTION_ENV=sandbox|prod`), et `stacks/postgres_main` cible `network_boundary` (surchargeable via `MAIN_DB_BASTION_ENV`).
 
 ---

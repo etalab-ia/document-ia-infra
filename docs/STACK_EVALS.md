@@ -22,7 +22,8 @@ flowchart TB
         BASE["stacks/base (shared)<br/>registry_endpoint, cockpit_loki_url"]
         DATA["stacks/data (data_env == cluster_env)<br/>pg_main_private_host/port,<br/>pg_main_evals_db_name (document_ia_evals),<br/>pg_main_evals_user (docia_&lt;env&gt;_evals)<br/>secret: pg_main_evals_password"]
         NET["stacks/network (network_env)<br/>secret: cockpit_loki_token"]
-        CLU["stacks/cluster (cluster_env)<br/>ingress_class_name, cert_manager_issuer_name<br/>secret: kubeconfig"]
+        CLU["stacks/cluster (cluster_env)<br/>secret: kubeconfig"]
+        CLU_ADD["stacks/cluster_addons (cluster_env)<br/>ingress_class_name, cert_manager_issuer_name"]
         CFG["stacks/evals/Pulumi.shared.yaml<br/>cluster_env, network_env, data_env, console_hostname,<br/>enable_evals=false, document_ia_base_url, image_version/digest<br/>secrets: proconnect_*, document_ia_api_key, registry_pull_password"]
     end
 
@@ -202,7 +203,7 @@ class EvalsStackOutput(TypedDict):
    make up stack=data env=staging
    ```
 2. **Pin `document-ia-evals` OCI image** published by `etalab-ia/document-ia` CD (`staging-<sha>` or `vX.Y.Z`) via `evals:image_version` and `evals:image_digest` in `stacks/evals/Pulumi.shared.yaml` (list available tags and SHA-256 digests with `make registry-tags app=eval`).
-3. **Configure encrypted secrets** in `stacks/evals/Pulumi.shared.yaml` (see Section 3) and create DNS record `scw.console.document-ia.beta.gouv.fr` -> `staging` cluster Load Balancer IP (`stacks/cluster` `load_balancer_ip`).
+3. **Configure encrypted secrets** in `stacks/evals/Pulumi.shared.yaml` (see Section 3) and create DNS record `scw.console.document-ia.beta.gouv.fr` -> `staging` cluster Load Balancer IP (`stacks/cluster_addons` `load_balancer_ip`).
 4. **Deploy `stacks/evals`**:
    ```bash
    make check && make gitleaks

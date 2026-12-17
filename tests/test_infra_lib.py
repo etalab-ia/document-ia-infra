@@ -56,6 +56,9 @@ def _sample_context(
 def test_public_exports() -> None:
     """Vérifie que l'interface publique de `infra_lib` expose tous les symboles attendus."""
     assert set(infra_lib.__all__) == {
+        "DEFAULT_MIN_PUBLIC_IPV4_PREFIXLEN",
+        "DISALLOWED_PUBLIC_IPV4_NETS",
+        "KAPSULE_APISERVER_PORT",
         "InfraContext",
         "S3BucketServerSideEncryption",
         "S3BucketSseProvider",
@@ -63,9 +66,13 @@ def test_public_exports() -> None:
         "STACK_SECRETS_KEY",
         "export_stack_data",
         "export_stack_secrets",
+        "extract_kapsule_apiserver_hostname",
         "get_stack_data",
         "get_stack_reference",
         "get_stack_secrets",
+        "load_cidr_list_config",
+        "validate_kapsule_apiserver_url",
+        "validate_public_ipv4_cidrs",
     }
     assert STACK_DATA_KEY == "stack_data"
     assert STACK_SECRETS_KEY == "stack_secrets"
@@ -665,3 +672,140 @@ def test_load_env_unsets_pg_sysconf_and_locale_vars() -> None:
     assert match is not None, "Directive `unset PGHOST ...` introuvable dans scripts/load_env.sh"
     unset_vars = set(match.group(0).split()[1:])
     assert {"PGSYSCONFDIR", "PGLOCALEDIR"}.issubset(unset_vars)
+
+
+# =============================================================================
+# Validation CIDR IPv4 public fail-closed (`lib/infra_lib/cidr.py`)
+# =============================================================================
+
+
+class _FakeCidrConfig:
+    def __init__(self, obj: Any) -> None:
+        self._obj = obj
+
+    def get_object(self, _key: str) -> Any:
+        return self._obj
+
+
+def test_load_cidr_list_config_valid_and_invalid() -> None:
+    assert (
+        infra_lib.load_cidr_list_config(
+            cast(pulumi.Config, _FakeCidrConfig(None)),
+            "k8s_api_allowed_cidrs",
+            field_name="cluster:k8s_api_allowed_cidrs",
+        )
+        is None
+    )
+    assert infra_lib.load_cidr_list_config(
+        cast(pulumi.Config, _FakeCidrConfig(["203.0.113.10/32", "198.51.100.0/24"])),
+        "k8s_api_allowed_cidrs",
+        field_name="cluster:k8s_api_allowed_cidrs",
+    ) == ("203.0.113.10/32", "198.51.100.0/24")
+
+    with pytest.raises(ValueError, match="liste de CIDRs"):
+        infra_lib.load_cidr_list_config(
+            cast(pulumi.Config, _FakeCidrConfig("203.0.113.10/32")),
+            "k8s_api_allowed_cidrs",
+            field_name="cluster:k8s_api_allowed_cidrs",
+        )
+
+    with pytest.raises(ValueError, match="type str"):
+        infra_lib.load_cidr_list_config(
+            cast(pulumi.Config, _FakeCidrConfig(["203.0.113.10/32", 42])),
+            "k8s_api_allowed_cidrs",
+            field_name="cluster:k8s_api_allowed_cidrs",
+        )
+
+
+def test_validate_public_ipv4_cidrs_accepts_and_deduplicates() -> None:
+    assert (
+        infra_lib.validate_public_ipv4_cidrs(None, field_name="test_cidrs", require_non_empty=False)
+        == ()
+    )
+    assert (
+        infra_lib.validate_public_ipv4_cidrs([], field_name="test_cidrs", require_non_empty=False)
+        == ()
+    )
+    assert infra_lib.validate_public_ipv4_cidrs(
+        ["203.0.113.10/32", "198.51.100.0/24", "203.0.113.10/32"],
+        field_name="test_cidrs",
+    ) == ("203.0.113.10/32", "198.51.100.0/24")
+
+
+@pytest.mark.parametrize(
+    "invalid_cidr",
+    [
+        "0.0.0.0/0",
+        "0.0.0.0/8",
+        "128.0.0.0/1",
+        "203.0.0.0/15",
+        "10.0.0.0/8",
+        "10.1.2.3/32",
+        "172.16.4.0/22",
+        "192.168.1.0/24",
+        "100.64.0.1/32",
+        "127.0.0.1/32",
+        "169.254.169.254/32",
+        "224.0.0.1/32",
+        "240.0.0.1/32",
+        "203.0.113.10",
+        "203.0.113.10/24",
+        " 203.0.113.10/32",
+        "2001:db8::/32",
+        "not-a-cidr",
+    ],
+)
+def test_validate_public_ipv4_cidrs_rejects_unsafe_or_malformed(invalid_cidr: str) -> None:
+    with pytest.raises(ValueError):
+        infra_lib.validate_public_ipv4_cidrs([invalid_cidr], field_name="test_cidrs")
+
+
+def test_validate_public_ipv4_cidrs_require_non_empty_and_raw_str() -> None:
+    with pytest.raises(ValueError, match="obligatoire"):
+        infra_lib.validate_public_ipv4_cidrs(None, field_name="test_cidrs", require_non_empty=True)
+    with pytest.raises(ValueError, match="liste vide"):
+        infra_lib.validate_public_ipv4_cidrs([], field_name="test_cidrs", require_non_empty=True)
+    with pytest.raises(ValueError, match="chaîne brute"):
+        infra_lib.validate_public_ipv4_cidrs("203.0.113.10/32", field_name="test_cidrs")
+
+
+def test_extract_and_validate_kapsule_apiserver_url_valid() -> None:
+    assert (
+        infra_lib.extract_kapsule_apiserver_hostname(
+            "  https://abc-123.api.k8s.fr-par.scw.cloud:6443/  "
+        )
+        == "abc-123.api.k8s.fr-par.scw.cloud"
+    )
+    assert (
+        infra_lib.validate_kapsule_apiserver_url("https://abc-123.api.k8s.fr-par.scw.cloud:6443/")
+        == "https://abc-123.api.k8s.fr-par.scw.cloud:6443"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        None,
+        123,
+        "",
+        "   ",
+        "http://cluster.api.k8s.fr-par.scw.cloud:6443",
+        "https://cluster.api.k8s.fr-par.scw.cloud",
+        "https://cluster.api.k8s.fr-par.scw.cloud:443",
+        "https://cluster.api.k8s.fr-par.scw.cloud:notaport",
+        "https://203.0.113.10:6443",
+        "https://[2001:db8::1]:6443",
+        "https://localhost:6443",
+        "https://*.api.k8s.fr-par.scw.cloud:6443",
+        "https://user:pass@cluster.api.k8s.fr-par.scw.cloud:6443",
+        "https://cluster.api.k8s.fr-par.scw.cloud:6443/api",
+        "https://cluster.api.k8s.fr-par.scw.cloud:6443?foo=bar",
+        "https://cluster.api.k8s.fr-par.scw.cloud:6443#frag",
+        "https://-bad.api.k8s.fr-par.scw.cloud:6443",
+    ],
+)
+def test_extract_and_validate_kapsule_apiserver_url_rejects_invalid(bad_url: object) -> None:
+    with pytest.raises(ValueError, match="apiserver_url"):
+        infra_lib.extract_kapsule_apiserver_hostname(bad_url)
+    with pytest.raises(ValueError, match="apiserver_url"):
+        infra_lib.validate_kapsule_apiserver_url(bad_url)

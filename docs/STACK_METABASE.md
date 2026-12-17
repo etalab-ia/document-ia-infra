@@ -24,7 +24,8 @@ flowchart TB
     subgraph UP["Upstream Stacks (Read-Only StackReferences)"]
         BASE["stacks/base (shared)<br/>registry_endpoint"]
         PG["stacks/postgres_analytics (shared)<br/>analytics_db_private_host/port/name, metabase_db_user<br/>secret: metabase_db_password"]
-        CLU["stacks/cluster (prod)<br/>ingress_class_name, cert_manager_issuer_name<br/>secret: kubeconfig"]
+        CLU["stacks/cluster (prod)<br/>secret: kubeconfig"]
+        CLU_ADD["stacks/cluster_addons (prod)<br/>ingress_class_name, cert_manager_issuer_name"]
         CFG["stacks/metabase/Pulumi.shared.yaml<br/>metabase_hostname, metabase_version/digest,<br/>oauth2_proxy_version/digest, proconnect_issuer_url,<br/>proconnect_email_domains, public_dashboards_enabled<br/>secrets: proconnect_client_id/secret, oauth2_proxy_cookie_secret, registry_pull_password"]
     end
 

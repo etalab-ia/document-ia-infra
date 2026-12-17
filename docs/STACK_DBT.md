@@ -167,7 +167,7 @@ class DbtStackOutput(TypedDict):
 ## 6. Operational Runbooks
 
 ### 6.1 Initial Deployment (`env=shared`)
-1. Ensure upstream stacks are deployed: `stacks/base (shared)`, `stacks/analytics (shared)`, `stacks/postgres_analytics (shared)`, plus `stacks/network` and `stacks/cluster` for the target `dbt:cluster_env` (default `prod`; can temporarily point to `staging` before `prod` is provisioned).
+1. Ensure upstream stacks are deployed: `stacks/base (shared)`, `stacks/analytics (shared)`, `stacks/postgres_analytics (shared)`, plus `stacks/network`, `stacks/cluster` (Layer 3A: Kapsule + ACL `SEC-04`), and `stacks/cluster_addons` (Layer 3B: platform operators + ARC) for the target `dbt:cluster_env` (default `prod`; can temporarily point to `staging` before `prod` is provisioned).
 2. Publish the `docia-dbt` image from `etalab-ia/document-ia-data` to `rg.fr-par.scw.cloud/registry-documentia-shared/docia-dbt:<image_version>` and pin its immutable `@<image_digest>` from the GitHub Release table.
 3. Encrypt the read-only registry pull secret:
    ```bash

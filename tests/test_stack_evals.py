@@ -11,7 +11,8 @@ import pytest
 import yaml
 
 from base import BaseStackOutput
-from cluster import ClusterStackOutput, ClusterStackSecrets
+from cluster import ClusterStackSecrets
+from cluster_addons import ClusterAddonsStackOutput
 from data import DataStackOutput, DataStackSecrets
 from evals import EvalsStackOutput, get_evals_stack_output
 from evals.__main__ import build_evals_stack
@@ -224,7 +225,7 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
     return cast(DataStackSecrets, base)
 
 
-def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterStackOutput:
+def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterAddonsStackOutput:
     base: dict[str, Any] = {
         "env": env,
         "network_boundary": env,
@@ -238,7 +239,7 @@ def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterStack
         "namespaces": [f"docia-{env}"],
     }
     base.update(overrides)
-    return cast(ClusterStackOutput, base)
+    return cast(ClusterAddonsStackOutput, base)
 
 
 def _mock_cluster_secrets(**overrides: Any) -> ClusterStackSecrets:

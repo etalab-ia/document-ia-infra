@@ -16,10 +16,12 @@ if _STACKS_DIR not in sys.path:
 
 from base import BaseStackOutput, get_base_stack_output  # noqa: E402
 from cluster import (  # noqa: E402
-    ClusterStackOutput,
     ClusterStackSecrets,
-    get_cluster_stack_output,
     get_cluster_stack_secrets,
+)
+from cluster_addons import (  # noqa: E402
+    ClusterAddonsStackOutput,
+    get_cluster_addons_stack_output,
 )
 from metabase.config import (  # noqa: E402
     MetabaseStackConfig,
@@ -91,7 +93,7 @@ def build_metabase_stack(
     base_output: pulumi.Output[BaseStackOutput],
     postgres_analytics_output: pulumi.Output[PostgresAnalyticsStackOutput],
     postgres_analytics_secrets: pulumi.Output[PostgresAnalyticsStackSecrets],
-    cluster_output: pulumi.Output[ClusterStackOutput],
+    cluster_output: pulumi.Output[ClusterAddonsStackOutput],
     cluster_secrets: pulumi.Output[ClusterStackSecrets],
 ) -> MetabaseStackResources:
     """Construit la stack singleton Layer 4D `metabase` (`env=shared`) et exporte `stack_data`."""
@@ -130,10 +132,12 @@ def build_metabase_stack(
     )
 
     ingress_class_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterAddonsStackOutput")
     )
     cert_manager_issuer_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "cert_manager_issuer_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(
+            out, "cert_manager_issuer_name", "ClusterAddonsStackOutput"
+        )
     )
 
     # Validation des secrets de configuration Pulumi (fail-closed)
@@ -302,6 +306,6 @@ if __name__ == "__main__":
         postgres_analytics_secrets=get_postgres_analytics_stack_secrets(
             _cfg.postgres_analytics_env
         ),
-        cluster_output=get_cluster_stack_output(_cfg.cluster_env),
+        cluster_output=get_cluster_addons_stack_output(_cfg.cluster_env),
         cluster_secrets=get_cluster_stack_secrets(_cfg.cluster_env),
     )

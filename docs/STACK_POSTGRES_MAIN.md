@@ -41,8 +41,9 @@ flowchart LR
 5. **Layer 1C** : `stacks/observability` (`shared`, 0 SSH)
 6. **Layer 2** : `stacks/data` (`staging` | `sandbox` | `prod`, 0 SSH)
 7. **Layer 2B** : **`stacks/postgres_main`** (`staging` | `sandbox` | `prod`, SSH via Bastion) ← *this stack*
-8. **Layer 3** : `stacks/cluster` (`staging` | `sandbox` | `prod`, 0 SSH)
-9. **Layer 4** : `stacks/apps` (`staging` | `sandbox` | `prod`, 0 SSH)
+8. **Layer 3A** : `stacks/cluster` (`staging` | `sandbox` | `prod`, Scaleway API `:443` + ACL `SEC-04`)
+9. **Layer 3B** : `stacks/cluster_addons` (`staging` | `sandbox` | `prod`, K8s API `:6443` / ARC CI)
+10. **Layer 4** : `stacks/apps` (`staging` | `sandbox` | `prod`, K8s API `:6443` / ARC CI)
 
 > [!NOTE]
 > `stacks/postgres_main` can be executed **before** `stacks/apps` (so `DefaultPrivileges` are already active before the very first Alembic migration runs) **and** is safely re-runnable **after** `stacks/apps` (so `postgresql.Grant` also covers any pre-existing tables created earlier).

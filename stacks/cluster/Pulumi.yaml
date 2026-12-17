@@ -1,5 +1,5 @@
 name: cluster
-description: Layer 3 Document IA — Cluster Kapsule prive (Cilium), node pools api-system et workers, namespaces applicatifs, Traefik (LB IP reservee + PPv2), cert-manager (ACME HTTP-01) et KEDA
+description: Layer 3A Document IA — Cluster Kapsule prive (Cilium), node pools api-system et workers, ACL API Server (100% Scaleway API)
 runtime:
   name: python
   options:

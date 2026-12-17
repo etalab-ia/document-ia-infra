@@ -1,0 +1,8 @@
+name: cluster_addons
+description: Layer 3B Document IA — Operateurs Kubernetes (Traefik, cert-manager, KEDA, k8s-monitoring Alloy, ARC) et namespaces applicatifs (100% API Kubernetes)
+runtime:
+  name: python
+  options:
+    toolchain: uv
+    virtualenv: ../../.venv
+    typechecker: pyright

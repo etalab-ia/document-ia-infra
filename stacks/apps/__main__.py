@@ -38,10 +38,12 @@ from apps.secrets import AppSecretsBundle, AppSecretsInputs, create_app_secrets 
 from apps.workloads import WorkloadsBundle, create_workloads  # noqa: E402
 from base import BaseStackOutput, get_base_stack_output  # noqa: E402
 from cluster import (  # noqa: E402
-    ClusterStackOutput,
     ClusterStackSecrets,
-    get_cluster_stack_output,
     get_cluster_stack_secrets,
+)
+from cluster_addons import (  # noqa: E402
+    ClusterAddonsStackOutput,
+    get_cluster_addons_stack_output,
 )
 from data import (  # noqa: E402
     DataStackOutput,
@@ -95,7 +97,7 @@ def _resolve_namespace(cluster_out: Mapping[str, object], env: str) -> str:
     ns = raw_namespaces.get(env)
     if not isinstance(ns, str) or not ns.strip():
         raise ValueError(
-            f"Namespace pour l'environnement {env!r} absent de ClusterStackOutput.namespaces "
+            f"Namespace pour l'environnement {env!r} absent de ClusterAddonsStackOutput.namespaces "
             f"(disponibles : {sorted(raw_namespaces.keys())})."
         )
     return ns.strip()
@@ -154,7 +156,7 @@ def build_apps_stack(
     data_output: pulumi.Output[DataStackOutput],
     data_secrets: pulumi.Output[DataStackSecrets],
     pg_analytics_secrets: pulumi.Output[PostgresAnalyticsStackSecrets],
-    cluster_output: pulumi.Output[ClusterStackOutput],
+    cluster_output: pulumi.Output[ClusterAddonsStackOutput],
     cluster_secrets: pulumi.Output[ClusterStackSecrets],
 ) -> AppsStackResources:
     """Construit la stack Layer 4 `apps` et exporte `stack_data` (zéro `stack_secrets`)."""
@@ -307,10 +309,12 @@ def build_apps_stack(
     # 2. Provider Kubernetes alimenté par le kubeconfig chiffré de `stacks/cluster`
     namespace = cluster_output.apply(lambda out: _resolve_namespace(out, ctx.env))
     ingress_class_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterAddonsStackOutput")
     )
     cert_manager_issuer_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "cert_manager_issuer_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(
+            out, "cert_manager_issuer_name", "ClusterAddonsStackOutput"
+        )
     )
     kubeconfig_secret = pulumi.Output.secret(
         cluster_secrets.apply(
@@ -494,6 +498,6 @@ if __name__ == "__main__":
         data_output=get_data_stack_output(_ctx.env),
         data_secrets=get_data_stack_secrets(_ctx.env),
         pg_analytics_secrets=get_postgres_analytics_stack_secrets(_cfg.postgres_analytics_env),
-        cluster_output=get_cluster_stack_output(_cfg.cluster_env),
+        cluster_output=get_cluster_addons_stack_output(_cfg.cluster_env),
         cluster_secrets=get_cluster_stack_secrets(_cfg.cluster_env),
     )

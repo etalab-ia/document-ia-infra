@@ -35,7 +35,7 @@ case "${STACK}" in
       exit 1
     fi
     ;;
-  network|data|cluster|postgres_main|apps)
+  network|data|cluster|cluster_addons|postgres_main|apps)
     case "${ENV}" in
       staging|sandbox|prod)
         ;;

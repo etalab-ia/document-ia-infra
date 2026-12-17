@@ -75,19 +75,28 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "                 make up stack=postgres_main env=sandbox"
 	@echo "                 make up stack=postgres_main env=prod"
 	@echo ""
-	@echo "  Layer 3  (par boundary, 0 SSH) : stacks/cluster (env=staging | sandbox | prod)"
+	@echo "  Layer 3A (par boundary, 0 SSH, Scaleway API :443) : stacks/cluster (env=staging | sandbox | prod)"
 	@echo "           ├── Dépend de : stacks/network (network_env)"
 	@echo "           ├── Kapsule 1.37.2 (Cilium, 100% privé), pools api-system + workers (autoscaling),"
-	@echo "           │   namespaces docia-<env>, Traefik (IP LB réservée + PPv2), cert-manager, KEDA"
+	@echo "           │   scaleway.kubernetes.Acl (SEC-04 : scaleway_ranges=True + break-glass /32, protect=True)"
 	@echo "           └── Commandes :"
 	@echo "                 make up stack=cluster env=staging"
 	@echo "                 make up stack=cluster env=sandbox"
-	@echo "                 make up stack=cluster env=prod     # PRO2-XXS fr-par-2, LB-GP-M, protect=True"
+	@echo "                 make up stack=cluster env=prod     # PRO2-XXS fr-par-2, protect=True"
 	@echo "                 scripts/kubeconfig.sh staging      # Extraction kubeconfig sécurisée (chmod 600)"
 	@echo ""
-	@echo "  Layer 4  (par env, 0 SSH)   : stacks/apps (env=staging | sandbox | prod)"
-	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env),"
-	@echo "           │               stacks/postgres_analytics (shared), stacks/data (env), stacks/cluster (cluster_env)"
+	@echo "  Layer 3B (par boundary, K8s API :6443 / ARC CI) : stacks/cluster_addons (env=staging | sandbox | prod)"
+	@echo "           ├── Dépend de : stacks/cluster (cluster_env), stacks/network (network_env)"
+	@echo "           ├── Namespaces docia-<env>, Traefik (IP LB réservée + PPv2), cert-manager, KEDA,"
+	@echo "           │   k8s-monitoring (Alloy), ARC scale-to-zero (+ CiliumNetworkPolicy FQDN :6443)"
+	@echo "           └── Commandes :"
+	@echo "                 make up stack=cluster_addons env=staging"
+	@echo "                 make up stack=cluster_addons env=sandbox"
+	@echo "                 make up stack=cluster_addons env=prod   # LB-GP-M, Traefik HA, ARC analytics, protect=True"
+	@echo ""
+	@echo "  Layer 4  (par env, K8s API :6443 / ARC CI)   : stacks/apps (env=staging | sandbox | prod)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env), stacks/postgres_analytics (shared),"
+	@echo "           │               stacks/data (env), stacks/cluster (cluster_env), stacks/cluster_addons (cluster_env)"
 	@echo "           ├── 6 Secrets K8s par rôle + pull secret Scaleway, NetworkPolicies Cilium,"
 	@echo "           │   Deployments API/Worker/Evals, KEDA Redis TLS, 2 CronJobs, Ingress TLS 1.3"
 	@echo "           └── Commandes :"
@@ -95,24 +104,24 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "                 make up stack=apps env=sandbox"
 	@echo "                 make up stack=apps env=prod        # API 1 replica (AUTO_MIGRATE), KEDA 2..5, Ingress TLS"
 	@echo ""
-	@echo "  Layer 4B (singleton, 0 SSH) : stacks/dbt (env=shared)"
+	@echo "  Layer 4B (singleton, K8s API :6443 / ARC CI) : stacks/dbt (env=shared)"
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
 	@echo "           │               stacks/network (network_env), stacks/cluster (cluster_env)"
 	@echo "           ├── Namespace dédié docia-dbt, docia-cron-dbt-secret (DBT_PASSWORD + Loki),"
 	@echo "           │   NetworkPolicies Cilium (PG Analytics /32:5432 + Loki :443), CronJob dbt-transform (05:30 UTC)"
 	@echo "           └── Commande : make up stack=dbt env=shared"
 	@echo ""
-	@echo "  Layer 4C (singleton, 0 SSH) : stacks/evals (env=shared)"
-	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env),"
-	@echo "           │               stacks/data (data_env), stacks/cluster (cluster_env)"
+	@echo "  Layer 4C (singleton, K8s API :6443 / ARC CI) : stacks/evals (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env), stacks/data (data_env),"
+	@echo "           │               stacks/cluster (cluster_env), stacks/cluster_addons (cluster_env)"
 	@echo "           ├── Namespace dédié docia-evals, docia-evals-secret (PG document_ia_evals + ProConnect + Loki),"
 	@echo "           │   NetworkPolicies Cilium (Traefik :8501, PG Main /32:5432, Public :443),"
 	@echo "           │   Deployment/Service document-ia-evals (1 replica, Recreate), Ingress TLS 1.2+/1.3 ANSSI (SAMEORIGIN)"
 	@echo "           └── Commande : make up stack=evals env=shared"
 	@echo ""
-	@echo "  Layer 4D (singleton, 0 SSH) : stacks/metabase (env=shared)"
-	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
-	@echo "           │               stacks/network (network_env), stacks/cluster (cluster_env)"
+	@echo "  Layer 4D (singleton, K8s API :6443 / ARC CI) : stacks/metabase (env=shared)"
+	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared), stacks/network (network_env),"
+	@echo "           │               stacks/cluster (cluster_env), stacks/cluster_addons (cluster_env)"
 	@echo "           ├── Namespace dédié docia-metabase, Metabase OSS + oauth2-proxy (ProConnect OIDC),"
 	@echo "           │   Traefik ForwardAuth + Ingresses (protégé / + /oauth2 + dashboards publics),"
 	@echo "           │   NetworkPolicies Cilium (Metabase -> PG Analytics /32 uniquement, oauth2-proxy -> HTTPS :443)"
@@ -126,6 +135,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh preview "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh preview "$(env)"
+else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
+	@bash scripts/with_k8s_access.sh preview "$(stack)" "$(env)"
 else
 	@echo "--> Preview stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -137,6 +148,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh up "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh up "$(env)"
+else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
+	@bash scripts/with_k8s_access.sh up "$(stack)" "$(env)"
 else
 	@echo "--> Deploy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env) --create
@@ -148,6 +161,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh refresh "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh refresh "$(env)"
+else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
+	@bash scripts/with_k8s_access.sh refresh "$(stack)" "$(env)"
 else
 	@echo "--> Refresh stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env)
@@ -159,6 +174,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh destroy "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh destroy "$(env)"
+else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
+	@bash scripts/with_k8s_access.sh destroy "$(stack)" "$(env)"
 else
 	@echo "--> Destroy stacks/$(stack) ($(env))"
 	@pulumi -C stacks/$(stack) stack select $(env)
