@@ -29,7 +29,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "================================================================================"
 	@echo ""
 	@echo "  Layer 0  (singleton, 0 SSH) : stacks/base (env=shared)"
-	@echo "           └── VPC vpc-documentia-shared, Cockpit logs, Container Registry"
+	@echo "           └── VPC vpc-documentia-shared, Cockpit logs/métriques, Container Registry, durcissement S3 state (SEC-01)"
 	@echo "           Commande : make up stack=base env=shared"
 	@echo ""
 	@echo "  Layer 1A (par boundary)     : stacks/network (env=staging | sandbox | prod)"

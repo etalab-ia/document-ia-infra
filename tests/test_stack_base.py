@@ -254,27 +254,20 @@ def test_pulumi_shared_yaml_loads_and_validates(monkeypatch: pytest.MonkeyPatch)
     assert isinstance(raw, dict)
     config_map: dict[str, Any] = dict(raw["config"])
 
-    # Toute clé sensible présente doit être strictement chiffrée Pulumi (`secure: v1:...`)
-    if "base:state_bucket_name" in config_map:
-        secret_entry = config_map["base:state_bucket_name"]
-        assert isinstance(secret_entry, dict)
-        assert set(secret_entry.keys()) == {"secure"}
-        assert isinstance(secret_entry["secure"], str)
-        assert secret_entry["secure"].startswith("v1:")
+    # Les deux clés sensibles SEC-01 doivent être présentes et chiffrées (`secure: v1:...`)
+    assert "base:state_bucket_name" in config_map
+    secret_entry = config_map["base:state_bucket_name"]
+    assert isinstance(secret_entry, dict)
+    assert set(secret_entry.keys()) == {"secure"}
+    assert isinstance(secret_entry["secure"], str)
+    assert secret_entry["secure"].startswith("v1:")
 
-    if "base:state_bucket_allowed_principals" in config_map:
-        principals_entry = config_map["base:state_bucket_allowed_principals"]
-        if isinstance(principals_entry, dict):
-            assert set(principals_entry.keys()) == {"secure"}
-            assert isinstance(principals_entry["secure"], str)
-            assert principals_entry["secure"].startswith("v1:")
-        else:
-            assert isinstance(principals_entry, list) and principals_entry
-            for item in principals_entry:
-                assert isinstance(item, dict)
-                assert set(item.keys()) == {"secure"}
-                assert isinstance(item["secure"], str)
-                assert item["secure"].startswith("v1:")
+    assert "base:state_bucket_allowed_principals" in config_map
+    principals_entry = config_map["base:state_bucket_allowed_principals"]
+    assert isinstance(principals_entry, dict)
+    assert set(principals_entry.keys()) == {"secure"}
+    assert isinstance(principals_entry["secure"], str)
+    assert principals_entry["secure"].startswith("v1:")
 
     assert config_map["base:analytics_subnet_cidr"] == "172.16.0.0/24"
     assert "base:analytics_db_private_ip" not in config_map

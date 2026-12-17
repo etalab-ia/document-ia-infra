@@ -12,7 +12,7 @@ Dépôt d'Infrastructure as Code (**IaC**) pour le projet **Document IA**, dépl
 > * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architecture globale, diagrammes et décisions techniques (ADRs).
 > * [docs/SECURITY_AND_SECRETS.md](docs/SECURITY_AND_SECRETS.md) — Modèle de sécurité, matrice d'isolation locale et matrice IAM Scaleway.
 > * [docs/VULNERABILITY_MANAGEMENT_POLICY.md](docs/VULNERABILITY_MANAGEMENT_POLICY.md) — Politique CI/CD de sécurité : OSV-Scanner (Politique D7), Gitleaks, Dependabot et Branch Protection.
-> * [docs/STACK_BASE.md](docs/STACK_BASE.md) — Layer 0 (`stacks/base`) : VPC partagé, Cockpit logs & Container Registry privé.
+> * [docs/STACK_BASE.md](docs/STACK_BASE.md) — Layer 0 (`stacks/base`) : VPC partagé, Cockpit logs/métriques, Container Registry privé & durcissement S3 state (`SEC-01`).
 > * [docs/STACK_NETWORK.md](docs/STACK_NETWORK.md) — Layer 1A (`stacks/network`) : Private Networks, Public Gateways NAT/Bastion, LB IPs & tokens Loki.
 > * [docs/STACK_ANALYTICS.md](docs/STACK_ANALYTICS.md) — Layer 1B (`stacks/analytics` & `stacks/postgres_analytics`) : PG 16 privé, VPC ACLs `/32`, RBAC dbt/Metabase & tunnel SSH.
 > * [docs/STACK_METABASE.md](docs/STACK_METABASE.md) — Layer 4D (`stacks/metabase`) : Metabase BI sur Kapsule derrière `oauth2-proxy` + Traefik `ForwardAuth` (ProConnect) & dashboards publics.
@@ -133,7 +133,7 @@ make up stack=test env=dev
 ```
 
 Le script idempotent [scripts/bootstrap.sh](scripts/bootstrap.sh) :
-1. Crée le bucket Object Storage de state dans `fr-par` et active le **versioning**.
+1. Crée le bucket Object Storage de state dans `fr-par` et applique de manière idempotente l'ACL **`private`**, le **versioning** et le chiffrement **`SSE-S3` (`AES256`)**.
 2. Crée le secret protégé `/pulumi/config` (`type=key_value`, `protected=true`) dans **Scaleway Secret Manager** contenant `PULUMI_STATE_BUCKET` et une `PULUMI_CONFIG_PASSPHRASE` aléatoire de 256 bits.
 
 ---
@@ -144,7 +144,7 @@ Vous pouvez afficher à tout moment le DAG de déploiement directement depuis le
 
 ```mermaid
 flowchart TD
-    L0["Layer 0 : stacks/base (shared)<br/>VPC, Cockpit logs, Registry privé"]
+    L0["Layer 0 : stacks/base (shared)<br/>VPC, Cockpit logs/métriques, Registry privé, S3 state (SEC-01)"]
     L1A["Layer 1A : stacks/network (staging / sandbox / prod)<br/>PrivateNetwork, Public Gateway NAT/Bastion, LB IP"]
     L1B1["Layer 1B-1 : stacks/analytics (shared — 0 SSH)<br/>pn-analytics, PG 16 privé, VPC ACLs IPv4 /32 + IPv6 drop"]
     L1B2["Layer 1B-2 : stacks/postgres_analytics (shared — via Bastion staging)<br/>Schémas SQL &amp; RBAC PG 16 (app/dbt/metabase)"]
@@ -277,7 +277,7 @@ pulumi -C stacks/test config set --stack dev --secret ma_cle "ma_valeur"
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # Politique CI/CD sécurité (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
 │   ├── load_env.sh                      # Isolation locale + chargement Scaleway Vault + profil S3 éphémère
-│   ├── bootstrap.sh                     # Initialisation unique (bucket S3 versionné + secret vault)
+│   ├── bootstrap.sh                     # Initialisation unique (bucket S3 : ACL private, versioning, SSE-S3 + secret vault)
 │   ├── check_vulnerability_policy.py    # Validateur Politique D7 & déduplication Union-Find OSV
 │   ├── verify_gitleaks_synthetic.sh     # Sondes synthétiques Gitleaks & contrôle .env.local.example
 │   ├── pre-push                         # Wrapper hook Git pre-push multi-références
