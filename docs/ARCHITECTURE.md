@@ -660,7 +660,7 @@ flowchart LR
     end
 
     subgraph PUBLIC_OUT["Public Gateway Egress"]
-        PGW["Public Gateway (Outbound NAT)<br/>Also provides SSH Bastion access<br/>(non-prod: ON · prod: break-glass)"]:::gateway
+        PGW["Public Gateway (Outbound NAT)<br/>Also provides SSH Bastion access<br/>(all envs: break-glass / OFF by default)"]:::gateway
     end
 
     subgraph DEST_OUT["Internet (Outbound) & Scaleway Managed Services"]
@@ -1050,7 +1050,7 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 |---|---|---|---|---|
 | **Private Network** | `network.PrivateNetwork` | Attached to shared `vpc_id` from `stacks/base` with non-overlapping IPAM CIDR (`172.16.4.0/22`, `172.16.8.0/22`, `172.16.12.0/22`) | `/22` subnet | `/22` subnet |
 | **Public Gateway IP** | `network.PublicGatewayIp` | Static outbound IPv4 for NAT egress & optional SSH Bastion | 1 static IPv4 | 1 static IPv4 |
-| **Public Gateway** | `network.PublicGateway` + `network.GatewayNetwork` | `enable_masquerade=True`, attached to `PrivateNetwork`; **`bastion_enabled=True`** in non-prod/staging (with optional `bastion_allowed_ips`), **`bastion_enabled=False` by default in `prod`** (break-glass toggle + `bastion_allowed_ips` via Pulumi config) | `VPC-GW-S` (`bastion=on`) | `VPC-GW-M` (`bastion=off`, break-glass) |
+| **Public Gateway** | `network.PublicGateway` + `network.GatewayNetwork` | `enable_masquerade=True`, attached to `PrivateNetwork`; **`bastion_enabled=False` by default across all environments (`SEC-03`)** (break-glass toggle + mandatory strict public IPv4 `>= /16` `bastion_allowed_ips` via Pulumi config; CI runs on in-VPC ARC runners) | `VPC-GW-S` (`bastion=off`, break-glass) | `VPC-GW-M` (`bastion=off`, break-glass) |
 | **Reserved Ingress IP** | `loadbalancers.Ip` | Static public IPv4 reserved early, pointed to by OVH DNS `A` records, and bound to Traefik via Scaleway CCM in `stacks/cluster` | 1 static IPv4 | 1 static IPv4 |
 | **Cockpit Push Token** | `observability.Token` | **Write-only** (`write_logs=True`, `query_logs=False`, `setup_*_rules=False`, HTTPS `X-Token` / `Bearer` — no mTLS needed), exported via encrypted Pulumi `stack_secrets` (`cockpit_loki_token`) | 1 token per boundary | 1 token |
 
@@ -1202,7 +1202,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=data env=sandbox
    make up stack=data env=prod
 
-   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   # Layer 2B (SSH tunnel via break-glass Bastion or in-VPC ARC runner): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
    make up stack=postgres_main env=staging
    make up stack=postgres_main env=sandbox
    make up stack=postgres_main env=prod
@@ -1218,7 +1218,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=apps env=prod
    ```
 
-   > **Break-glass in `prod` (Layer 2B `postgres_main`)**: `prod` runs with `network:bastion_enabled=false` by default (zero permanent SSH surface). To run `make up stack=postgres_main env=prod` from an operator workstation, temporarily enable the `prod` Bastion with a strict public IPv4 CIDR (`/32` or `>= /16`), apply `postgres_main`, and immediately disable the Bastion again — or run `MAIN_DB_DIRECT_CONNECT=1 make up stack=postgres_main env=prod` from an in-VPC CI runner. See [`docs/STACK_NETWORK.md#52-break-glass-bastion-activation-in-prod-adr-008`](STACK_NETWORK.md#52-break-glass-bastion-activation-in-prod-adr-008) and [`docs/STACK_POSTGRES_MAIN.md#42-deploying-prod-break-glass-bastion-procedure`](STACK_POSTGRES_MAIN.md#42-deploying-prod-break-glass-bastion-procedure).
+   > **Universal break-glass Bastion across all environments (`staging`, `sandbox`, `prod` — `SEC-03`, Layer 2B `postgres_main`)**: All environments (`staging`, `sandbox`, `prod`) run with `network:bastion_enabled=false` by default (zero permanent SSH surface). To run `make up stack=postgres_main env=<env>` from an operator workstation, temporarily enable the `<env>` Bastion with a strict public IPv4 CIDR (`/32` or `>= /16`), apply `postgres_main`, and immediately disable the Bastion again — or run `MAIN_DB_DIRECT_CONNECT=1 make up stack=postgres_main env=<env>` from an in-VPC ARC CI runner. See [`docs/STACK_NETWORK.md#52-break-glass-bastion-activation-staging--sandbox--prod-adr-008--sec-03`](STACK_NETWORK.md#52-break-glass-bastion-activation-staging--sandbox--prod-adr-008--sec-03) and [`docs/STACK_POSTGRES_MAIN.md#42-local-operator-break-glass-deployment-staging--sandbox--prod--sec-03`](STACK_POSTGRES_MAIN.md#42-local-operator-break-glass-deployment-staging--sandbox--prod--sec-03).
 2. **Provisioning (`make up`) — Topology B (2 Clusters: `non-prod` + `prod`)**:
    ```bash
    # Layer 0: Shared VPC + Cockpit Log Source + Shared Registry
@@ -1246,7 +1246,7 @@ Because `stacks/analytics` and `stacks/observability` depend only on `stacks/bas
    make up stack=data env=sandbox
    make up stack=data env=prod
 
-   # Layer 2B (SSH tunnel via Bastion, break-glass in prod): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
+   # Layer 2B (SSH tunnel via break-glass Bastion or in-VPC ARC runner): PG 16 Main SQL RBAC (api -> worker DefaultPrivileges & Grants)
    make up stack=postgres_main env=staging
    make up stack=postgres_main env=sandbox
    make up stack=postgres_main env=prod
@@ -1324,7 +1324,7 @@ class BaseStackOutput(TypedDict):
 flowchart LR
     REF_BASE[["StackReference: stacks/base (shared)<br/>-> vpc_id, boundary_subnet_cidrs, cockpit_loki_url"]]
     REF_BASE --> PN["scaleway.network.PrivateNetwork<br/>(pn-documentia-boundary, CIDR in shared VPC)"]
-    PGW_IP["scaleway.network.PublicGatewayIp<br/>(pgw-ip-documentia-boundary)"] --> PGW["scaleway.network.PublicGateway<br/>(pgw-documentia-boundary, bastion: non-prod=on / prod=break-glass + allowed_ips)"]
+    PGW_IP["scaleway.network.PublicGatewayIp<br/>(pgw-ip-documentia-boundary)"] --> PGW["scaleway.network.PublicGateway<br/>(pgw-documentia-boundary, bastion: break-glass off by default everywhere + strict allowed_ips)"]
     PN & PGW --> GW_NET["scaleway.network.GatewayNetwork<br/>(enable_masquerade=True)"]
 
     LB_IP["scaleway.loadbalancers.Ip<br/>(lb-ip-documentia-boundary)"]
@@ -1347,14 +1347,17 @@ class NetworkStackOutput(TypedDict):
     pgw_id: str
     pgw_network_id: str
     pgw_public_ip: str                # Static egress IPv4 & SSH Bastion endpoint
+    pgw_bastion_enabled: bool         # Effective Bastion state (False by default everywhere, SEC-03)
     pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
     lb_reserved_ip_id: str            # Bound to Traefik Load Balancer in stacks/cluster
     lb_public_ip: str                 # Static public ingress IPv4 (target for OVH DNS 'A' records)
-    cockpit_loki_url: str
+    cockpit_loki_url: str             # Forwarded from stacks/base
+    cockpit_metrics_url: str          # Forwarded from stacks/base (Prometheus remote-write)
 
 
 class NetworkStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) under stack_secrets
     cockpit_loki_token: str           # LOKI_BEARER_TOKEN consumed by stacks/apps
+    cockpit_metrics_token: str        # Write-only Metrics push token (write_metrics=True only, consumed by stacks/cluster)
 ```
 
 ---

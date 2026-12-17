@@ -1274,7 +1274,10 @@ def test_makefile_routes_postgres_main_to_tunnel_script() -> None:
     assert "else ifeq ($(stack),postgres_main)" in makefile_content
     for cmd in ("preview", "up", "refresh", "destroy"):
         assert f'@bash scripts/with_main_db_tunnel.sh {cmd} "$(env)"' in makefile_content
-    assert "Layer 2B (par env, SSH via Bastion) : stacks/postgres_main" in makefile_content
+    assert (
+        "Layer 2B (par env, SSH break-glass local / MAIN_DB_DIRECT_CONNECT=1 en CI in-VPC)"
+        " : stacks/postgres_main" in makefile_content
+    )
 
 
 def test_with_main_db_tunnel_writes_ephemeral_pinned_known_hosts_and_cleans_up(

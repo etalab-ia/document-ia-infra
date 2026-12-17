@@ -126,7 +126,7 @@ flowchart LR
     end
 
     subgraph PUBLIC_OUT["Sortie Public Gateway"]
-        PGW["Public Gateway (NAT Sortant)<br/>Couvre aussi l'acces Bastion SSH<br/>(non-prod: ON · prod: break-glass)"]:::gateway
+        PGW["Public Gateway (NAT Sortant)<br/>Couvre aussi l'acces Bastion SSH<br/>(tous envs: break-glass / OFF par defaut)"]:::gateway
     end
 
     subgraph DEST_OUT["Internet (Sortie) & Services Manages Scaleway"]
@@ -214,7 +214,7 @@ flowchart LR
 
 **Points clés Sécurité** :
 * **VPC ACL IPv4 + IPv6 épinglée au `/32` IPAM (`stacks/analytics`)** : `pg-analytics` utilise `enable_ipam=True` (garantissant le routage VPC cross-PN et l'enregistrement DNS `.internal`) ; `stacks/analytics` applique immédiatement les ACLs `default_policy=DROP` IPv4 (retour restreint aux ports éphémères Linux `32768-65535`, excluant `5432`, `6379`, `10250` et `NodePorts`) et IPv6 avant tout déploiement de `stacks/data`/`cluster`/`apps`, empêchant Metabase (qui partage `pn-analytics`) de joindre `pn-prod` / `non-prod` en spoofing port source `5432`.
-* **Bastion SSH *break-glass* en `prod`** : `bastion_enabled=False` par défaut en prod (activable ponctuellement + `bastion_allowed_ips`).
+* **Bastion SSH *break-glass* universel (`SEC-03`)** : `bastion_enabled=False` par défaut sur **tous** les environnements (`staging`, `sandbox`, `prod` — zéro surface SSH permanente) ; activation ponctuelle soumise à `bastion_allowed_ips` IPv4 publique stricte (`>= /16`, `/32` recommandé) obligatoire partout (la CI opère sans Bastion via runners ARC in-VPC).
 * **Moindre privilège sur les secrets** : 7 `core.v1.Secret` K8s dédiés par composant ; `document-ia-api` n'a **aucun accès** à `pg-analytics` (`auto_migrate_analytics()` est joué par le CronJob `replicate-analytics`).
 * **S3 par environnement** : IAM App sans policy projet-globale + `BucketPolicy` stricte sur le bucket de l'environnement uniquement.
 * **Cockpit / Loki** : datasource applicative dédiée (`observability.Source`) + token **write-only** (`write_logs=True`, zéro droit de lecture/admin) ; lecture Grafana via SSO Scaleway IAM.

@@ -208,7 +208,7 @@ Verify each Stage Gate criterion:
    Confirm exact CIDRs (`172.16.4.0/22`, `172.16.8.0/22`, `172.16.12.0/22`) inside `vpc-documentia-shared`.
 2. **SSH Bastion Host Key Pinning (Automatic via `BastionHostKey`)**:
    ```bash
-   # Confirm BastionHostKey captured and exported the Ed25519 host key (non-null when bastion_enabled=true)
+   # Returns `null` by default (`bastion_enabled=false`, SEC-03), and the Ed25519 host key only during a break-glass window (`bastion_enabled=true`)
    pulumi -C stacks/network stack output stack_data --stack staging --json | jq -r ".pgw_bastion_host_key"
    ```
 3. **SSH Bastion Connectivity (SEC-03)**:
