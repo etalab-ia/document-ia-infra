@@ -550,9 +550,9 @@ def test_build_data_stack_staging_topology_a() -> None:
             "docia_staging_worker",
             "docia_staging_evals",
         }
-        assert pg_users["docia_staging_api"].inputs["isAdmin"] is True
-        assert pg_users["docia_staging_worker"].inputs["isAdmin"] is True
-        # Moindre privilège strict pour le rôle evals (aucun droit sur document_ia)
+        # SEC-05 : moindre privilège strict sur tous les rôles applicatifs (is_admin=False)
+        assert pg_users["docia_staging_api"].inputs["isAdmin"] is False
+        assert pg_users["docia_staging_worker"].inputs["isAdmin"] is False
         assert pg_users["docia_staging_evals"].inputs["isAdmin"] is False
 
         pg_privs = {
@@ -564,9 +564,10 @@ def test_build_data_stack_staging_topology_a() -> None:
             "docia_staging_worker",
             "docia_staging_evals",
         }
-        for app_user in ("docia_staging_api", "docia_staging_worker"):
-            assert pg_privs[app_user].inputs["databaseName"] == MAIN_DB_NAME
-            assert pg_privs[app_user].inputs["permission"] == "all"
+        assert pg_privs["docia_staging_api"].inputs["databaseName"] == MAIN_DB_NAME
+        assert pg_privs["docia_staging_api"].inputs["permission"] == "all"
+        assert pg_privs["docia_staging_worker"].inputs["databaseName"] == MAIN_DB_NAME
+        assert pg_privs["docia_staging_worker"].inputs["permission"] == "readwrite"
         assert pg_privs["docia_staging_evals"].inputs["databaseName"] == EVALS_DB_NAME
         assert pg_privs["docia_staging_evals"].inputs["permission"] == "all"
 
@@ -662,6 +663,9 @@ def test_build_data_stack_prod_ha_and_protect() -> None:
         )
         data_out = await resolve_output(pulumi.Output.from_input(resources["stack_data"]))
         await resolve_output(resources["s3_bucket_policy"].id)
+        await resolve_output(resources["pg_privilege_api"].id)
+        await resolve_output(resources["pg_privilege_worker"].id)
+        await resolve_output(resources["pg_privilege_evals"].id)
 
         pg = mocks.find_resource("pg-main-documentia-prod")
         assert pg is not None
@@ -692,6 +696,29 @@ def test_build_data_stack_prod_ha_and_protect() -> None:
             "redis_cluster",
         ):
             assert getattr(resources[protected_key], "_protect", None) is True, protected_key
+
+        # SEC-05 : moindre privilège garanti en prod également (aucun rôle applicatif admin)
+        pg_users = {
+            r.inputs["name"]: r for r in mocks.resources_by_type("scaleway:databases/user:User")
+        }
+        assert set(pg_users) == {
+            "docia_prod_api",
+            "docia_prod_worker",
+            "docia_prod_evals",
+        }
+        for app_user in ("docia_prod_api", "docia_prod_worker", "docia_prod_evals"):
+            assert pg_users[app_user].inputs["isAdmin"] is False, app_user
+
+        pg_privs = {
+            r.inputs["userName"]: r
+            for r in mocks.resources_by_type("scaleway:databases/privilege:Privilege")
+        }
+        assert pg_privs["docia_prod_api"].inputs["databaseName"] == MAIN_DB_NAME
+        assert pg_privs["docia_prod_api"].inputs["permission"] == "all"
+        assert pg_privs["docia_prod_worker"].inputs["databaseName"] == MAIN_DB_NAME
+        assert pg_privs["docia_prod_worker"].inputs["permission"] == "readwrite"
+        assert pg_privs["docia_prod_evals"].inputs["databaseName"] == EVALS_DB_NAME
+        assert pg_privs["docia_prod_evals"].inputs["permission"] == "all"
 
         assert data_out["env"] == "prod"
         assert data_out["analytics_db_schema"] == "data_prod"

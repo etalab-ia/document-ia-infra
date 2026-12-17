@@ -11,7 +11,7 @@ This document specifies the architecture, PostgreSQL 16 RBAC design, SSH Bastion
 - **Why a separate Layer 2B stack?**
   1. **Zero `--target` bootstrap**: `stacks/data` stays 100 % Scaleway API (zero SSH dependency) so `pg-main-documentia-<env>` is provisioned cleanly and exports `pg_main_private_host`.
   2. **Universal break-glass Bastion preservation (`SEC-03`)**: Across all environments (`staging`, `sandbox`, `prod`), `bastion_enabled=False` by default. Keeping SQL RBAC isolated in `stacks/postgres_main` means routine `stacks/data` updates (S3, Redis, RDB sizing) never require opening any Bastion. `stacks/postgres_main` only needs to run **once per environment** (plus any future schema RBAC changes).
-  3. **PostgreSQL 16 table-ownership boundary**: On Scaleway Managed PostgreSQL 16, `is_admin=True` grants the managed `rdb` role (not PostgreSQL `SUPERUSER`), and `scaleway.databases.Privilege(permission="all")` grants privileges only on objects existing at provisioning time. When `document-ia-api` creates tables via Alembic (`event_store`, `organization`, `api_key`, `webhook`) as `docia_<env>_api`, `docia_<env>_worker` (used by `document-ia-worker`, `remove-ppi`, and `replicate-analytics`) receives `permission denied for table ...` unless explicit `GRANT` and `ALTER DEFAULT PRIVILEGES FOR ROLE docia_<env>_api` are applied.
+  3. **PostgreSQL 16 table-ownership boundary & `SEC-05` least privilege**: Both `docia_<env>_api` (`permission="all"`) and `docia_<env>_worker` (`permission="readwrite"`) run with `is_admin=False` on Scaleway Managed PostgreSQL 16 (zero `rdb` admin privileges), and `scaleway.databases.Privilege` applies only to objects existing at provisioning time. When `document-ia-api` creates tables via Alembic (`event_store`, `organization`, `api_key`, `webhook`) as `docia_<env>_api`, `docia_<env>_worker` (used by `document-ia-worker`, `remove-ppi`, and `replicate-analytics`) would receive `permission denied for table ...` unless explicit `GRANT` (tightening to strict DML without `TRUNCATE`) and `ALTER DEFAULT PRIVILEGES FOR ROLE docia_<env>_api` are applied by `stacks/postgres_main`.
 
 ```mermaid
 flowchart LR
@@ -82,6 +82,14 @@ class PostgresMainStackOutput(TypedDict):
 ---
 
 ## 4. Operational Runbooks
+
+> [!IMPORTANT]
+> **Re-syncing after `scaleway.databases.Privilege` changes on an already deployed environment:**
+> Whenever `scaleway.databases.Privilege` is modified in `stacks/data` on an existing environment (for example, migrating `docia_<env>_worker` to `permission="readwrite"`), the Scaleway `readwrite` preset can re-introduce the `TRUNCATE` privilege out-of-band on existing tables. Always run:
+> ```bash
+> make refresh stack=postgres_main env=<env> && make up stack=postgres_main env=<env>
+> ```
+> so Pulumi detects the out-of-band drift and revokes `TRUNCATE` immediately.
 
 ### 4.1 Automated CI/CD Deployment (Recommended — Zero Bastion)
 In CI/CD, `stacks/postgres_main` executes on the environment's private in-VPC ARC runner (`docia-arc-<env>`) with `MAIN_DB_DIRECT_CONNECT=1`, bypassing SSH completely without ever enabling any Bastion.

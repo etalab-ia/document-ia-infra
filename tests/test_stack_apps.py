@@ -1706,8 +1706,8 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     }
     assert cfg.app_env == env
     expected_image_versions = {
-        "staging": "staging-dc61a71",
-        "sandbox": "v1.1.1",
+        "staging": "staging-a3d999f",
+        "sandbox": "sandbox-739120f",
         "prod": "v1.1.1",
     }
     assert cfg.app_image_version == expected_image_versions[env]
