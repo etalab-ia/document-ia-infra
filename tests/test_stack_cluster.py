@@ -910,20 +910,17 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
         assert cfg.acme_email == "document.ia.admin@beta.gouv.fr"
         if ctx.is_prod:
             assert cfg.traefik_replicas == 2
-        if env == "staging":
-            assert cfg.arc.enabled is True
-            assert cfg.arc.github_app_id
-            assert cfg.arc.github_app_installation_id
-            assert "arc_github_app_private_key" in secrets
-        else:
-            assert cfg.arc.enabled is False
+        assert cfg.arc.enabled is True
+        assert cfg.arc.github_app_id
+        assert cfg.arc.github_app_installation_id
+        assert "arc_github_app_private_key" in secrets
         assert cfg.arc.controller_chart_version == DEFAULT_ARC_CHART_VERSION
         assert cfg.arc.scale_set_chart_version == DEFAULT_ARC_CHART_VERSION
         assert cfg.arc.runner_image == DEFAULT_ARC_RUNNER_IMAGE
         assert cfg.arc.github_config_url == DEFAULT_ARC_GITHUB_CONFIG_URL
         assert cfg.arc.min_runners == 0
         assert cfg.arc.max_runners == 2
-        if env == "staging":
+        if env == "prod":
             assert cfg.arc.analytics_subnet_cidr == "172.16.0.0/24"
         else:
             assert cfg.arc.analytics_subnet_cidr is None
@@ -932,20 +929,28 @@ def test_pulumi_stack_yaml_files_pass_load_and_validation(env: str) -> None:
     run_with_pulumi_mocks(DocumentIAMocks(), _check, project="cluster", stack=env)
 
 
-def test_staging_arc_analytics_subnet_cidr_matches_base_shared_yaml() -> None:
-    """`cluster:arc_analytics_subnet_cidr` en staging doit égaler `base:analytics_subnet_cidr`."""
+def test_prod_arc_analytics_subnet_cidr_matches_base_shared_yaml() -> None:
+    """`cluster:arc_analytics_subnet_cidr` en prod égale `base`, absent en staging/sandbox."""
     base_yaml = _REPO_ROOT / "stacks" / "base" / "Pulumi.shared.yaml"
-    cluster_yaml = _REPO_ROOT / "stacks" / "cluster" / "Pulumi.staging.yaml"
+    prod_yaml = _REPO_ROOT / "stacks" / "cluster" / "Pulumi.prod.yaml"
+    staging_yaml = _REPO_ROOT / "stacks" / "cluster" / "Pulumi.staging.yaml"
+    sandbox_yaml = _REPO_ROOT / "stacks" / "cluster" / "Pulumi.sandbox.yaml"
 
     base_raw = yaml.safe_load(base_yaml.read_text(encoding="utf-8"))
-    cluster_raw = yaml.safe_load(cluster_yaml.read_text(encoding="utf-8"))
+    prod_raw = yaml.safe_load(prod_yaml.read_text(encoding="utf-8"))
+    staging_raw = yaml.safe_load(staging_yaml.read_text(encoding="utf-8"))
+    sandbox_raw = yaml.safe_load(sandbox_yaml.read_text(encoding="utf-8"))
     assert isinstance(base_raw, dict) and isinstance(base_raw.get("config"), dict)
-    assert isinstance(cluster_raw, dict) and isinstance(cluster_raw.get("config"), dict)
+    assert isinstance(prod_raw, dict) and isinstance(prod_raw.get("config"), dict)
+    assert isinstance(staging_raw, dict) and isinstance(staging_raw.get("config"), dict)
+    assert isinstance(sandbox_raw, dict) and isinstance(sandbox_raw.get("config"), dict)
 
     base_cidr = base_raw["config"].get("base:analytics_subnet_cidr")
-    cluster_cidr = cluster_raw["config"].get("cluster:arc_analytics_subnet_cidr")
+    prod_cidr = prod_raw["config"].get("cluster:arc_analytics_subnet_cidr")
     assert base_cidr == "172.16.0.0/24"
-    assert cluster_cidr == base_cidr
+    assert prod_cidr == base_cidr
+    assert "cluster:arc_analytics_subnet_cidr" not in staging_raw["config"]
+    assert "cluster:arc_analytics_subnet_cidr" not in sandbox_raw["config"]
 
 
 # ---------------------------------------------------------------------------
@@ -1595,7 +1600,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
             network_env="staging",
             arc=ArcConfig(
                 enabled=True,
-                analytics_subnet_cidr="172.16.0.0/24",
+                analytics_subnet_cidr=None,
                 github_app_id="123456",
                 github_app_installation_id="98765432",
                 github_app_private_key=pulumi.Output.secret(pem),
@@ -1803,7 +1808,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
         assert runners_spec["policyTypes"] == ["Ingress", "Egress"]
         assert runners_spec["ingress"] == []
         egress = runners_spec["egress"]
-        assert len(egress) == 3
+        assert len(egress) == 2
         assert egress[0] == {
             "to": [
                 {
@@ -1817,10 +1822,6 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
         }
         assert egress[1] == {
             "to": [{"ipBlock": {"cidr": "172.16.4.0/22"}}],
-            "ports": [{"protocol": "TCP", "port": 5432}],
-        }
-        assert egress[2] == {
-            "to": [{"ipBlock": {"cidr": "172.16.0.0/24"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
 
@@ -1839,7 +1840,7 @@ def test_build_cluster_stack_arc_staging_nominal() -> None:
 
 
 def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
-    """Vérifie ARC en `prod` (sans analytics CIDR, `protect=True` sauf Secret, PKCS#8 PEM)."""
+    """Vérifie ARC en `prod` (avec analytics CIDR, `protect=True` sauf Secret, PKCS#8 PEM)."""
     mocks = DocumentIAMocks()
     ctx = _cluster_context("prod")
     pem = _synthetic_pem("PRIVATE KEY", "SYNTHETIC_PEM_BODY_PROD_TEST")
@@ -1860,7 +1861,7 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
             traefik_replicas=2,
             arc=ArcConfig(
                 enabled=True,
-                analytics_subnet_cidr=None,
+                analytics_subnet_cidr="172.16.0.0/24",
                 github_app_id="654321",
                 github_app_installation_id="11223344",
                 github_app_private_key=pulumi.Output.secret(pem),
@@ -1887,16 +1888,20 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         for netpol in arc.network_policies.all_policies():
             assert netpol._protect is True
 
-        # Egress `:5432` uniquement vers `private_subnet_cidr` (0 analytics CIDR en prod)
+        # Egress `:5432` vers `private_subnet_cidr` et `analytics_subnet_cidr` en prod
         netpol_runners = next(
             np.inputs
             for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
             if np.inputs["metadata"]["name"] == "netpol-arc-runners"
         )
         egress = netpol_runners["spec"]["egress"]
-        assert len(egress) == 2
+        assert len(egress) == 3
         assert egress[1] == {
             "to": [{"ipBlock": {"cidr": "172.16.12.0/22"}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }
+        assert egress[2] == {
+            "to": [{"ipBlock": {"cidr": "172.16.0.0/24"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
 
@@ -1979,29 +1984,29 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         ("staging", ArcConfig(enabled=False, min_runners=3, max_runners=2), "Bornes runners ARC"),
         ("staging", ArcConfig(enabled=False, min_runners=True), "Bornes runners ARC"),
         (
-            "staging",
+            "prod",
             ArcConfig(enabled=False, analytics_subnet_cidr="203.0.113.0/24"),
             "RFC 1918",
         ),
         (
-            "staging",
+            "prod",
             ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.1/24"),
             "arc_analytics_subnet_cidr invalide",
         ),
         (
-            "staging",
+            "prod",
             ArcConfig(enabled=False, analytics_subnet_cidr="not-a-cidr"),
             "arc_analytics_subnet_cidr invalide",
         ),
         (
-            "prod",
+            "staging",
             ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/24"),
-            "uniquement autorisé en 'staging'",
+            "uniquement autorisé en 'prod'",
         ),
         (
             "sandbox",
             ArcConfig(enabled=False, analytics_subnet_cidr="172.16.0.0/24"),
-            "uniquement autorisé en 'staging'",
+            "uniquement autorisé en 'prod'",
         ),
         (
             "staging",

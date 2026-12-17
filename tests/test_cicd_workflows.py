@@ -280,7 +280,7 @@ def test_reusable_deploy_shared_dag_and_runners() -> None:
     triggers = _workflow_triggers(data)
     inputs = triggers["workflow_call"]["inputs"]
     assert inputs["github_environment"]["default"] == "production"
-    assert inputs["arc_runner"]["default"] == "docia-arc-staging"
+    assert inputs["arc_runner"]["default"] == "docia-arc-prod"
 
     jobs = data["jobs"]
     assert set(jobs.keys()) == {
@@ -372,7 +372,7 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
     assert (
         prod["jobs"]["deploy-shared"]["uses"] == "./.github/workflows/_reusable-deploy-shared.yml"
     )
-    assert prod["jobs"]["deploy-shared"]["with"]["arc_runner"] == "docia-arc-staging"
+    assert prod["jobs"]["deploy-shared"]["with"]["arc_runner"] == "docia-arc-prod"
     assert (
         prod["jobs"]["deploy-shared"]["with"]["checkout_ref"]
         == "${{ needs.verify-release-tag.outputs.verified_sha }}"
@@ -426,6 +426,15 @@ def test_caller_workflows_wiring_and_anti_toctou() -> None:
         deploy_metabase["steps"][2]["run"]
         == 'bash scripts/ci_pulumi_deploy.sh "${STACK_NAME}" "${PULUMI_ENV}"'
     )
+
+
+def test_sec02_no_staging_arc_runner_in_prod_or_shared_workflows() -> None:
+    """Garde-fou SEC-02 : aucune référence à `docia-arc-staging` dans prod ou shared."""
+    for filename in ("deploy-prod.yml", "_reusable-deploy-shared.yml"):
+        content = (WORKFLOWS_DIR / filename).read_text(encoding="utf-8")
+        assert "docia-arc-staging" not in content, (
+            f"SEC-02 violation : 'docia-arc-staging' trouvé dans {filename}"
+        )
 
 
 # =============================================================================

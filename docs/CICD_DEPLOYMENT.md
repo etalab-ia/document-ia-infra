@@ -10,7 +10,7 @@ This document describes the automated continuous deployment (CD) architecture fo
    - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`, `robin.yml`) on GitHub-hosted `ubuntu-latest` runners.
    - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
 2. **Maximum GitHub-hosted runner usage (`ubuntu-latest`), minimal private VPC ARC surface**:
-   - **9 out of 11 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`, `evals`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
+   - **10 out of 12 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`, `evals`, `metabase`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
    - **Only 2 stacks** (`postgres_main` and `postgres_analytics`) require private `TCP/5432` access inside the Scaleway VPC and execute on **ephemeral scale-to-zero ARC runners** (`docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`) with `MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1` (no SSH bastion required in CI/CD; the SSH bastion remains reserved for local development and break-glass recovery).
 3. **Strict GitHub Actions hardening (Policy D7 & OWASP)**:
    - `permissions: {}` at workflow scope; minimal `contents: read` at job scope.
@@ -32,7 +32,19 @@ This document describes the automated continuous deployment (CD) architecture fo
 | **Pull Request** | `pull_request` → `develop` | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`, `robin`) | None (`ubuntu-latest` only) |
 | **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `network/staging`) | `docia-arc-staging` (`postgres_main`) |
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
-| **Shared + Prod + dbt** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` (`shared`)**: `dbt` (depends on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |
+| **Shared + Prod + dbt + metabase** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` & `metabase` (`shared`)**: `dbt` ∥ `metabase` (depend on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-prod` (`postgres_analytics` + `postgres_main`) |
+
+### ARC Runner Isolation & Accepted Residual Risk (`SEC-02`)
+
+- **Strict environment boundary (`production` secrets never touch `staging`)**:
+  - `deploy-prod.yml` executes both `postgres_analytics` (`_reusable-deploy-shared.yml`) and `postgres_main` (`_reusable-deploy-env.yml`) exclusively on **`docia-arc-prod`**.
+  - `cluster:arc_analytics_subnet_cidr` (`172.16.0.0/24`) is enforced fail-closed to **`prod` only** (`stacks/cluster/arc.py`): `docia-arc-staging` and `docia-arc-sandbox` have zero `NetworkPolicy` egress to `pg-analytics`.
+- **Initial bootstrap prerequisite**:
+  - Initial stack creations are always performed manually before CI/CD takes over. In particular, `make up stack=cluster env=prod` must be run once manually to provision `docia-arc-prod` before triggering the first `deploy-prod.yml` release (since `deploy-shared` → `postgres-analytics` executes before `deploy-prod` → `cluster`).
+- **Accepted residual risk (shared GitHub App)**:
+  - Due to organizational constraints, a single GitHub App is currently shared across `staging`, `sandbox`, and `prod` (each cluster registers a unique `runnerScaleSetName`: `docia-arc-staging`, `docia-arc-sandbox`, `docia-arc-prod`, and each stack encrypts `cluster:arc_github_app_private_key` with its own Pulumi `encryptionsalt`).
+  - **Risk**: Compromising the Kubernetes secret `arc-github-app-secret` in `staging` or `sandbox` would expose the shared GitHub App private key (`Administration: write` on `etalab-ia/document-ia-infra`), theoretically allowing an attacker to register a rogue runner on `docia-arc-prod`.
+  - **Target mitigation**: Provision two separate GitHub Apps (`nonprod` for `staging`/`sandbox` and `prod` for `prod`) once organizationally approved.
 
 ---
 
@@ -54,11 +66,12 @@ flowchart TD
     subgraph SHARED_DAG["Reusable: _reusable-deploy-shared.yml (env=shared)"]
         BASE["base (ubuntu-latest)"] --> ANA["analytics (ubuntu-latest)"]
         BASE --> OBS["observability (ubuntu-latest)"]
-        ANA --> PGA["postgres_analytics (docia-arc-staging)<br/>ANALYTICS_DIRECT_CONNECT=1"]
+        ANA --> PGA["postgres_analytics (docia-arc-prod)<br/>ANALYTICS_DIRECT_CONNECT=1"]
     end
 
     SHARED_DAG --> PRD_DAG
     PRD_DAG --> DBT["deploy-dbt: dbt (shared, ubuntu-latest)"]
+    PRD_DAG --> META["deploy-metabase: metabase (shared, ubuntu-latest)"]
 
     subgraph STG_DAG["Reusable: _reusable-deploy-env.yml (env=staging)"]
         SN["network (ubuntu-latest)"] --> SD["data (ubuntu-latest)"]
