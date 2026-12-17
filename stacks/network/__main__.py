@@ -27,7 +27,7 @@ _DEFAULT_GATEWAY_TYPE_PROD = "VPC-GW-M"
 _DEFAULT_BASTION_PORT = 61000
 _MIN_CUSTOM_BASTION_PORT = 1024
 _MAX_CUSTOM_BASTION_PORT = 59999
-_MIN_PROD_IPV4_PREFIXLEN = 16
+_MIN_BASTION_IPV4_PREFIXLEN = 16
 
 _DISALLOWED_BASTION_IPV4_NETS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("0.0.0.0/8"),  # This network / unspecified
@@ -284,7 +284,7 @@ class NetworkStackConfig:
 
     base_env: str = _DEFAULT_BASE_ENV
     gateway_type: str = _DEFAULT_GATEWAY_TYPE_NON_PROD
-    bastion_enabled: bool = True
+    bastion_enabled: bool = False
     bastion_port: int = _DEFAULT_BASTION_PORT
     bastion_allowed_ips: Sequence[str] | None = None
 
@@ -313,7 +313,7 @@ def load_network_config(config: pulumi.Config, *, is_prod: bool = False) -> Netw
     raw_gateway_type = config.get("gateway_type")
     gateway_type = default_gateway_type if raw_gateway_type is None else raw_gateway_type.strip()
 
-    default_bastion_enabled = not is_prod
+    default_bastion_enabled = False
     raw_bastion_enabled = config.get_bool("bastion_enabled")
     bastion_enabled = (
         default_bastion_enabled if raw_bastion_enabled is None else raw_bastion_enabled
@@ -414,28 +414,29 @@ def validate_network_config(ctx: InfraContext, cfg: NetworkStackConfig) -> tuple
             )
         if cfg.bastion_enabled and len(cfg.bastion_allowed_ips) == 0:
             raise ValueError(
-                "bastion_allowed_ips ne peut pas être une liste vide lorsque bastion_enabled=True "
-                "(fail-closed : Scaleway interpréterait une valeur absente comme 0.0.0.0/0 ; "
-                "omettez la clé en non-prod ou définissez bastion_enabled=False)."
+                "Garde-fou sécurité Bastion (fail-closed) : bastion_allowed_ips ne peut pas être "
+                "une liste vide lorsque bastion_enabled=True (Scaleway interpréterait une valeur "
+                "absente comme 0.0.0.0/0 ; fournissez une allowlist IPv4 explicite ou définissez "
+                "bastion_enabled=False)."
             )
         for cidr in cfg.bastion_allowed_ips:
             parsed_networks.append(_parse_strict_ipv4_cidr(cidr))
 
-    if ctx.is_prod and cfg.bastion_enabled:
+    if cfg.bastion_enabled:
         if not parsed_networks:
             raise ValueError(
-                "Garde-fou production (fail-closed) : bastion_allowed_ips est obligatoire et "
-                "non vide lorsque bastion_enabled=True en production."
+                "Garde-fou sécurité Bastion (fail-closed) : bastion_allowed_ips est obligatoire "
+                "et non vide lorsque bastion_enabled=True (tous environnements)."
             )
         for net in parsed_networks:
-            if net.prefixlen < _MIN_PROD_IPV4_PREFIXLEN:
+            if net.prefixlen < _MIN_BASTION_IPV4_PREFIXLEN:
                 raise ValueError(
-                    "Garde-fou production (fail-closed) : préfixe CIDR trop large dans "
-                    f"bastion_allowed_ips (minimum /{_MIN_PROD_IPV4_PREFIXLEN}, reçu : {net})."
+                    "Garde-fou sécurité Bastion (fail-closed) : préfixe CIDR trop large dans "
+                    f"bastion_allowed_ips (minimum /{_MIN_BASTION_IPV4_PREFIXLEN}, reçu : {net})."
                 )
             if any(net.overlaps(blocked) for blocked in _DISALLOWED_BASTION_IPV4_NETS):
                 raise ValueError(
-                    "Garde-fou production (fail-closed) : plage IPv4 non routable/privée "
+                    "Garde-fou sécurité Bastion (fail-closed) : plage IPv4 non routable/privée "
                     f"interdite dans bastion_allowed_ips (reçu : {net})."
                 )
 
@@ -606,6 +607,7 @@ def build_network_stack(
         "pgw_id": pgw.id,
         "pgw_network_id": pgw_network.id,
         "pgw_public_ip": pgw_ip.address,
+        "pgw_bastion_enabled": cfg.bastion_enabled,
         "pgw_bastion_host_key": (
             bastion_host_key_res.host_key if bastion_host_key_res is not None else None
         ),

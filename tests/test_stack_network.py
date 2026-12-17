@@ -110,11 +110,11 @@ class _FakeConfig:
 
 
 def test_load_network_config_applies_defaults_by_env() -> None:
-    """`load_network_config` applique VPC-GW-S/M et bastion_enabled=False par défaut en prod."""
+    """`load_network_config` applique VPC-GW-S/M et bastion_enabled=False par défaut partout."""
     non_prod_cfg = load_network_config(cast(pulumi.Config, _FakeConfig({})), is_prod=False)
     assert non_prod_cfg.base_env == "shared"
     assert non_prod_cfg.gateway_type == "VPC-GW-S"
-    assert non_prod_cfg.bastion_enabled is True
+    assert non_prod_cfg.bastion_enabled is False
     assert non_prod_cfg.bastion_port == 61000
     assert non_prod_cfg.bastion_allowed_ips is None
 
@@ -160,7 +160,8 @@ def test_load_network_config_reads_explicit_values_and_rejects_bad_types() -> No
 @pytest.mark.parametrize(
     ("env", "cfg"),
     [
-        ("staging", NetworkStackConfig(gateway_type="VPC-GW-S", bastion_enabled=True)),
+        ("staging", NetworkStackConfig(gateway_type="VPC-GW-S", bastion_enabled=False)),
+        ("sandbox", NetworkStackConfig(gateway_type="VPC-GW-S", bastion_enabled=False)),
         (
             "sandbox",
             NetworkStackConfig(
@@ -176,6 +177,7 @@ def test_load_network_config_reads_explicit_values_and_rejects_bad_types() -> No
                 gateway_type="VPC-GW-S",
                 bastion_enabled=True,
                 bastion_port=59999,
+                bastion_allowed_ips=["203.0.113.10/32"],
             ),
         ),
         (
@@ -451,7 +453,47 @@ def test_validate_network_config_rejects_invalid_inputs(
     cfg: NetworkStackConfig,
     error_fragment: str,
 ) -> None:
-    """`validate_network_config` rejette tout paramètre invalide ou configuration prod non sûre."""
+    """`validate_network_config` rejette tout paramètre invalide ou config Bastion non sûre."""
+    with pytest.raises(ValueError, match=error_fragment):
+        validate_network_config(_network_context(env), cfg)
+
+
+@pytest.mark.parametrize("env", ["staging", "sandbox", "prod"])
+@pytest.mark.parametrize(
+    ("bastion_allowed_ips", "error_fragment"),
+    [
+        (None, "fail-closed"),
+        ([], "liste vide"),
+        (["0.0.0.0/0"], "préfixe CIDR trop large"),
+        (["0.0.0.0/1", "128.0.0.0/1"], "préfixe CIDR trop large"),
+        (["1.0.0.0/8"], "préfixe CIDR trop large"),
+        (["198.50.0.0/15"], "préfixe CIDR trop large"),
+        (["203.0.113.10/32", "0.0.0.0/0"], "préfixe CIDR trop large"),
+        (["0.0.0.0/24"], "non routable/privée"),
+        (["10.0.0.0/8"], "fail-closed"),
+        (["10.0.0.0/24"], "non routable/privée"),
+        (["172.16.4.0/22"], "non routable/privée"),
+        (["192.168.1.0/24"], "non routable/privée"),
+        (["127.0.0.1/32"], "non routable/privée"),
+        (["169.254.1.0/24"], "non routable/privée"),
+        (["100.64.0.0/10"], "fail-closed"),
+        (["100.64.0.0/16"], "non routable/privée"),
+        (["224.0.0.0/24"], "non routable/privée"),
+        (["240.0.0.0/24"], "non routable/privée"),
+    ],
+)
+def test_validate_network_config_enforces_bastion_fail_closed_across_all_envs(
+    env: str,
+    bastion_allowed_ips: list[str] | None,
+    error_fragment: str,
+) -> None:
+    """Le garde-fou Bastion fail-closed (allowlist publique >= /16) s'applique à tous les envs."""
+    gateway_type = "VPC-GW-M" if env == "prod" else "VPC-GW-S"
+    cfg = NetworkStackConfig(
+        gateway_type=gateway_type,
+        bastion_enabled=True,
+        bastion_allowed_ips=bastion_allowed_ips,
+    )
     with pytest.raises(ValueError, match=error_fragment):
         validate_network_config(_network_context(env), cfg)
 
@@ -472,32 +514,29 @@ def _load_yaml_stack_config(env: str) -> tuple[dict[str, Any], NetworkStackConfi
     return config_map, cfg
 
 
-@pytest.mark.parametrize("env", ["staging", "sandbox"])
-def test_pulumi_non_prod_yaml_loads_and_validates(env: str) -> None:
-    """`Pulumi.{staging,sandbox}.yaml` chargent via `load_network_config` (VPC-GW-S, bastion)."""
+@pytest.mark.parametrize(
+    ("env", "expected_gateway_type"),
+    [
+        ("staging", "VPC-GW-S"),
+        ("sandbox", "VPC-GW-S"),
+        ("prod", "VPC-GW-M"),
+    ],
+)
+def test_pulumi_yaml_defaults_to_break_glass_disabled_for_all_envs(
+    env: str,
+    expected_gateway_type: str,
+) -> None:
+    """`Pulumi.{staging,sandbox,prod}.yaml` désactivent le Bastion par défaut (SEC-03 / ADR-008)."""
     config_map, cfg = _load_yaml_stack_config(env)
 
     assert "network:bastion_allowed_ips" not in config_map
-    assert cfg.gateway_type == "VPC-GW-S"
-    assert cfg.bastion_enabled is True
-    assert cfg.bastion_port == 61000
-    assert cfg.bastion_allowed_ips is None
-
-    validate_network_config(_network_context(env), cfg)
-
-
-def test_pulumi_prod_yaml_defaults_to_break_glass_disabled() -> None:
-    """`Pulumi.prod.yaml` configure VPC-GW-M + bastion=false (break-glass ADR-008) et valide."""
-    config_map, cfg = _load_yaml_stack_config("prod")
-
-    assert "network:bastion_allowed_ips" not in config_map
-    assert cfg.gateway_type == "VPC-GW-M"
+    assert cfg.gateway_type == expected_gateway_type
     assert cfg.bastion_enabled is False
     assert cfg.bastion_port == 61000
     assert cfg.bastion_allowed_ips is None
 
     # Déploiement/preview propre depuis Git en mode break-glass désactivé
-    validate_network_config(_network_context("prod"), cfg)
+    validate_network_config(_network_context(env), cfg)
 
     # Si l'opérateur active bastion_enabled=True sans fournir d'allowlist, garde-fou fail-closed
     break_glass_without_allowlist = NetworkStackConfig(
@@ -508,7 +547,7 @@ def test_pulumi_prod_yaml_defaults_to_break_glass_disabled() -> None:
         bastion_allowed_ips=cfg.bastion_allowed_ips,
     )
     with pytest.raises(ValueError, match="fail-closed"):
-        validate_network_config(_network_context("prod"), break_glass_without_allowlist)
+        validate_network_config(_network_context(env), break_glass_without_allowlist)
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +569,7 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
     """Vérifie les 6 ressources Layer 1A en non-prod, scopes write-only et séparation secrets."""
     mocks = DocumentIAMocks()
     ctx = _network_context(env)
-    cfg = NetworkStackConfig(gateway_type="VPC-GW-S", bastion_enabled=True, bastion_port=61000)
+    cfg = NetworkStackConfig(gateway_type="VPC-GW-S", bastion_enabled=False, bastion_port=61000)
 
     async def _scenario() -> None:
         base_out = pulumi.Output.from_input(_mock_base_output())
@@ -578,7 +617,7 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         assert pgws[0].inputs["name"] == f"pgw-documentia-{env}"
         assert pgws[0].inputs["type"] == "VPC-GW-S"
         assert pgws[0].inputs["ipId"] == f"fr-par-1/pgw-ip-documentia-{env}-id"
-        assert pgws[0].inputs["bastionEnabled"] is True
+        assert pgws[0].inputs["bastionEnabled"] is False
         assert pgws[0].inputs["bastionPort"] == 61000
         assert pgws[0].inputs.get("allowedIpRanges") is None
         assert pgws[0].inputs["enableSmtp"] is False
@@ -655,10 +694,10 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         }
         assert getattr(resources["cockpit_metrics_token"], "_protect", None) is False
 
-        # 7. Contrat NetworkStackOutput (14 clés) & NetworkStackSecrets (2 clés) sans fuite
+        # 7. Contrat NetworkStackOutput (15 clés) & NetworkStackSecrets (2 clés) sans fuite
         expected_data_keys = set(NetworkStackOutput.__annotations__)
         expected_secret_keys = set(NetworkStackSecrets.__annotations__)
-        assert len(expected_data_keys) == 14
+        assert len(expected_data_keys) == 15
         assert expected_secret_keys == {"cockpit_loki_token", "cockpit_metrics_token"}
         assert set(resolved_data.keys()) == expected_data_keys
         assert set(resolved_secrets.keys()) == expected_secret_keys
@@ -672,16 +711,11 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         assert resolved_data["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
         assert resolved_data["pgw_network_id"] == f"fr-par-1/pgw-net-documentia-{env}-id"
         assert resolved_data["pgw_public_ip"] == "198.51.100.10"
-        assert resolved_data["pgw_bastion_host_key"] == DEFAULT_MOCK_BASTION_HOST_KEY
+        assert resolved_data["pgw_bastion_enabled"] is False
+        assert resolved_data["pgw_bastion_host_key"] is None
 
-        dyn_keys = mocks.resources_by_type("pulumi-python:dynamic:Resource")
-        assert len(dyn_keys) == 1
-        assert dyn_keys[0].name == f"pgw-bastion-host-key-documentia-{env}"
-        assert dyn_keys[0].inputs["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
-        assert dyn_keys[0].inputs["pgw_public_ip"] == "198.51.100.10"
-        assert dyn_keys[0].inputs["bastion_port"] == 61000
-        assert resources["bastion_host_key"] is not None
-        assert getattr(resources["bastion_host_key"], "_protect", None) is False
+        assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+        assert resources["bastion_host_key"] is None
         assert resolved_data["lb_reserved_ip_id"] == f"fr-par-1/lb-ip-documentia-{env}-id"
         assert resolved_data["lb_public_ip"] == "203.0.113.20"
         assert (
@@ -703,6 +737,46 @@ def test_build_network_stack_non_prod_provisions_all_resources_and_invariants(
         serialized_data = json.dumps(resolved_data)
         assert token_value not in serialized_data
         assert metrics_token_value not in serialized_data
+
+    run_with_pulumi_mocks(mocks, _scenario, project="network", stack=env)
+
+
+@pytest.mark.parametrize("env", ["staging", "sandbox"])
+def test_build_network_stack_non_prod_break_glass_provisions_allowlist_and_host_key(
+    env: str,
+) -> None:
+    """En non-prod break-glass actif : allowlist IPv4 propagée + BastionHostKey capturée."""
+    mocks = DocumentIAMocks()
+    ctx = _network_context(env)
+    cfg = NetworkStackConfig(
+        gateway_type="VPC-GW-S",
+        bastion_enabled=True,
+        bastion_port=61000,
+        bastion_allowed_ips=["203.0.113.10/32"],
+    )
+
+    async def _scenario() -> None:
+        base_out = pulumi.Output.from_input(_mock_base_output())
+        resources = build_network_stack(ctx, cfg, base_out)
+
+        exported = get_exported_outputs()
+        resolved_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+
+        pgws = mocks.resources_by_type("scaleway:network/publicGateway:PublicGateway")
+        assert len(pgws) == 1
+        assert pgws[0].inputs["bastionEnabled"] is True
+        assert pgws[0].inputs["allowedIpRanges"] == ["203.0.113.10/32"]
+
+        dyn_keys = mocks.resources_by_type("pulumi-python:dynamic:Resource")
+        assert len(dyn_keys) == 1
+        assert dyn_keys[0].name == f"pgw-bastion-host-key-documentia-{env}"
+        assert dyn_keys[0].inputs["pgw_id"] == f"fr-par-1/pgw-documentia-{env}-id"
+        assert dyn_keys[0].inputs["pgw_public_ip"] == "198.51.100.10"
+        assert dyn_keys[0].inputs["bastion_port"] == 61000
+        assert resources["bastion_host_key"] is not None
+        assert getattr(resources["bastion_host_key"], "_protect", None) is False
+        assert resolved_data["pgw_bastion_enabled"] is True
+        assert resolved_data["pgw_bastion_host_key"] == DEFAULT_MOCK_BASTION_HOST_KEY
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack=env)
 
@@ -742,6 +816,7 @@ def test_build_network_stack_prod_enforces_sizing_allowlist_and_protection() -> 
         assert getattr(resources["cockpit_token"], "_protect", None) is False
         assert resources["bastion_host_key"] is not None
         assert getattr(resources["bastion_host_key"], "_protect", None) is False
+        assert resolved_data["pgw_bastion_enabled"] is True
         assert resolved_data["pgw_bastion_host_key"] == DEFAULT_MOCK_BASTION_HOST_KEY
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
@@ -795,6 +870,7 @@ def test_build_network_stack_prod_allows_explicit_bastion_disabled() -> None:
         assert pgws[0].inputs.get("allowedIpRanges") is None
         assert resources["bastion_host_key"] is None
         assert mocks.resources_by_type("pulumi-python:dynamic:Resource") == []
+        assert resolved_data["pgw_bastion_enabled"] is False
         assert resolved_data["pgw_bastion_host_key"] is None
 
     run_with_pulumi_mocks(mocks, _scenario, project="network", stack="prod")
@@ -879,6 +955,7 @@ def test_get_network_stack_output_and_secrets_share_single_stack_reference() -> 
         "pgw_id": "fr-par-1/pgw-123",
         "pgw_network_id": "fr-par-1/pgw-net-123",
         "pgw_public_ip": "198.51.100.10",
+        "pgw_bastion_enabled": True,
         "pgw_bastion_host_key": _SAMPLE_ED25519_HOST_KEY,
         "lb_reserved_ip_id": "fr-par-1/lb-ip-123",
         "lb_public_ip": "203.0.113.20",

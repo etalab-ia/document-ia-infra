@@ -87,6 +87,42 @@ validate_ssh_host_key() {
   fi
 }
 
+print_bastion_break_glass_instructions() {
+  local bastion_env="$1"
+  local override_var="${2:-}"
+  cat >&2 <<EOF
+   Procédure break-glass (ADR-008 / SEC-03) pour stacks/network (${bastion_env}) :
+
+   # 1. Ouvrir le Bastion temporairement pour votre IPv4 publique (/32) :
+   MY_IP="\$(curl -4 -fsS https://ifconfig.me)" && \\
+     pulumi -C stacks/network config set --stack ${bastion_env} network:bastion_enabled true && \\
+     pulumi -C stacks/network config set --stack ${bastion_env} --path 'network:bastion_allowed_ips[0]' "\${MY_IP}/32" && \\
+     make up stack=network env=${bastion_env}
+
+   # 2. Refermer immédiatement après l'intervention (et vérifier git diff) :
+   pulumi -C stacks/network config set --stack ${bastion_env} network:bastion_enabled false && \\
+     pulumi -C stacks/network config rm --stack ${bastion_env} network:bastion_allowed_ips && \\
+     make up stack=network env=${bastion_env}
+   # ⚠️  Ne jamais commiter stacks/network/Pulumi.${bastion_env}.yaml (vérifiez : git diff stacks/network/Pulumi.${bastion_env}.yaml)
+EOF
+  if [ -n "$override_var" ]; then
+    echo "   → Surcharge d'environnement Bastion possible : ${override_var}=sandbox|prod (défaut : staging)." >&2
+  fi
+}
+
+check_bastion_enabled() {
+  local network_output_json="$1"
+  local bastion_env="$2"
+  local override_var="${3:-}"
+  local bastion_enabled
+  bastion_enabled="$(printf '%s' "$network_output_json" | jq -r 'if .stack_data.pgw_bastion_enabled == null then "" else (.stack_data.pgw_bastion_enabled | tostring) end')"
+  if [ "$bastion_enabled" = "false" ]; then
+    echo "❌ Le Bastion SSH de stacks/network (${bastion_env}) est fermé (pgw_bastion_enabled=false, mode break-glass)." >&2
+    print_bastion_break_glass_instructions "$bastion_env" "$override_var"
+    exit 1
+  fi
+}
+
 resolve_analytics_ssh_env() {
   BASTION_ENV="${ANALYTICS_BASTION_ENV:-staging}"
   if ! [[ "$BASTION_ENV" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
@@ -132,6 +168,7 @@ fetch_analytics_tunnel_endpoints() {
     exit 1
   fi
   validate_ipv4 "$BASTION_IP" "pgw_public_ip"
+  check_bastion_enabled "$NETWORK_OUTPUT_JSON" "$BASTION_ENV" "ANALYTICS_BASTION_ENV"
   BASTION_HOST_KEY="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_bastion_host_key // empty')"
 
   ANALYTICS_OUTPUT_JSON="$(pulumi -C "${PROJECT_ROOT}/stacks/analytics" stack output --stack "$ANALYTICS_STACK_ENV" --json)"
@@ -154,6 +191,7 @@ prepare_pinned_known_hosts_file() {
   local override_known_hosts_file="$5"
   local env_var_name="$6"
   local bastion_env="$7"
+  local override_var="${8:-}"
 
   if [ -n "$override_known_hosts_file" ]; then
     if [ -L "$override_known_hosts_file" ]; then
@@ -182,14 +220,14 @@ prepare_pinned_known_hosts_file() {
   fi
 
   echo "❌ Clé d'hôte SSH du Bastion non pinnée (mode fail-closed : StrictHostKeyChecking=yes)." >&2
-  echo "   1. Déployez stacks/network (${bastion_env}) avec le Bastion activé pour que Pulumi capture" >&2
-  echo "      et fige automatiquement stack_data.pgw_bastion_host_key dans le state S3 :" >&2
-  echo "      make up stack=network env=${bastion_env}" >&2
-  echo "   2. Ou fournissez un fichier known_hosts pré-rempli via ${env_var_name}=/chemin/vers/known_hosts." >&2
+  echo "   Le Bastion (${bastion_env}) est probablement fermé ou stack_data.pgw_bastion_host_key n'est pas encore capturée." >&2
+  print_bastion_break_glass_instructions "$bastion_env" "$override_var"
+  echo "   Ou fournissez un fichier known_hosts pré-rempli via ${env_var_name}=/chemin/vers/known_hosts." >&2
   exit 1
 }
 
 print_bastion_ssh_help() {
+  local override_var="${1:-}"
   echo "❌ Échec de l'ouverture du tunnel SSH vers le Bastion Scaleway (${BASTION_ENV})." >&2
   if [ -n "$SSH_KEY_FILE" ]; then
     echo "   → Vérifiez que la clé publique '${SSH_KEY_FILE}.pub' est bien enregistrée dans" >&2
@@ -199,4 +237,7 @@ print_bastion_ssh_help() {
     echo "   → Aucune clé SSH dédiée détectée : relancez 'nix develop' pour générer .ssh/id_ed25519_docia_bastion" >&2
     echo "     puis ajoutez sa clé publique dans Scaleway Console (Projet DocumentIA → IAM → SSH Keys)." >&2
   fi
+  echo "   → Vérifiez également que le Bastion (${BASTION_ENV}) est ouvert et que votre IPv4 publique" >&2
+  echo "     actuelle est bien autorisée dans network:bastion_allowed_ips (une IP dynamique a pu changer) :" >&2
+  print_bastion_break_glass_instructions "$BASTION_ENV" "$override_var"
 }

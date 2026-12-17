@@ -1,5 +1,17 @@
 config:
   network:gateway_type: "VPC-GW-S"
-  network:bastion_enabled: "true"
+  network:bastion_enabled: "false"
   network:bastion_port: "61000"
+  # Mode break-glass (ADR-008 / SEC-03) : Bastion SSH desactive par defaut (surface SSH nulle).
+  # En cas d'intervention ponctuelle, activer temporairement avec une allowlist IPv4 stricte
+  # (minimum /16, sans plage privee/non routable, sans commiter d'IP personnelle dans Git)
+  # puis refermer immediatement apres :
+  #   MY_IP="$(curl -4 -fsS https://ifconfig.me)" && \
+  #     pulumi -C stacks/network config set --stack staging network:bastion_enabled true && \
+  #     pulumi -C stacks/network config set --stack staging --path 'network:bastion_allowed_ips[0]' "${MY_IP}/32" && \
+  #     make up stack=network env=staging
+  # Fermeture obligatoire apres intervention :
+  #   pulumi -C stacks/network config set --stack staging network:bastion_enabled false && \
+  #     pulumi -C stacks/network config rm --stack staging network:bastion_allowed_ips && \
+  #     make up stack=network env=staging
 encryptionsalt: v1:9EaNyL71RZQ=:v1:AM70b8P8uUOhEO7S:wqppo+hMFOJ31slq8/aMCFJ+h9X31w==

@@ -32,6 +32,28 @@ fetch_analytics_tunnel_endpoints
 
 BASTION_HOST_KEY="${ANALYTICS_BASTION_HOST_KEY:-${BASTION_HOST_KEY:-}}"
 
+umask 077
+TMP_DIR="$(mktemp -d /tmp/docia-db-conn.XXXXXX)"
+chmod 700 "$TMP_DIR"
+
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Fail-fast AVANT toute lecture `--show-secrets` et AVANT toute copie presse-papiers
+prepare_pinned_known_hosts_file \
+  "$TMP_DIR" \
+  "$BASTION_IP" \
+  "$BASTION_PORT" \
+  "$BASTION_HOST_KEY" \
+  "${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-}" \
+  "ANALYTICS_SSH_KNOWN_HOSTS_FILE" \
+  "$BASTION_ENV" \
+  "ANALYTICS_BASTION_ENV"
+
 DB_USER=""
 DB_PASS=""
 
@@ -96,26 +118,6 @@ else
 fi
 unset DB_PASS
 
-umask 077
-TMP_DIR="$(mktemp -d /tmp/docia-db-conn.XXXXXX)"
-chmod 700 "$TMP_DIR"
-
-cleanup() {
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-prepare_pinned_known_hosts_file \
-  "$TMP_DIR" \
-  "$BASTION_IP" \
-  "$BASTION_PORT" \
-  "$BASTION_HOST_KEY" \
-  "${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-}" \
-  "ANALYTICS_SSH_KNOWN_HOSTS_FILE" \
-  "$BASTION_ENV"
-
 cat <<EOF
 ================================================================================
   Connexion PostgreSQL Analytics via tunnel SSH (rôle : ${ROLE})
@@ -149,6 +151,6 @@ if [ "$SSH_STATUS" -eq 130 ] || [ "$SSH_STATUS" -eq 143 ]; then
 fi
 
 if [ "$SSH_STATUS" -ne 0 ]; then
-  print_bastion_ssh_help
+  print_bastion_ssh_help "ANALYTICS_BASTION_ENV"
   exit "$SSH_STATUS"
 fi

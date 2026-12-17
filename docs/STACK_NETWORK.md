@@ -31,7 +31,7 @@ For each boundary (`staging`, `sandbox`, `prod`), `stacks/network` provisions:
    - `VPC-GW-S` (100 Mbps) in `staging`/`sandbox`, `VPC-GW-M` (1 Gbps) in `prod`.
    - Dynamic NAT masquerade (`enable_masquerade=True`) and IPAM default-route propagation (`ipam_configs=[GatewayNetworkIpamConfigArgs(push_default_route=True)]`).
    - Outbound SMTP explicitly disabled (`enable_smtp=False`).
-   - Managed SSH Bastion on TCP port `61000` — always-on in `staging`/`sandbox`, **disabled by default in `prod` (break-glass mode, ADR-008)** with fail-closed IPv4 allowlisting when temporarily enabled (see Section 3.1).
+   - Managed SSH Bastion on TCP port `61000` — **disabled by default across all environments (`staging`, `sandbox`, `prod`) in break-glass mode (ADR-008 / SEC-03)** with universal fail-closed IPv4 allowlisting whenever temporarily enabled (see Section 3.1).
 3. **Reserved Ingress Load Balancer IPv4** (`lb-ip-documentia-<env>`, `is_ipv6=False`): static public IPv4 target for OVH DNS `A` records, bound later to Traefik in `stacks/cluster`.
 4. **Write-Only Cockpit Loki Push Token** (`loki-push-documentia-<env>`): strictly scoped to `write_logs=True` (all 8 other scopes explicitly `False`), exported exclusively in encrypted `stack_secrets`.
 
@@ -41,7 +41,7 @@ For each boundary (`staging`, `sandbox`, `prod`), `stacks/network` provisions:
 ```mermaid
 flowchart LR
     BASE[["StackReference: organization/base/shared<br/>vpc_id, boundary_subnet_cidrs, cockpit_loki_url"]]
-    VAL["validate_network_config()<br/>env guard + gateway_type + port<br/>+ strict IPv4 CIDRs + prod break-glass fail-closed"]
+    VAL["validate_network_config()<br/>env guard + gateway_type + port<br/>+ strict IPv4 CIDRs + universal break-glass fail-closed"]
 
     BASE --> PN["scaleway.network.PrivateNetwork<br/>pn-documentia-env<br/>172.16.4/8/12.0/22"]
     VAL --> PN
@@ -55,7 +55,7 @@ flowchart LR
     LB_IP["scaleway.loadbalancers.Ip<br/>lb-ip-documentia-env (IPv4)"]
     TOK["scaleway.observability.Token<br/>loki-push-documentia-env (write_logs=True only)"]
 
-    GW_NET --> OUT[["Export: stack_data<br/>NetworkStackOutput (13 non-sensitive keys)"]]
+    GW_NET --> OUT[["Export: stack_data<br/>NetworkStackOutput (15 non-sensitive keys)"]]
     LB_IP --> OUT
     BASE --> OUT
     TOK --> SEC[["Export: stack_secrets (encrypted)<br/>NetworkStackSecrets (cockpit_loki_token)"]]
@@ -69,9 +69,9 @@ flowchart LR
 |---|---|---|---|---|
 | `network:base_env` | *(default)* | *(default)* | *(default)* | `"shared"` |
 | `network:gateway_type` | `"VPC-GW-S"` | `"VPC-GW-S"` | `"VPC-GW-M"` | `"VPC-GW-M"` in `prod`, `"VPC-GW-S"` otherwise |
-| `network:bastion_enabled` | `"true"` | `"true"` | `"false"` (break-glass, ADR-008) | `False` in `prod`, `True` otherwise |
+| `network:bastion_enabled` | `"false"` (break-glass, SEC-03) | `"false"` (break-glass, SEC-03) | `"false"` (break-glass, ADR-008) | `False` everywhere |
 | `network:bastion_port` | `"61000"` | `"61000"` | `"61000"` | `61000` (valid Scaleway range: `1024..59999` or `61000`) |
-| `network:bastion_allowed_ips` | *(optional — SSH keys only; `[]` rejected if enabled)* | *(optional — SSH keys only; `[]` rejected if enabled)* | **Mandatory when `bastion_enabled=true` (omitted from Git; IPv4 `>= /16`, public routable only)** | `None` |
+| `network:bastion_allowed_ips` | **Mandatory when `bastion_enabled=true` (omitted from Git; IPv4 `>= /16`, public routable only)** | **Mandatory when `bastion_enabled=true` (omitted from Git; IPv4 `>= /16`, public routable only)** | **Mandatory when `bastion_enabled=true` (omitted from Git; IPv4 `>= /16`, public routable only)** | `None` |
 
 > **SDK Mapping Note (`pulumiverse-scaleway 1.62.1`):** The Pulumi config key `network:bastion_allowed_ips` maps to `allowed_ip_ranges` on `scaleway.network.PublicGateway`. Deprecated provider fields (`PrivateNetwork.is_regional`, `PrivateNetwork.zone`, `PublicGateway.move_to_ipam`, `GatewayNetwork.enable_dhcp`/`cleanup_dhcp`/`dhcp_id`/`static_address`) are intentionally omitted.
 
@@ -79,21 +79,20 @@ flowchart LR
 
 ## 3. Security Architecture
 
-### 3.1 SSH Bastion Policy (Always-On Non-Prod vs. Break-Glass `prod`, ADR-008)
+### 3.1 SSH Bastion Policy (Universal Break-Glass Across All Environments, ADR-008 & SEC-03)
 
-Scaleway's Public Gateway SSH Bastion is a TCP port-forwarding relay (no interactive shell) authenticating against SSH keys registered on Project `DocumentIA` (shared across `staging`, `sandbox`, and `prod`).
+Scaleway's Public Gateway SSH Bastion is a TCP port-forwarding relay (no interactive shell) authenticating against SSH keys registered on Project `DocumentIA` (shared across `staging`, `sandbox`, and `prod`). Because CI/CD deployments run exclusively on in-VPC ARC runners (`MAIN_DB_DIRECT_CONNECT=1` / `ANALYTICS_DIRECT_CONNECT=1`), no permanent SSH Bastion is required on any environment.
 
-- **`staging` and `sandbox`**: `bastion_enabled=True` by default with `bastion_allowed_ips` optional (`None` in Git), allowing authorized developers holding registered project SSH keys to open tunnels to private databases without managing dynamic home IPs. If `bastion_allowed_ips` is configured:
-  - Every entry is validated as a strict IPv4 CIDR (`ipaddress.IPv4Network(cidr, strict=True)` — Scaleway Public Gateway is IPv4-only), then canonicalized and deduplicated before passing to `PublicGateway.allowed_ip_ranges` (guaranteeing `0 diff` idempotence).
-  - An explicitly empty list `[]` is rejected when `bastion_enabled=True` across **all** environments to prevent silent Scaleway fail-open to `0.0.0.0/0`.
-- **`prod` (Break-Glass Disabled by Default + Fail-Closed IPv4 Allowlist)**:
-  - `bastion_enabled=False` by default in `stacks/network/Pulumi.prod.yaml` and `load_network_config(..., is_prod=True)`, providing zero SSH attack surface 99.9% of the time (ADR-008 & Issue #8 AC-2) while allowing clean `make preview stack=network env=prod` from Git.
-  - When temporarily enabled in break-glass mode (`network:bastion_enabled: "true"`), `validate_network_config()` fails closed during `pulumi preview` unless `bastion_allowed_ips` is provided, non-empty, and every entry is a strict public routable IPv4 CIDR with prefix length `>= /16` (blocking `/0`, `/1`+`/1`, `/8`, `/15`, RFC 1918, loopback, link-local, CGNAT, multicast, reserved, and IPv6).
-  - `stacks/network/Pulumi.prod.yaml` intentionally omits `network:bastion_allowed_ips` in Git so personal/operator IPs are never committed to this public repository.
-- **Automatic Stateless SSH Host Key Pinning (`BastionHostKey` → `stack_data.pgw_bastion_host_key`)**:
-  - Whenever `bastion_enabled=True` (always-on in `staging`/`sandbox`, or during temporary break-glass activation in `prod`), `stacks/network` provisions a native Python `pulumi.dynamic.Resource` (`BastionHostKey`, `protect=False`) that captures the Public Gateway Ed25519 SSH host key once via `ssh-keyscan` (with retry/backoff and strict `<key_type> <base64_blob>` validation) and pins it in the encrypted Pulumi S3 state under `stack_data.pgw_bastion_host_key`.
-  - `BastionHostKeyProvider.diff()` only triggers replacement if `pgw_id`, `pgw_public_ip`, or `bastion_port` changes — the pinned key is never re-scanned on routine updates, eliminating manual config loops and TOFU drift. When `bastion_enabled=False` (default in `prod`), `BastionHostKey` is not created and `pgw_bastion_host_key` is `None`.
-  - All tunnel scripts (`scripts/with_*_tunnel.sh`, `scripts/db*Connection.sh`, `scripts/redisConnection.sh`) read `stack_data.pgw_bastion_host_key`, materialize an ephemeral `0600` `known_hosts` file, and enforce fail-closed **`StrictHostKeyChecking=yes`** (zero `accept-new` / zero TOFU).
+- **Break-Glass Disabled by Default Everywhere (`staging`, `sandbox`, `prod`)**:
+  - `bastion_enabled=False` by default in `stacks/network/Pulumi.{staging,sandbox,prod}.yaml`, `NetworkStackConfig`, and `load_network_config()`, providing zero SSH attack surface 99.9% of the time while allowing clean `make preview stack=network env=<env>` from Git.
+  - `stacks/network/Pulumi.{staging,sandbox,prod}.yaml` intentionally omit `network:bastion_allowed_ips` in Git so personal/operator IPs are never committed to this public repository (enforced by unit tests in CI).
+- **Universal Fail-Closed IPv4 Allowlist (`validate_network_config()`)**:
+  - Whenever `bastion_enabled=True` on **any** environment (`staging`, `sandbox`, or `prod`), `validate_network_config()` fails closed unless `bastion_allowed_ips` is provided, non-empty (blocking both `None` and `[]` to prevent silent Scaleway fail-open to `0.0.0.0/0`), and every entry is a strict public routable IPv4 CIDR (`ipaddress.IPv4Network(cidr, strict=True)`) with prefix length `>= /16` (blocking `/0`, `/1`+`/1`, `/8`, `/15`, RFC 1918, loopback, link-local, CGNAT, multicast, reserved, and IPv6).
+  - Valid entries are canonicalized and deduplicated before passing to `PublicGateway.allowed_ip_ranges` (guaranteeing `0 diff` idempotence).
+- **Automatic Stateless SSH Host Key Pinning (`BastionHostKey` → `stack_data.pgw_bastion_host_key`) & Fail-Fast Tunnel DX**:
+  - Whenever `bastion_enabled=True` during a temporary break-glass window, `stacks/network` provisions a native Python `pulumi.dynamic.Resource` (`BastionHostKey`, `protect=False`) that captures the Public Gateway Ed25519 SSH host key once via `ssh-keyscan` (with retry/backoff and strict `<key_type> <base64_blob>` validation) and pins it in the encrypted Pulumi S3 state under `stack_data.pgw_bastion_host_key`.
+  - `BastionHostKeyProvider.diff()` only triggers replacement if `pgw_id`, `pgw_public_ip`, or `bastion_port` changes. When `bastion_enabled=False` (default on all environments), `BastionHostKey` is not created, `pgw_bastion_enabled` is `False`, and `pgw_bastion_host_key` is `None`.
+  - All 5 tunnel scripts (`scripts/with_*_tunnel.sh`, `scripts/db*Connection.sh`, `scripts/redisConnection.sh`) check `stack_data.pgw_bastion_enabled` (and `pgw_bastion_host_key`) **before** reading secrets (`--show-secrets`) or touching the clipboard: when the Bastion is closed, they fail fast and print copy-paste IPv4 (`/32`) break-glass open/close commands. When open, they materialize an ephemeral `0600` `known_hosts` file and enforce fail-closed **`StrictHostKeyChecking=yes`** (zero `accept-new` / zero TOFU).
 
 ### 3.2 Pulumi Destruction Protection (`protect=True`) in Production
 
@@ -143,6 +142,7 @@ class NetworkStackOutput(TypedDict):
     pgw_id: str
     pgw_network_id: str
     pgw_public_ip: str          # Static NAT egress IPv4 & SSH Bastion host
+    pgw_bastion_enabled: bool   # Effective Bastion state (False by default everywhere, SEC-03)
     pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
     lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster
     lb_public_ip: str           # Static ingress IPv4 (target for OVH DNS 'A' records)
@@ -164,24 +164,25 @@ class NetworkStackSecrets(TypedDict):
 Executing `make up stack=network env=<env>` requires **project-scoped permissions only** on Project **`DocumentIA`**:
 - `VPCFullAccess`, `VPCGatewayFullAccess`, `LoadBalancerFullAccess`, `ObservabilityFullAccess`, plus Pulumi S3 state bucket access.
 
-### 5.2 Break-Glass Bastion Activation in `prod` (ADR-008)
+### 5.2 Break-Glass Bastion Activation (`staging` / `sandbox` / `prod`, ADR-008 & SEC-03)
 
-In normal operation, `prod` runs with `network:bastion_enabled: "false"` (zero SSH surface). During an emergency break-glass intervention, enable the Bastion temporarily with a strict public IPv4 CIDR (`>= /16`, typically `/32`), then disable it immediately afterwards:
+In normal operation, **all environments** (`staging`, `sandbox`, `prod`) run with `network:bastion_enabled: "false"` (zero SSH surface). During a local debugging or emergency break-glass intervention, enable the Bastion temporarily with your public IPv4 `/32` (forcing IPv4 with `curl -4` on dual-stack ISPs), then disable it immediately afterwards:
 
 ```bash
+# Replace <env> with staging, sandbox, or prod
 # 1. Enable break-glass Bastion temporarily with your current public IPv4/32
-pulumi -C stacks/network stack select prod --create
-pulumi -C stacks/network config set --stack prod network:bastion_enabled true
-pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' '<AUTHORIZED_PUBLIC_IPV4>/32'
-make up stack=network env=prod
+MY_IP="$(curl -4 -fsS https://ifconfig.me)" && \
+  pulumi -C stacks/network config set --stack <env> network:bastion_enabled true && \
+  pulumi -C stacks/network config set --stack <env> --path 'network:bastion_allowed_ips[0]' "${MY_IP}/32" && \
+  make up stack=network env=<env>
 
 # 2. Immediately after the intervention: disable Bastion and clean local config
-pulumi -C stacks/network config set --stack prod network:bastion_enabled false
-pulumi -C stacks/network config rm --stack prod network:bastion_allowed_ips
-make up stack=network env=prod
+pulumi -C stacks/network config set --stack <env> network:bastion_enabled false && \
+  pulumi -C stacks/network config rm --stack <env> network:bastion_allowed_ips && \
+  make up stack=network env=<env>
 ```
 
-> **Git Hygiene Note:** `pulumi config set` writes directly to `stacks/network/Pulumi.prod.yaml` locally. **Never** commit personal operator IPs or temporary break-glass toggles to Git — verify `git diff stacks/network/Pulumi.prod.yaml` is empty after closing the break-glass window.
+> **Git Hygiene Note:** `pulumi config set` writes directly to `stacks/network/Pulumi.<env>.yaml` locally. **Never** commit personal operator IPs or temporary break-glass toggles to Git — verify `git diff stacks/network/Pulumi.<env>.yaml` is empty after closing the break-glass window.
 
 ### 5.3 Deployment & Live Stage Gate Smoke-Test Checklist
 
@@ -207,13 +208,12 @@ Verify each Stage Gate criterion:
    Confirm exact CIDRs (`172.16.4.0/22`, `172.16.8.0/22`, `172.16.12.0/22`) inside `vpc-documentia-shared`.
 2. **SSH Bastion Host Key Pinning (Automatic via `BastionHostKey`)**:
    ```bash
-   # Confirm BastionHostKey captured and exported the Ed25519 host key (non-null when bastion_enabled=true)
+   # Returns `null` by default (`bastion_enabled=false`, SEC-03), and the Ed25519 host key only during a break-glass window (`bastion_enabled=true`)
    pulumi -C stacks/network stack output stack_data --stack staging --json | jq -r ".pgw_bastion_host_key"
    ```
-3. **SSH Bastion Connectivity**:
-   - `staging` / `sandbox`: `nc -zv <pgw_public_ip> 61000` succeeds.
-   - `prod` (default break-glass disabled): `nc -zv <prod_pgw_public_ip> 61000` fails / times out (zero SSH surface).
-   - `prod` (when break-glass is temporarily enabled): succeeds from an **allowlisted** IP and times out / is dropped from a **non-allowlisted** IP.
+3. **SSH Bastion Connectivity (SEC-03)**:
+   - `staging` / `sandbox` / `prod` (default break-glass disabled): `nc -zv -w 5 <pgw_public_ip> 61000` fails / times out (zero SSH surface).
+   - Any environment during a temporary break-glass window: succeeds from an **allowlisted** IPv4 `/32` and times out / is dropped from a **non-allowlisted** IP.
 4. **Cockpit Write-Only Token Verification (Positive `204` & Negative `403`)**:
    ```bash
    LOKI_URL=$(pulumi -C stacks/network stack output stack_data --stack staging --json | jq -r '.cockpit_loki_url')

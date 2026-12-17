@@ -91,7 +91,8 @@ prepare_pinned_known_hosts_file \
   "$BASTION_HOST_KEY" \
   "${ANALYTICS_SSH_KNOWN_HOSTS_FILE:-}" \
   "ANALYTICS_SSH_KNOWN_HOSTS_FILE" \
-  "$BASTION_ENV"
+  "$BASTION_ENV" \
+  "ANALYTICS_BASTION_ENV"
 
 echo "--> Ouverture du tunnel SSH (127.0.0.1:${LOCAL_PORT} -> ${DB_HOST}:${DB_PORT} via bastion ${BASTION_ENV})"
 if ! ssh -M -S "$CTL_SOCK" -f -N \
@@ -107,7 +108,7 @@ if ! ssh -M -S "$CTL_SOCK" -f -N \
   -L "127.0.0.1:${LOCAL_PORT}:${DB_HOST}:${DB_PORT}" \
   -p "${BASTION_PORT}" \
   -- "bastion@${BASTION_IP}"; then
-  print_bastion_ssh_help
+  print_bastion_ssh_help "ANALYTICS_BASTION_ENV"
   exit 1
 fi
 
