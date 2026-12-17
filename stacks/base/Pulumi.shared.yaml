@@ -6,4 +6,8 @@ config:
     prod: "172.16.12.0/22"
   base:cockpit_logs_retention_days: "90"
   base:cockpit_metrics_retention_days: "30"
+  base:state_bucket_name:
+    secure: v1:RQgBf376I+6zhNFt:Rks8zFZsTGZoUUlaC1oZ8xtD8Xk3bx47yNajsw5rnGIqZjhdkyvAtdoRjA==
+  base:state_bucket_allowed_principals:
+    secure: v1:9SYzjxXAUlN1SCTd:Q1Vo/USjMa06dw1V9v1bXJ3A0pGeskbefQKX5btxt/0K1kAXqUmtXTeV4H2ghZ6srkJ2CDgAgrDAFtGvT+ii/c5w2bmCWmG9ziHR1cF0aCH3I/jyVucusIooW18YKkTsAMrkVgaWlxmWQuIHrcMPZeFNqu79nKg/Y/86M/c=
 encryptionsalt: v1:QoPq3fRmsu0=:v1:LpqM8HxZQ23FoFi6:bk+S+R5k4FrmzPHT2UixLqarS2nF0A==
