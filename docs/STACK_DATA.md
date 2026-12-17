@@ -235,7 +235,7 @@ make output stack=data env=staging
 
 #### Foreground SSH Bastion Tunnel Helpers (`dbMainConnection.sh` & `redisConnection.sh`)
 
-Two hardened foreground SSH tunnel scripts are provided for IDE/CLI access and live smoke tests without ever printing passwords to stdout/stderr (passwords are copied directly to the clipboard unless `NO_CLIPBOARD=1` is set):
+Two hardened foreground SSH tunnel scripts are provided for IDE/CLI access and live smoke tests without ever printing passwords to stdout/stderr (passwords are copied directly to the clipboard unless `NO_CLIPBOARD=1` is set). Because SSH Bastions are disabled by default across all environments (break-glass mode, SEC-03), both scripts check `stack_data.pgw_bastion_enabled` **before** reading secrets or touching the clipboard, and immediately display the exact IPv4 (`/32`) open/close commands when the target Bastion is closed:
 
 ```bash
 # PostgreSQL Main tunnel (default: staging, role=api, local port 15433)

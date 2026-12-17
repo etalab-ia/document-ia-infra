@@ -1608,3 +1608,81 @@ fi
     assert res.returncode != 0
     assert "Clé d'hôte SSH invalide" in res.stderr
     assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize("with_known_hosts_override", [False, True])
+def test_with_main_db_tunnel_fails_fast_when_bastion_disabled(
+    tmp_path: Path,
+    with_known_hosts_override: bool,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+
+    data_payload = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+            }
+        }
+    )
+    network_payload = json.dumps(
+        {
+            "stack_data": {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_enabled": False,
+                "pgw_bastion_host_key": None,
+            }
+        }
+    )
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"stacks/data"* ]]; then
+  echo '{data_payload}'
+else
+  echo '{network_payload}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("MAIN_DB_DIRECT_CONNECT", None)
+    env.pop("MAIN_DB_SSH_KEY_FILE", None)
+    env.pop("MAIN_DB_BASTION_HOST_KEY", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+    if with_known_hosts_override:
+        custom_kh = tmp_path / "known_hosts"
+        custom_kh.write_text(
+            f"[198.51.100.10]:61000 {_SAMPLE_BASTION_HOST_KEY}\n", encoding="utf-8"
+        )
+        env["MAIN_DB_SSH_KNOWN_HOSTS_FILE"] = str(custom_kh)
+    else:
+        env.pop("MAIN_DB_SSH_KNOWN_HOSTS_FILE", None)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / "with_main_db_tunnel.sh"), "preview", "staging"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "pgw_bastion_enabled=false" in res.stderr
+    assert "curl -4 -fsS https://ifconfig.me" in res.stderr
+    assert "network:bastion_enabled true" in res.stderr
+    assert "network:bastion_allowed_ips[0]" in res.stderr
+    assert "make up stack=network env=staging" in res.stderr
+    assert "network:bastion_enabled false" in res.stderr
+    assert "config rm --stack staging network:bastion_allowed_ips" in res.stderr
+    assert "git diff stacks/network/Pulumi.staging.yaml" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr

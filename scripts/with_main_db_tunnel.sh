@@ -124,6 +124,7 @@ if [ -z "$BASTION_IP" ]; then
   exit 1
 fi
 validate_ipv4 "$BASTION_IP" "pgw_public_ip"
+check_bastion_enabled "$NETWORK_OUTPUT_JSON" "$BASTION_ENV"
 
 BASTION_HOST_KEY="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_bastion_host_key // empty')"
 BASTION_HOST_KEY="${MAIN_DB_BASTION_HOST_KEY:-$BASTION_HOST_KEY}"

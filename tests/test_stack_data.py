@@ -113,6 +113,7 @@ def _mock_network_output(*, boundary: str = "staging") -> NetworkStackOutput:
         "pgw_id": f"fr-par-1/pgw-documentia-{boundary}-id",
         "pgw_network_id": f"fr-par-1/pgw-net-documentia-{boundary}-id",
         "pgw_public_ip": "198.51.100.10",
+        "pgw_bastion_enabled": False,
         "pgw_bastion_host_key": None,
         "lb_reserved_ip_id": f"fr-par-1/lb-ip-documentia-{boundary}-id",
         "lb_public_ip": "203.0.113.20",
@@ -1651,3 +1652,123 @@ fi
     assert "non pinnée (mode fail-closed : StrictHostKeyChecking=yes)" in res.stderr
     assert "DATA_SSH_KNOWN_HOSTS_FILE" in res.stderr
     assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("script_name", "cli_args"),
+    [
+        ("dbMainConnection.sh", ["staging", "api"]),
+        ("redisConnection.sh", ["staging"]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("network_state", "with_known_hosts_override"),
+    [
+        (
+            {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_enabled": False,
+                "pgw_bastion_host_key": None,
+            },
+            False,
+        ),
+        (
+            {
+                "pgw_public_ip": "198.51.100.10",
+                "pgw_bastion_enabled": False,
+                "pgw_bastion_host_key": None,
+            },
+            True,
+        ),
+        ({"pgw_public_ip": "198.51.100.10", "pgw_bastion_host_key": None}, False),
+    ],
+)
+def test_data_connection_scripts_fail_fast_without_reading_secrets_or_clipboard_when_bastion_closed(
+    tmp_path: Path,
+    script_name: str,
+    cli_args: list[str],
+    network_state: dict[str, Any],
+    with_known_hosts_override: bool,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    key_file = tmp_path / "id_ed25519_docia_bastion"
+    key_file.write_text("dummy-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(0o600)
+    secrets_marker = tmp_path / "secrets_called"
+    clipboard_marker = tmp_path / "clipboard_called"
+
+    data_public = json.dumps(
+        {
+            "stack_data": {
+                "network_boundary": "staging",
+                "pg_main_private_host": "172.16.4.10",
+                "pg_main_port": 5432,
+                "pg_main_db_name": MAIN_DB_NAME,
+                "pg_main_api_user": "docia_staging_api",
+                "redis_private_host": "172.16.4.20",
+                "redis_port": 6379,
+                "redis_tls_enabled": True,
+            },
+            "stack_secrets": "[secret]",
+        }
+    )
+    network_json = json.dumps({"stack_data": network_state})
+    _write_executable(
+        bin_dir / "pulumi",
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"--show-secrets"* ]]; then
+  touch "{secrets_marker}"
+  echo "SHOW_SECRETS_SHOULD_NOT_BE_CALLED" >&2
+  exit 98
+fi
+if [[ "$*" == *"stacks/network"* ]]; then
+  echo '{network_json}'
+else
+  echo '{data_public}'
+fi
+""",
+    )
+    _write_executable(
+        bin_dir / "ssh",
+        '#!/usr/bin/env bash\necho "SSH_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n',
+    )
+    for clip_bin in ("pbcopy", "wl-copy", "xclip"):
+        _write_executable(
+            bin_dir / clip_bin,
+            f'#!/usr/bin/env bash\ntouch "{clipboard_marker}"\nexit 97\n',
+        )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("DATA_SSH_KEY_FILE", None)
+    env.pop("DATA_BASTION_HOST_KEY", None)
+    env.pop("NO_CLIPBOARD", None)
+    env["DOCIA_BASTION_SSH_KEY"] = str(key_file)
+    env["PROJECT_ROOT"] = str(_REPO_ROOT)
+    if with_known_hosts_override:
+        custom_kh = tmp_path / "known_hosts"
+        custom_kh.write_text(
+            f"[198.51.100.10]:61000 {_SAMPLE_BASTION_HOST_KEY}\n", encoding="utf-8"
+        )
+        env["DATA_SSH_KNOWN_HOSTS_FILE"] = str(custom_kh)
+    else:
+        env.pop("DATA_SSH_KNOWN_HOSTS_FILE", None)
+
+    res = subprocess.run(
+        ["bash", str(_REPO_ROOT / "scripts" / script_name), *cli_args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "curl -4 -fsS https://ifconfig.me" in res.stderr
+    assert "network:bastion_enabled true" in res.stderr
+    assert "network:bastion_allowed_ips[0]" in res.stderr
+    assert "make up stack=network env=staging" in res.stderr
+    assert "network:bastion_enabled false" in res.stderr
+    assert "config rm --stack staging network:bastion_allowed_ips" in res.stderr
+    assert "git diff stacks/network/Pulumi.staging.yaml" in res.stderr
+    assert "SSH_SHOULD_NOT_BE_CALLED" not in res.stderr
+    assert not secrets_marker.exists()
+    assert not clipboard_marker.exists()

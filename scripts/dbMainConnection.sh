@@ -91,8 +91,31 @@ if [ -z "$BASTION_IP" ]; then
 fi
 validate_ipv4 "$BASTION_IP" "pgw_public_ip"
 
+# Fail-fast AVANT toute lecture `--show-secrets` et AVANT toute copie presse-papiers
+check_bastion_enabled "$NETWORK_OUTPUT_JSON" "$BASTION_ENV"
+
 BASTION_HOST_KEY="$(printf '%s' "$NETWORK_OUTPUT_JSON" | jq -r '.stack_data.pgw_bastion_host_key // empty')"
 BASTION_HOST_KEY="${DATA_BASTION_HOST_KEY:-$BASTION_HOST_KEY}"
+
+umask 077
+TMP_DIR="$(mktemp -d /tmp/docia-pg-main.XXXXXX)"
+chmod 700 "$TMP_DIR"
+
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+prepare_pinned_known_hosts_file \
+  "$TMP_DIR" \
+  "$BASTION_IP" \
+  "$BASTION_PORT" \
+  "$BASTION_HOST_KEY" \
+  "${DATA_SSH_KNOWN_HOSTS_FILE:-}" \
+  "DATA_SSH_KNOWN_HOSTS_FILE" \
+  "$BASTION_ENV"
 
 DB_USER=""
 DB_PASS=""
@@ -140,26 +163,6 @@ else
   CLIPBOARD_NOTE="aucun outil de presse-papiers disponible (pbcopy/wl-copy/xclip)"
 fi
 unset DB_PASS
-
-umask 077
-TMP_DIR="$(mktemp -d /tmp/docia-pg-main.XXXXXX)"
-chmod 700 "$TMP_DIR"
-
-cleanup() {
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-prepare_pinned_known_hosts_file \
-  "$TMP_DIR" \
-  "$BASTION_IP" \
-  "$BASTION_PORT" \
-  "$BASTION_HOST_KEY" \
-  "${DATA_SSH_KNOWN_HOSTS_FILE:-}" \
-  "DATA_SSH_KNOWN_HOSTS_FILE" \
-  "$BASTION_ENV"
 
 cat <<EOF
 ================================================================================

@@ -83,31 +83,25 @@ class PostgresMainStackOutput(TypedDict):
 
 ## 4. Operational Runbooks
 
-### 4.1 Deploying `staging` or `sandbox` (Bastion enabled by default)
-```bash
-make preview stack=postgres_main env=staging
-make up stack=postgres_main env=staging
-# Idempotence check (0 diff expected once Alembic tables exist):
-make preview stack=postgres_main env=staging
-```
+### 4.1 Automated CI/CD Deployment (Recommended — Zero Bastion)
+In CI/CD, `stacks/postgres_main` executes on the environment's private in-VPC ARC runner (`docia-arc-<env>`) with `MAIN_DB_DIRECT_CONNECT=1`, bypassing SSH completely without ever enabling any Bastion.
 
-### 4.2 Deploying `prod` (Break-Glass Bastion Procedure)
-In `prod`, the Public Gateway SSH Bastion is disabled by default (`bastion_enabled=false`). To run `stacks/postgres_main` once during initial `prod` bootstrap:
-1. Temporarily enable the `prod` Bastion restricted to your operator IP CIDR in `stacks/network`:
+### 4.2 Local Operator Break-Glass Deployment (`staging` / `sandbox` / `prod` — SEC-03)
+Across **all environments** (`staging`, `sandbox`, `prod`), the Public Gateway SSH Bastion is disabled by default (`bastion_enabled=false`). If you run `make up stack=postgres_main env=<env>` while the Bastion is closed, `scripts/with_main_db_tunnel.sh` fails fast and prints the exact copy-paste commands:
+1. Temporarily enable the `<env>` Bastion restricted to your public IPv4 `/32` in `stacks/network`:
    ```bash
-   pulumi -C stacks/network config set --stack prod network:bastion_enabled true
-   pulumi -C stacks/network config set --stack prod --path 'network:bastion_allowed_ips[0]' "<YOUR_IP>/32"
-   make up stack=network env=prod
+   MY_IP="$(curl -4 -fsS https://ifconfig.me)" && \
+     pulumi -C stacks/network config set --stack <env> network:bastion_enabled true && \
+     pulumi -C stacks/network config set --stack <env> --path 'network:bastion_allowed_ips[0]' "${MY_IP}/32" && \
+     make up stack=network env=<env>
    ```
-2. Apply `stacks/postgres_main` in `prod`:
+2. Apply `stacks/postgres_main` on `<env>`:
    ```bash
-   make up stack=postgres_main env=prod
+   make up stack=postgres_main env=<env>
    ```
-3. Immediately disable the `prod` Bastion again:
+3. Immediately disable the `<env>` Bastion and clean local config (never commit `Pulumi.<env>.yaml`):
    ```bash
-   pulumi -C stacks/network config set --stack prod network:bastion_enabled false
-   pulumi -C stacks/network config rm --stack prod network:bastion_allowed_ips
-   make up stack=network env=prod
+   pulumi -C stacks/network config set --stack <env> network:bastion_enabled false && \
+     pulumi -C stacks/network config rm --stack <env> network:bastion_allowed_ips && \
+     make up stack=network env=<env>
    ```
-
-*(Inside a private in-VPC CI runner, set `MAIN_DB_DIRECT_CONNECT=1 make up stack=postgres_main env=prod` to bypass SSH completely without ever enabling the Bastion.)*
