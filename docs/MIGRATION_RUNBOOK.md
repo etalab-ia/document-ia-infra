@@ -5,7 +5,7 @@ This runbook defines the end-to-end operational procedure to migrate **Document 
 **Architecture & Stack References**:
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-008 Break-Glass Bastion, ADR-013 DNS & Let's Encrypt TLS, ADR-014 Backups & DR, §4.5, §4.8, §5.1)
 - [`docs/STACK_NETWORK.md`](STACK_NETWORK.md) · [`docs/STACK_DATA.md`](STACK_DATA.md) · [`docs/STACK_POSTGRES_MAIN.md`](STACK_POSTGRES_MAIN.md) · [`docs/STACK_CLUSTER.md`](STACK_CLUSTER.md) · [`docs/STACK_APPS.md`](STACK_APPS.md) · [`docs/STACK_EVALS.md`](STACK_EVALS.md) · [`docs/STACK_ANALYTICS.md`](STACK_ANALYTICS.md) · [`docs/STACK_DBT.md`](STACK_DBT.md) · [`docs/STACK_METABASE.md`](STACK_METABASE.md)
-- [`docs/SECURITY_AND_SECRETS.md`](SECURITY_AND_SECRETS.md)
+- [`docs/SECURITY_AND_SECRETS.md`](SECURITY_AND_SECRETS.md) · [`docs/CICD_DEPLOYMENT.md`](CICD_DEPLOYMENT.md)
 
 ---
 
@@ -126,9 +126,15 @@ make up stack=data env=sandbox
 make preview stack=postgres_main env=sandbox
 make up stack=postgres_main env=sandbox
 
-# Layer 3 — Provision Kapsule cluster, Traefik (bound to 51.159.8.24), cert-manager, KEDA
+# Layer 3 — Provision Kapsule cluster, Traefik (bound to 51.159.8.24), cert-manager, KEDA, and ARC (`docia-arc-sandbox`)
 make preview stack=cluster env=sandbox
 make up stack=cluster env=sandbox
+
+# Verify ARC controller & listener pods and confirm netpol-arc-runners has NO egress rule to 172.16.0.0/24 (SEC-02)
+scripts/kubeconfig.sh sandbox "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+kubectl -n arc-systems get pods
+kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
 ```
 
 ### Step 1.2 — Configure `stacks/apps` (`sandbox`) Domain & Secrets
@@ -244,6 +250,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 - [ ] Authenticated API request using an existing migrated API key succeeds (validates PostgreSQL migration + `API_KEY_PEPPER_*` parity).
 - [ ] Document submission triggers Worker processing via Redis Stream and writes execution events to `pg-main`.
 - [ ] Trigger `replicate-analytics` CronJob on demand (`kubectl -n docia-sandbox create job --from=cronjob/replicate-analytics replicate-analytics-smoke`) and confirm anonymized analytics appear in `pg-analytics` (`data_sandbox`).
+- [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), and a CI/CD workflow run succeeds on `docia-arc-sandbox`.
 - [ ] Logs and Kubernetes metrics appear in Scaleway Cockpit Grafana dashboards (`env=sandbox`).
 - [ ] Zero `CrashLoopBackOff`, zero `ImagePullBackOff`, zero cert-manager challenge errors.
 
@@ -253,9 +260,19 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 Once `sandbox` passes its Go/No-Go gate, switch `staging` and the shared evaluation console from their temporary `scw.*.document-ia.beta.gouv.fr` hostnames to `documentia.numerique.gouv.fr`.
 
-### Step 2.1 — Switch `staging` API Hostname
+### Step 2.1 — Update `staging` Cluster (ARC `SEC-02`) & Switch API Hostname
 
 ```bash
+# Apply staging cluster update to remove the legacy 172.16.0.0/24 analytics egress rule from docia-arc-staging (SEC-02)
+make preview stack=cluster env=staging
+make up stack=cluster env=staging
+
+# Verify ARC pods are Running and confirm netpol-arc-runners has NO egress rule toward 172.16.0.0/24
+scripts/kubeconfig.sh staging "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+kubectl -n arc-systems get pods
+kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
+
 # Verify DNS resolves to 51.159.11.168
 dig +short A api.staging.documentia.numerique.gouv.fr
 
@@ -309,9 +326,16 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
      make preview stack=network env=prod
      make up stack=network env=prod
 
-     # Layer 3 — prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, Traefik + cert-manager)
+     # Layer 3 — prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, Traefik + cert-manager + docia-arc-prod)
+     # Note (SEC-02): this also provisions `docia-arc-prod`, which is a mandatory manual prerequisite before the first `deploy-prod.yml` release.
      make preview stack=cluster env=prod
      make up stack=cluster env=prod
+
+     # Verify ARC pods are Running and confirm netpol-arc-runners allows 172.16.0.0/24:5432 (pg-analytics) in prod only
+     scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+     export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
+     kubectl -n arc-systems get pods
+     kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
      ```
    - Ensure both `metabase` and `oauth2-proxy` OCI images are mirrored and pinned by immutable `@sha256:` digest in the private registry (`rg.fr-par.scw.cloud/registry-documentia-shared`):
      ```bash
@@ -472,8 +496,9 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\n" \
      https://api.documentia.numerique.gouv.fr/api/v1/health
    ```
-8. **Run production smoke tests & monitor Cockpit Grafana**:
+8. **Run production smoke tests, verify CI/CD ARC isolation (`SEC-02`) & monitor Cockpit Grafana**:
    - Validate authenticated API call, end-to-end document processing, KEDA worker scaling (`min=2`, `max=5`), and zero alert firing in Scaleway Cockpit AlertManager / Tchap.
+   - Verify on the next `deploy-prod.yml` release run that `deploy-shared` (`postgres_analytics`) and `deploy-prod` (`postgres_main`) execute exclusively on `docia-arc-prod` (confirm via `Runner name` in GitHub Actions job logs).
 
 ### Step 4.3 — Post-Cutover Soak Period (T+24h to T+7d)
 
@@ -492,6 +517,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
 | **Security** | `prod` break-glass Bastion disabled immediately after `pg_restore`; `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 4 (`prod`) |
+| **CI/CD & ARC (`SEC-02`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; functional CI/CD run validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `deploy-shared` (`postgres_analytics`) and `deploy-prod` (`postgres_main`) exclusively on `docia-arc-prod` (verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
 
