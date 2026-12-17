@@ -114,13 +114,24 @@ Run all infrastructure commands from the repository root inside `nix develop` (w
 ### Step 1.1 — Deploy Infrastructure Layers (`network` → `data` → `postgres_main` → `cluster`)
 
 ```bash
-# Layer 1A — Complete sandbox network (reuses lb-ip-documentia-sandbox = 51.159.8.24 with 0 diff)
+# Layer 1A — Complete sandbox network (reuses lb-ip-documentia-sandbox = 51.159.8.24 with 0 diff; Bastion SSH disabled by default per SEC-03 / ADR-008)
 make preview stack=network env=sandbox
 make up stack=network env=sandbox
 
 # Layer 2 — Provision isolated S3 bucket, private PG 16 Main, and private Redis 8.6.6 TLS
 make preview stack=data env=sandbox
 make up stack=data env=sandbox
+```
+
+> [!IMPORTANT]
+> **Break-glass Bastion (`sandbox`)**: Per `SEC-03` / ADR-008, `network:bastion_enabled` is `false` by default in `sandbox` as well. Enable it **strictly for the duration of `postgres_main` + `pg_restore` (Step 1.1 → Step 1.3)**, restrict it to the operator's current `/32` IPv4 (never commit a personal IP to Git), and **disable it immediately at the end of Step 1.3**.
+
+```bash
+# Enable temporary break-glass Bastion on network/sandbox (force IPv4 with curl -4)
+OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+pulumi -C stacks/network config set --stack sandbox network:bastion_enabled true
+pulumi -C stacks/network config set --stack sandbox --path 'network:bastion_allowed_ips[0]' "${OPERATOR_IP}"
+make up stack=network env=sandbox
 
 # Layer 2B — Apply declarative PostgreSQL Main RBAC (automatic SSH tunnel via sandbox Bastion)
 make preview stack=postgres_main env=sandbox
@@ -218,6 +229,13 @@ done
    make refresh stack=postgres_main env=sandbox
    make up stack=postgres_main env=sandbox
    ```
+7. **Immediately disable break-glass Bastion on `network/sandbox`** (`SEC-03` — restore zero-SSH surface and verify no temporary toggle or personal IP remains in Git):
+   ```bash
+   pulumi -C stacks/network config set --stack sandbox network:bastion_enabled false
+   pulumi -C stacks/network config rm --stack sandbox network:bastion_allowed_ips
+   make up stack=network env=sandbox
+   git diff stacks/network/Pulumi.sandbox.yaml
+   ```
 
 ### Step 1.4 — Deploy `stacks/apps` (`sandbox`) & Validate TLS / E2E
 
@@ -251,6 +269,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 - [ ] Document submission triggers Worker processing via Redis Stream and writes execution events to `pg-main`.
 - [ ] Trigger `replicate-analytics` CronJob on demand (`kubectl -n docia-sandbox create job --from=cronjob/replicate-analytics replicate-analytics-smoke`) and confirm anonymized analytics appear in `pg-analytics` (`data_sandbox`).
 - [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), and a CI/CD workflow run succeeds on `docia-arc-sandbox`.
+- [ ] Break-glass Bastion on `network/sandbox` is closed (`network:bastion_enabled=false`, `network:bastion_allowed_ips` removed, `SEC-03`), and `docia_sandbox_worker` enforces least privilege (`SEC-05`: strictly `SELECT/INSERT/UPDATE/DELETE`, zero `TRUNCATE`, `CREATE TABLE` denied, access to `document_ia_evals` denied).
 - [ ] Logs and Kubernetes metrics appear in Scaleway Cockpit Grafana dashboards (`env=sandbox`).
 - [ ] Zero `CrashLoopBackOff`, zero `ImagePullBackOff`, zero cert-manager challenge errors.
 
@@ -516,7 +535,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
-| **Security** | `prod` break-glass Bastion disabled immediately after `pg_restore`; `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 4 (`prod`) |
+| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 1 & Phase 4 |
 | **CI/CD & ARC (`SEC-02`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; functional CI/CD run validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `deploy-shared` (`postgres_analytics`) and `deploy-prod` (`postgres_main`) exclusively on `docia-arc-prod` (verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
@@ -561,4 +580,4 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 5. **Post-rollback reconciliation**:
    - Because Scalingo was frozen at T-0, any transactions committed on Scaleway between T-0 and rollback must be audited/reconciled from Scaleway `pg-main` before re-attempting the cutover.
    - Before re-attempting Scaleway cutover later, unpause KEDA by removing the annotation (`kubectl -n docia-<env> annotate scaledobject/document-ia-worker-scaler autoscaling.keda.sh/paused-replicas-`) and unsuspend `cronjob/remove-ppi` if it was suspended (`kubectl -n docia-<env> patch cronjob/remove-ppi -p '{"spec":{"suspend":false}}'`).
-   - Ensure `network:bastion_enabled=false` on `prod` if rollback occurred during `prod` cutover.
+   - Ensure `network:bastion_enabled=false` and `network:bastion_allowed_ips` is removed on `sandbox` and `prod` (`SEC-03`) if rollback occurred during cutover while the break-glass Bastion was open.
