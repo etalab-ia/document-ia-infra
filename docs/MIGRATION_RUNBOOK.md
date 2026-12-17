@@ -20,7 +20,7 @@ flowchart TD
     G1{"Go / No-Go<br/>sandbox green?"}
     P2["Phase 2: staging & console<br/>api.staging.documentia.numerique.gouv.fr<br/>console.documentia.numerique.gouv.fr (ProConnect)"]
     G2{"Go / No-Go<br/>staging + console green?"}
-    P3["Phase 3: metabase (Layer 4D)<br/>metabase.documentia.numerique.gouv.fr<br/>Pre-provision network+cluster (prod, zero client impact) · stacks/metabase (prod Kapsule, ProConnect OIDC + public dashboards) + CTO sign-off"]
+    P3["Phase 3: metabase (Layer 4D)<br/>metabase.documentia.numerique.gouv.fr<br/>Pre-provision network+cluster+cluster_addons (prod, zero client impact) · stacks/metabase (prod Kapsule, ProConnect OIDC + public dashboards) + CTO sign-off"]
     G3{"Go / No-Go<br/>CTO sign-off?"}
     P4["Phase 4: prod & dbt<br/>api.documentia.numerique.gouv.fr<br/>J-1 TTL 300s · Freeze window · PG dump/restore · Cutover · dbt"]
     G4{"Post-cutover<br/>smoke tests OK?"}
@@ -111,7 +111,7 @@ Run all infrastructure commands from the repository root inside `nix develop` (w
 
 `sandbox` is the **first environment migrated end-to-end**. Its Load Balancer IP (`51.159.8.24`) is already reserved in Pulumi; deploying the full stack completes the remaining resources with zero IP change.
 
-### Step 1.1 — Deploy Infrastructure Layers (`network` → `data` → `postgres_main` → `cluster`)
+### Step 1.1 — Deploy Infrastructure Layers (`network` → `data` → `postgres_main` → `cluster` → `cluster_addons`)
 
 ```bash
 # Layer 1A — Complete sandbox network (reuses lb-ip-documentia-sandbox = 51.159.8.24 with 0 diff; Bastion SSH disabled by default per SEC-03 / ADR-008)
@@ -137,15 +137,31 @@ make up stack=network env=sandbox
 make preview stack=postgres_main env=sandbox
 make up stack=postgres_main env=sandbox
 
-# Layer 3 — Provision Kapsule cluster, Traefik (bound to 51.159.8.24), cert-manager, KEDA, and ARC (`docia-arc-sandbox`)
+# Layer 3A — Provision Kapsule cluster, node pools, and scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
 make preview stack=cluster env=sandbox
 make up stack=cluster env=sandbox
+```
 
-# Verify ARC controller & listener pods and confirm netpol-arc-runners has NO egress rule to 172.16.0.0/24 (SEC-02)
+> [!IMPORTANT]
+> **Break-glass Kapsule API Server (`SEC-04`)**: `stacks/cluster` locks down the Kapsule API Server (`:6443`) via `scaleway.kubernetes.Acl` (`scaleway_ranges=True`, `protect=True`), blocking external operator IPs by default (`scripts/with_k8s_access.sh` enforces this preflight on every local K8s stack command). Temporarily allowlist your current `/32` IPv4 for Layer 3B (`cluster_addons`), Step 1.4 (`apps`), and local `kubectl` checks — never commit a personal IP to `stacks/cluster/Pulumi.sandbox.yaml` — and **close it immediately at the end of Step 1.4**.
+
+```bash
+# Open temporary break-glass Kapsule API Server access on cluster/sandbox (SEC-04)
+OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+pulumi -C stacks/cluster config set --stack sandbox --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
+make up stack=cluster env=sandbox
+
+# Layer 3B — Provision Traefik (bound to 51.159.8.24), cert-manager, KEDA, Alloy, and ARC (`docia-arc-sandbox`)
+make preview stack=cluster_addons env=sandbox
+make up stack=cluster_addons env=sandbox
+
+# Verify ARC controller & listener pods, confirm netpol-arc-runners has NO egress rule to 172.16.0.0/24 (SEC-02),
+# and confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04)
 scripts/kubeconfig.sh sandbox "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 kubectl -n arc-systems get pods
 kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
+kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
 ```
 
 ### Step 1.2 — Configure `stacks/apps` (`sandbox`) Domain & Secrets
@@ -263,13 +279,25 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
   https://api.sandbox.documentia.numerique.gouv.fr/api/v1/health
 ```
 
+After completing the `kubectl` checks and `replicate-analytics` smoke test below, **immediately close the break-glass Kapsule API Server ACL (`SEC-04`)** and verify local access is refused by default:
+
+```bash
+# Close break-glass Kapsule API Server ACL on cluster/sandbox (SEC-04)
+pulumi -C stacks/cluster config rm --stack sandbox cluster:k8s_api_allowed_cidrs
+make up stack=cluster env=sandbox
+git diff stacks/cluster/Pulumi.sandbox.yaml
+
+# Negative test: confirm local kubectl is denied by default once the /32 rule is removed
+kubectl get nodes
+```
+
 **`sandbox` Smoke-Test Gate**:
 - [ ] `GET /api/v1/health` returns `200 OK` with a valid Let's Encrypt certificate.
 - [ ] Authenticated API request using an existing migrated API key succeeds (validates PostgreSQL migration + `API_KEY_PEPPER_*` parity).
 - [ ] Document submission triggers Worker processing via Redis Stream and writes execution events to `pg-main`.
 - [ ] Trigger `replicate-analytics` CronJob on demand (`kubectl -n docia-sandbox create job --from=cronjob/replicate-analytics replicate-analytics-smoke`) and confirm anonymized analytics appear in `pg-analytics` (`data_sandbox`).
-- [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), and a CI/CD workflow run succeeds on `docia-arc-sandbox`.
-- [ ] Break-glass Bastion on `network/sandbox` is closed (`network:bastion_enabled=false`, `network:bastion_allowed_ips` removed, `SEC-03`), and `docia_sandbox_worker` enforces least privilege (`SEC-05`: strictly `SELECT/INSERT/UPDATE/DELETE`, zero `TRUNCATE`, `CREATE TABLE` denied, access to `document_ia_evals` denied).
+- [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), `cnp-arc-runners-k8s-apiserver` is enforced (`kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml`), and a CI/CD workflow run executes `cluster_addons`, `postgres_main`, and `apps` on `docia-arc-sandbox`.
+- [ ] Break-glass Bastion on `network/sandbox` is closed (`network:bastion_enabled=false`, `network:bastion_allowed_ips` removed, `SEC-03`), break-glass Kapsule API Server ACL on `cluster/sandbox` is closed (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.sandbox.yaml`, local `kubectl get nodes` refused by default, `SEC-04`), and `docia_sandbox_worker` enforces least privilege (`SEC-05`: strictly `SELECT/INSERT/UPDATE/DELETE`, zero `TRUNCATE`, `CREATE TABLE` denied, access to `document_ia_evals` denied).
 - [ ] Logs and Kubernetes metrics appear in Scaleway Cockpit Grafana dashboards (`env=sandbox`).
 - [ ] Zero `CrashLoopBackOff`, zero `ImagePullBackOff`, zero cert-manager challenge errors.
 
@@ -279,18 +307,28 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 Once `sandbox` passes its Go/No-Go gate, switch `staging` and the shared evaluation console from their temporary `scw.*.document-ia.beta.gouv.fr` hostnames to `documentia.numerique.gouv.fr`.
 
-### Step 2.1 — Update `staging` Cluster (ARC `SEC-02`) & Switch API Hostname
+### Step 2.1 — Update `staging` Cluster Add-ons (ARC `SEC-02`) & Switch API Hostname
+
+> [!IMPORTANT]
+> **Break-glass Kapsule API Server (`SEC-04`) vs CI**: In CI, `deploy-staging.yml` deploys `cluster_addons`, `apps`, and `evals` directly in-VPC via `docia-arc-staging` with no ACL change needed. If you run `cluster_addons` / `apps` / `evals` deployments or `kubectl` verification **locally** (preflight enforced by `scripts/with_k8s_access.sh`), temporarily open `cluster:k8s_api_allowed_cidrs[0]` on `cluster/staging` below and **close it immediately after Step 2.2**.
 
 ```bash
-# Apply staging cluster update to remove the legacy 172.16.0.0/24 analytics egress rule from docia-arc-staging (SEC-02)
-make preview stack=cluster env=staging
+# If executing locally: open temporary break-glass Kapsule API Server access on cluster/staging (SEC-04)
+OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+pulumi -C stacks/cluster config set --stack staging --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
 make up stack=cluster env=staging
 
-# Verify ARC pods are Running and confirm netpol-arc-runners has NO egress rule toward 172.16.0.0/24
+# Apply staging Layer 3B cluster_addons update to remove the legacy 172.16.0.0/24 analytics egress rule from docia-arc-staging (SEC-02)
+make preview stack=cluster_addons env=staging
+make up stack=cluster_addons env=staging
+
+# Verify ARC pods are Running, confirm netpol-arc-runners has NO egress rule toward 172.16.0.0/24 (SEC-02),
+# and confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04)
 scripts/kubeconfig.sh staging "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 kubectl -n arc-systems get pods
 kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
+kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
 
 # Verify DNS resolves to 51.159.11.168
 dig +short A api.staging.documentia.numerique.gouv.fr
@@ -329,8 +367,14 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\n" \
      https://console.documentia.numerique.gouv.fr/_stcore/health
    ```
-4. **Validate ProConnect login** interactively in a browser on `https://console.documentia.numerique.gouv.fr` and confirm API Playground calls succeed.
-5. Once validated, the temporary OVH records `scw.staging.api.document-ia.beta.gouv.fr` and `scw.console.document-ia.beta.gouv.fr` can be retired.
+4. **If break-glass Kapsule API access (`SEC-04`) was opened locally on `cluster/staging`**, close it immediately and verify no personal IP remains in Git:
+   ```bash
+   pulumi -C stacks/cluster config rm --stack staging cluster:k8s_api_allowed_cidrs
+   make up stack=cluster env=staging
+   git diff stacks/cluster/Pulumi.staging.yaml
+   ```
+5. **Validate ProConnect login** interactively in a browser on `https://console.documentia.numerique.gouv.fr` and confirm API Playground calls succeed.
+6. Once validated, the temporary OVH records `scw.staging.api.document-ia.beta.gouv.fr` and `scw.console.document-ia.beta.gouv.fr` can be retired.
 
 ---
 
@@ -338,23 +382,35 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 `stacks/metabase` (`env=shared`, namespace `docia-metabase`) runs Metabase OSS and `oauth2-proxy` (ProConnect OIDC) on the `prod` Kapsule cluster behind Traefik v3 `ForwardAuth` (see [`docs/STACK_METABASE.md`](STACK_METABASE.md)).
 
-1. **Prerequisites (`prod` network & cluster + mirrored OCI images)**:
-   - Provision `stacks/network` (`prod`) and `stacks/cluster` (`prod`) beforehand (**zero client impact** before the Phase 4 API cutover):
+1. **Prerequisites (`prod` network, cluster & cluster_addons + mirrored OCI images)**:
+   - Provision `stacks/network` (`prod`), Layer 3A `stacks/cluster` (`prod`), and Layer 3B `stacks/cluster_addons` (`prod`) beforehand (**zero client impact** before the Phase 4 API cutover). `stacks/cluster_addons` (`prod`) is what provisions Traefik (bound to `51.158.74.216`), `cert-manager`, KEDA, Alloy, and `docia-arc-prod` (mandatory manual prerequisite before the first `deploy-prod.yml` release):
      ```bash
      # Layer 1A — prod network (reuses lb-ip-documentia-prod = 51.158.74.216 with 0 diff)
      make preview stack=network env=prod
      make up stack=network env=prod
 
-     # Layer 3 — prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, Traefik + cert-manager + docia-arc-prod)
-     # Note (SEC-02): this also provisions `docia-arc-prod`, which is a mandatory manual prerequisite before the first `deploy-prod.yml` release.
+     # Layer 3A — prod Kapsule cluster (PRO2-XXS, protect=True) + scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
      make preview stack=cluster env=prod
      make up stack=cluster env=prod
 
-     # Verify ARC pods are Running and confirm netpol-arc-runners allows 172.16.0.0/24:5432 (pg-analytics) in prod only
+     # Open temporary break-glass Kapsule API Server access on cluster/prod (SEC-04)
+     # Keep open only for cluster_addons/prod, metabase/shared, and Step 7 kubectl checks below — close immediately afterwards
+     OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+     pulumi -C stacks/cluster config set --stack prod --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
+     make up stack=cluster env=prod
+
+     # Layer 3B — prod cluster add-ons: Traefik (LB-GP-M bound to 51.158.74.216), cert-manager, KEDA, Alloy, and docia-arc-prod
+     # Note (SEC-02 / SEC-04): this provisions `docia-arc-prod`, a mandatory manual prerequisite before the first `deploy-prod.yml` release.
+     make preview stack=cluster_addons env=prod
+     make up stack=cluster_addons env=prod
+
+     # Verify ARC pods are Running, confirm netpol-arc-runners allows 172.16.0.0/24:5432 (pg-analytics) in prod only (SEC-02),
+     # and confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04)
      scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
      export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
      kubectl -n arc-systems get pods
      kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
+     kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
      ```
    - Ensure both `metabase` and `oauth2-proxy` OCI images are mirrored and pinned by immutable `@sha256:` digest in the private registry (`rg.fr-par.scw.cloud/registry-documentia-shared`):
      ```bash
@@ -398,7 +454,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    - Complete the initial admin setup wizard and configure the `pg-analytics` (`dbt_prod` read-only) data source directly via the Metabase Admin UI.
    - > [!NOTE]
      > If a legacy Metabase Serverless Container still exists in `stacks/postgres_analytics` state, clean it up per [`docs/STACK_METABASE.md`](STACK_METABASE.md) §5.4 once `stacks/metabase` is live and validated.
-7. **Verify Pods, Certificate, ProConnect OIDC & Public Dashboards**:
+7. **Verify Pods, Certificate, ProConnect OIDC & Public Dashboards**, then **immediately close the `SEC-04` break-glass on `cluster/prod`**:
    ```bash
    # Extract isolated prod kubeconfig (chmod 600) and export KUBECONFIG
    scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
@@ -406,6 +462,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
    # Confirm metabase (1/1), oauth2-proxy (1/1), Ingresses, and certificate (Ready=True)
    kubectl -n docia-metabase get pods,ingress,certificate
+
+   # Immediately close break-glass Kapsule API Server ACL on cluster/prod (SEC-04)
+   pulumi -C stacks/cluster config rm --stack prod cluster:k8s_api_allowed_cidrs
+   make up stack=cluster env=prod
+   git diff stacks/cluster/Pulumi.prod.yaml
 
    # Verify HTTPS + valid Let's Encrypt cert + ForwardAuth redirect (HTTP 302 to ProConnect, TLS verify: 0)
    # Note: do NOT curl /api/health publicly — /api/health is protected by ForwardAuth and redirects to ProConnect.
@@ -429,7 +490,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 1. **Lower DNS TTL to `300s`** at least 24 hours in advance on any legacy `*.document-ia.beta.gouv.fr` records that will be switched or redirected.
 2. **Confirm all previous phases (`sandbox`, `staging`, `console`, `metabase`) are green** and CTO Metabase OSS sign-off is recorded.
 3. **Provision remaining `prod` infrastructure layers (zero customer impact yet)**:
-   - `stacks/network` (`prod`) and `stacks/cluster` (`prod`) were already provisioned in Phase 3 for `stacks/metabase` (run `make preview` to confirm 0 drift). Provision Layer 2 `stacks/data` (`prod`):
+   - `stacks/network` (`prod`), `stacks/cluster` (`prod`), and `stacks/cluster_addons` (`prod`) were already provisioned in Phase 3 for `stacks/metabase` (run `make preview` to confirm 0 drift; note that running `make preview stack=cluster_addons env=prod` locally requires temporarily opening the `SEC-04` break-glass on `cluster/prod`, enforced by `scripts/with_k8s_access.sh`, and closing it right after). Provision Layer 2 `stacks/data` (`prod`):
    ```bash
    # Layer 1A — Confirm prod network (lb-ip-documentia-prod = 51.158.74.216; Bastion SSH disabled by default per ADR-008)
    make preview stack=network env=prod
@@ -438,8 +499,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    make preview stack=data env=prod
    make up stack=data env=prod
 
-   # Layer 3 — Confirm prod Kapsule cluster (PRO2-XXS, LB-GP-M bound to 51.158.74.216, protect=True)
+   # Layer 3A — Confirm prod Kapsule cluster & ACL (PRO2-XXS, protect=True)
    make preview stack=cluster env=prod
+
+   # Layer 3B — Optional local drift check on prod cluster_addons (requires temporary SEC-04 break-glass via scripts/with_k8s_access.sh)
+   # make preview stack=cluster_addons env=prod
    ```
 4. **Configure `stacks/apps/Pulumi.prod.yaml`** domain, release tag, and all 6 encrypted secrets via interactive hidden prompts (reusing Scalingo `prod` `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY`):
    ```bash
@@ -495,10 +559,15 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    make up stack=network env=prod
    git diff stacks/network/Pulumi.prod.yaml
    ```
-7. **Deploy `stacks/apps` (`prod`) and `stacks/dbt` (`shared`), then verify TLS / API health**:
+7. **Open temporary break-glass Kapsule API access (`SEC-04`), deploy `stacks/apps` (`prod`) and `stacks/dbt` (`shared`), verify TLS / API health, and close break-glass immediately**:
    ```bash
    dig +short A api.documentia.numerique.gouv.fr
    # Expected: 51.158.74.216
+
+   # Open temporary break-glass Kapsule API Server access on cluster/prod (SEC-04)
+   OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+   pulumi -C stacks/cluster config set --stack prod --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
+   make up stack=cluster env=prod
 
    make preview stack=apps env=prod
    make up stack=apps env=prod
@@ -512,12 +581,17 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    kubectl -n docia-prod get pods,ingress,certificate
    kubectl -n docia-dbt get cronjobs
 
+   # Immediately close break-glass Kapsule API Server ACL on cluster/prod (SEC-04)
+   pulumi -C stacks/cluster config rm --stack prod cluster:k8s_api_allowed_cidrs
+   make up stack=cluster env=prod
+   git diff stacks/cluster/Pulumi.prod.yaml
+
    curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\n" \
      https://api.documentia.numerique.gouv.fr/api/v1/health
    ```
-8. **Run production smoke tests, verify CI/CD ARC isolation (`SEC-02`) & monitor Cockpit Grafana**:
+8. **Run production smoke tests, verify CI/CD ARC isolation (`SEC-02` & `SEC-04`) & monitor Cockpit Grafana**:
    - Validate authenticated API call, end-to-end document processing, KEDA worker scaling (`min=2`, `max=5`), and zero alert firing in Scaleway Cockpit AlertManager / Tchap.
-   - Verify on the next `deploy-prod.yml` release run that `deploy-shared` (`postgres_analytics`) and `deploy-prod` (`postgres_main`) execute exclusively on `docia-arc-prod` (confirm via `Runner name` in GitHub Actions job logs).
+   - Verify on the next `deploy-prod.yml` release run that `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` execute exclusively on `docia-arc-prod` (confirm via `Runner name` in GitHub Actions job logs).
 
 ### Step 4.3 — Post-Cutover Soak Period (T+24h to T+7d)
 
@@ -535,8 +609,8 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
-| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Phase 1 & Phase 4 |
-| **CI/CD & ARC (`SEC-02`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; functional CI/CD run validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `deploy-shared` (`postgres_analytics`) and `deploy-prod` (`postgres_main`) exclusively on `docia-arc-prod` (verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
+| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
+| **CI/CD & ARC (`SEC-02` & `SEC-04`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; `cnp-arc-runners-k8s-apiserver` (`CiliumNetworkPolicy`) enforced in `arc-runners` on all 3 envs; all K8s & PG jobs execute on `docia-arc-<env>` (`cluster_addons`, `postgres_main`, `apps` validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` exclusively on `docia-arc-prod`, verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
 
@@ -554,6 +628,12 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 
 ### Execution Steps (Target RTO: < 5 minutes)
 
+0. **Open temporary break-glass Kapsule API access (`SEC-04`, ~5s)** so local `kubectl` can reach the cluster API Server:
+   ```bash
+   OPERATOR_IP="$(curl -4 -fsS https://ifconfig.me)/32"
+   pulumi -C stacks/cluster config set --stack <env> --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
+   make up stack=cluster env=<env>
+   ```
 1. **Freeze writes on Scaleway** (pause KEDA first so it does not immediately scale workers back up, then scale API to 0 — prevents split-brain before resuming Scalingo):
    ```bash
    scripts/kubeconfig.sh <env> "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
@@ -580,4 +660,4 @@ Trigger an immediate rollback if any of the following occurs during cutover and 
 5. **Post-rollback reconciliation**:
    - Because Scalingo was frozen at T-0, any transactions committed on Scaleway between T-0 and rollback must be audited/reconciled from Scaleway `pg-main` before re-attempting the cutover.
    - Before re-attempting Scaleway cutover later, unpause KEDA by removing the annotation (`kubectl -n docia-<env> annotate scaledobject/document-ia-worker-scaler autoscaling.keda.sh/paused-replicas-`) and unsuspend `cronjob/remove-ppi` if it was suspended (`kubectl -n docia-<env> patch cronjob/remove-ppi -p '{"spec":{"suspend":false}}'`).
-   - Ensure `network:bastion_enabled=false` and `network:bastion_allowed_ips` is removed on `sandbox` and `prod` (`SEC-03`) if rollback occurred during cutover while the break-glass Bastion was open.
+   - Ensure `network:bastion_enabled=false` and `network:bastion_allowed_ips` is removed on `sandbox` and `prod` (`SEC-03`) if rollback occurred during cutover while the break-glass Bastion was open, and close the temporary Kapsule API Server ACL (`SEC-04`: `pulumi -C stacks/cluster config rm --stack <env> cluster:k8s_api_allowed_cidrs && make up stack=cluster env=<env>`, verifying `git diff stacks/cluster/Pulumi.<env>.yaml`).
