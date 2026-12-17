@@ -1088,7 +1088,7 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 | **Runtime S3 IAM App** | *Pre-created by DINUM org admin (zero `scaleway.iam.*` in Pulumi)* | `s3-app-documentia-<env>` with a **minimal object-level IAM Policy** on project `DocumentIA` (`ObjectStorageObjectsRead`, `ObjectStorageObjectsWrite`, `ObjectStorageObjectsDelete`, plus `ObjectStorageBucketsRead` if required for `ListBucket` — **strictly NOT `ObjectStorageFullAccess`**) and Preferred Project = `DocumentIA`; evaluated in intersection (`IAM Policy ∩ BucketPolicy`) with each bucket's `BucketPolicy` for cross-env isolation; `s3_iam_application_id`, `s3_access_key`, and `s3_secret_key` stored encrypted via `pulumi config set --secret` access to `$PULUMI_STATE_BUCKET` is blocked by default (`403 AccessDenied`) via the Allowlist `BucketPolicy` in `stacks/base` (`env=shared`, Issue #48 / `SEC-01`) | 1 IAM App per env | 1 IAM App |
 | **Main PostgreSQL RDB** | `databases.Instance` + `Acl` + 2x `Database` + 3x `User` + 3x `Privilege` | PostgreSQL 16 (`pg-main-documentia-<env>`), attached **exclusively to `PrivateNetwork`** (`enable_ipam=True`, empty public ACL), `sbs_5k`, `encryption_at_rest=True`, `backup_same_region=True`, **7-day GDPR-aligned retention** (`24h` non-prod / `6h` prod), `protect=True` in `prod`; `docia_<env>_admin` (state-only) + 3 least-privilege `is_admin=False` users (`SEC-05`): `docia_<env>_api` (`all` on `document_ia`), `docia_<env>_worker` (`readwrite` on `document_ia`, tightened to strict DML by `stacks/postgres_main`), and `docia_<env>_evals` (`all` on `document_ia_evals`) | `DB-DEV-S` (1 node, `sbs_5k` 20 Go) | `RDB-DEDICATED3-2C-8G` (**HA 2 nodes**, `sbs_5k` 50 Go) |
 | **Managed Redis 8.6.6 (`>= 7.0`)** | `redis.Cluster` | **Version `8.6.6` (`>= 7.0` mandatory)**, **`settings={"maxmemory-policy": "noeviction"}` mandatory**, attached **exclusively to `PrivateNetwork`** (zero public ACL), `tls_enabled=True` (CA PEM exported in `stack_secrets`), `protect=True` in `prod`; `cluster_size` restricted to `1` (Standalone) or `2` (HA Primary+Standby — `>= 3` sharded cluster forbidden) | `RED1-micro` (2 Go, `cluster_size=1`) | `RED1-2XS` (4 Go, **`cluster_size=2` HA**) |
-| **Generated Infra Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Exports encrypted `s3_iam_application_id`, `s3_access_key`, `s3_secret_key`, `pg_main_api_password`, `pg_main_worker_password`, `redis_username`, `redis_password`, and `redis_ca_cert` in `stack_secrets` (separate from `stack_data`) for `stacks/apps` | Encrypted in Pulumi S3 state | Encrypted in Pulumi S3 state |
+| **Generated Infra Credentials** | Pulumi `stack_secrets` (`pulumi.Output.secret`) | Exports encrypted `s3_iam_application_id`, `s3_access_key`, `s3_secret_key`, `pg_main_api_password`, `pg_main_worker_password`, `pg_main_evals_password`, `redis_username`, `redis_password`, and `redis_ca_cert` in `stack_secrets` (separate from `stack_data`) for `stacks/apps` | Encrypted in Pulumi S3 state | Encrypted in Pulumi S3 state |
 
 #### Layer 3 — Stack `stacks/cluster` (Per Topology Boundary: `staging`/`sandbox`/`prod` in Option A, `non-prod`/`prod` in Option B)
 
@@ -1534,7 +1534,7 @@ flowchart LR
     subgraph PG_BLOCK["2. Main PostgreSQL 16 (Private Only, RGPD 7d)"]
         PG["scaleway.databases.Instance<br/>(pg-main-documentia-env, enable_ipam=True, sbs_5k, docia_env_admin)"]
         PG --> PG_ACL["scaleway.databases.Acl<br/>(Empty public ACL)"]
-        PG --> PG_DB["scaleway.databases.Database<br/>(document_ia, protect=prod)"]
+        PG --> PG_DB["2x scaleway.databases.Database<br/>(document_ia, document_ia_evals, protect=prod)"]
         PG & PG_DB --> PG_USRS["3x databases.User (is_admin=False) + 3x databases.Privilege<br/>(api: all, worker: readwrite, evals: all on document_ia_evals)"]
     end
 
@@ -1543,8 +1543,8 @@ flowchart LR
     end
 
     REF_NET --> PG & REDIS
-    BKT_ACL & BKT_POL & PG_ACL & PG_USRS & REDIS & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
-    CFG_IAM & PG_USRS & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 8 encrypted keys)"]]
+    BKT_ACL & BKT_POL & PG_ACL & PG_USRS & REDIS & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 22 non-sensitive keys)"]]
+    CFG_IAM & PG_USRS & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 9 encrypted keys)"]]
 ```
 
 #### Typed Output Contracts (`stacks/data/outputs.py`)
@@ -1562,6 +1562,8 @@ class DataStackOutput(TypedDict):
     pg_main_db_name: str              # document_ia
     pg_main_api_user: str             # docia_<env>_api
     pg_main_worker_user: str          # docia_<env>_worker
+    pg_main_evals_db_name: str        # document_ia_evals
+    pg_main_evals_user: str           # docia_<env>_evals
     redis_cluster_id: str
     redis_private_host: str           # Private Network IP (172.16.x.x)
     redis_port: int                   # 6379
@@ -1579,6 +1581,7 @@ class DataStackSecrets(TypedDict):    # Exported via pulumi.Output.secret(...) u
     s3_secret_key: str
     pg_main_api_password: str
     pg_main_worker_password: str
+    pg_main_evals_password: str
     redis_username: str
     redis_password: str
     redis_ca_cert: str                # Scaleway Managed Redis TLS CA certificate (for apps + KEDA TriggerAuthentication)

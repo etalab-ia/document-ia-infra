@@ -83,6 +83,14 @@ class PostgresMainStackOutput(TypedDict):
 
 ## 4. Operational Runbooks
 
+> [!IMPORTANT]
+> **Re-syncing after `scaleway.databases.Privilege` changes on an already deployed environment:**
+> Whenever `scaleway.databases.Privilege` is modified in `stacks/data` on an existing environment (for example, migrating `docia_<env>_worker` to `permission="readwrite"`), the Scaleway `readwrite` preset can re-introduce the `TRUNCATE` privilege out-of-band on existing tables. Always run:
+> ```bash
+> make refresh stack=postgres_main env=<env> && make up stack=postgres_main env=<env>
+> ```
+> so Pulumi detects the out-of-band drift and revokes `TRUNCATE` immediately.
+
 ### 4.1 Automated CI/CD Deployment (Recommended — Zero Bastion)
 In CI/CD, `stacks/postgres_main` executes on the environment's private in-VPC ARC runner (`docia-arc-<env>`) with `MAIN_DB_DIRECT_CONNECT=1`, bypassing SSH completely without ever enabling any Bastion.
 

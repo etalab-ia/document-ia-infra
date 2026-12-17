@@ -11,7 +11,7 @@ This document specifies the architecture, security invariants, GDPR retention co
 It provisions **100% isolated data services per environment** inside the single Scaleway Project (`DocumentIA`, region `fr-par`, zone `fr-par-1`):
 
 1. **Private S3 Documents Bucket** (`documents-documentia-<env>`): `scaleway.object.Bucket` + `scaleway.object.BucketAcl` (`acl="private"`) + `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, SigV4 `PutBucketEncryption` **`SSE-ONE` / `SSE-S3` `AES256`** default server-side encryption at rest, bypassing the `aws-sdk-go-v2` checksum `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) with **7-day GDPR object expiration** and **1-day incomplete multipart upload abort**, protected by a strict per-bucket **`scaleway.object.BucketPolicy`** evaluated in intersection (**IAM Policy ∩ BucketPolicy**) with a DINUM org-managed IAM Application (`s3-app-documentia-<env>`) holding a minimal object-level IAM Policy on `DocumentIA` (never `ObjectStorageFullAccess`). **Zero `scaleway.iam.*` resources** are created by Pulumi.
-2. **100% Private Main PostgreSQL 16** (`pg-main-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (`enable_ipam=True`), empty public ACL (`acl_rules=[]`), `sbs_5k` storage with `encryption_at_rest=True`, same-region backups (`fr-par`) capped at **7 days** (GDPR-aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7`), HA 2-node cluster + `protect=True` in `prod`, database `document_ia`, and **3 distinct roles** (`docia_<env>_admin` kept internal to encrypted state; `docia_<env>_api` and `docia_<env>_worker` exported in encrypted `stack_secrets` for Kubernetes pods).
+2. **100% Private Main PostgreSQL 16** (`pg-main-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (`enable_ipam=True`), empty public ACL (`acl_rules=[]`), `sbs_5k` storage with `encryption_at_rest=True`, same-region backups (`fr-par`) capped at **7 days** (GDPR-aligned with `EVENT_STORE_PPI_RETENTION_DAYS=7`), HA 2-node cluster + `protect=True` in `prod`, **2 databases** (`document_ia` and `document_ia_evals`), and **4 distinct roles** (`docia_<env>_admin` kept internal to encrypted state; and the 3 `is_admin=False` application roles `docia_<env>_api`, `docia_<env>_worker`, and `docia_<env>_evals` exported in encrypted `stack_secrets` for Kubernetes pods).
 3. **100% Private Managed Redis 8.6.6 (`>= 7.0`)** (`redis-documentia-<env>`): attached exclusively to the environment's `PrivateNetwork` (zero public endpoint, zero public ACLs), **`tls_enabled=True`** (CA certificate PEM exported in `stack_secrets` for apps and KEDA), **`maxmemory-policy=noeviction`** enforced at plan-time, Standalone (`cluster_size=1`) in `staging`/`sandbox` and **HA Primary+Standby (`cluster_size=2`)** in `prod`.
 
 - **Upstream dependencies**:
@@ -36,10 +36,10 @@ flowchart LR
     end
 
     subgraph PG["2. Main PostgreSQL 16 (100% Private · RGPD 7d)"]
-        PG_PWD["3x RandomPassword (32c URL-safe)<br/>admin (state only), api, worker"]
+        PG_PWD["4x RandomPassword (32c URL-safe)<br/>admin (state only), api, worker, evals"]
         PG_INST["scaleway.databases.Instance<br/>pg-main-documentia-&lt;env&gt; (enable_ipam=True, sbs_5k)<br/>encryption_at_rest=True, retention=7d, HA+protect=prod"]
         PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP)"]
-        PG_DB["scaleway.databases.Database<br/>document_ia (protect=prod)"]
+        PG_DB["2x scaleway.databases.Database<br/>document_ia · document_ia_evals (protect=prod)"]
         PG_USRS["3x databases.User (is_admin=False) + 3x databases.Privilege<br/>api: all (document_ia) · worker: readwrite · evals: all (document_ia_evals)"]
         REF_NET & PG_PWD --> PG_INST
         PG_INST --> PG_ACL & PG_DB & PG_USRS
@@ -52,8 +52,8 @@ flowchart LR
         REF_NET & R_PWD --> R_CL
     end
 
-    ACL & SSE & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 20 non-sensitive keys)"]]
-    CFG & PG_PWD & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 8 encrypted keys)"]]
+    ACL & SSE & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 22 non-sensitive keys)"]]
+    CFG & PG_PWD & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 9 encrypted keys)"]]
 ```
 
 ---
@@ -126,7 +126,7 @@ sequenceDiagram
 - **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
 - **GDPR-aligned backups (`EVENT_STORE_PPI_RETENTION_DAYS=7`)**: `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_retention=7` (any value `> 7` or `< 1` is rejected at plan-time), and `backup_schedule_frequency=6` hours in `prod` (`<= 12` enforced in `prod`) / `24` hours in non-prod.
 - **Storage & Encryption**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time).
-- **Distinct `admin`, `api`, and `worker` accounts (Option 5B — Zero SSH Tunnel)**:
+- **Distinct `admin`, `api`, `worker`, and `evals` accounts (Option 5B — Zero SSH Tunnel)**:
   - `docia_<env>_admin`: initial RDB instance admin user; its generated 32-character URL-safe password remains strictly in the encrypted Pulumi state and is **never exported** in `DataStackSecrets`.
   - **Strict Least-Privilege Application Roles (`SEC-05` — All `is_admin=False`)**: None of the application roles (`docia_<env>_api`, `docia_<env>_worker`, `docia_<env>_evals`) are members of the Scaleway managed `rdb` admin group (`is_admin=False`, zero `CREATEROLE` / `CREATEDB` / cross-database admin capabilities; all protected with `protect=True` in `prod`):
     - `docia_<env>_api` (`is_admin=False`, `scaleway.databases.Privilege(permission="all")` on `document_ia` only): owns Alembic-created tables/sequences and manages worker grants in Layer 2B [`stacks/postgres_main`](STACK_POSTGRES_MAIN.md). *(Note: if a future RAG feature requires a non-trusted PostgreSQL 16 extension such as `pgvector` / `CREATE EXTENSION vector`, pre-install the extension once via `docia_<env>_admin` at the infra layer rather than re-enabling `is_admin=True` on `docia_<env>_api`.)*
@@ -233,6 +233,9 @@ make preview stack=data env=staging
 make up stack=data env=staging
 make output stack=data env=staging
 ```
+
+> [!IMPORTANT]
+> On an already deployed environment, after any modification to `pg-main` privileges (`scaleway.databases.Privilege`), run `make refresh stack=postgres_main env=<env> && make up stack=postgres_main env=<env>` so Layer 2B [`stacks/postgres_main`](STACK_POSTGRES_MAIN.md#4-operational-runbooks) detects and revokes any `TRUNCATE` privilege re-introduced out-of-band by Scaleway's `readwrite` preset.
 
 #### Foreground SSH Bastion Tunnel Helpers (`dbMainConnection.sh` & `redisConnection.sh`)
 

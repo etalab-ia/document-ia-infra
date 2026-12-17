@@ -751,7 +751,7 @@ def build_data_stack(
         opts=pulumi.ResourceOptions(depends_on=[s3_bucket_acl, s3_bucket_sse]),
     )
 
-    # 2. Main PostgreSQL 16 (100% privé, IPAM, RGPD 7j, Option 5B : admin + api + worker)
+    # 2. Main PostgreSQL 16 (100% privé, IPAM, RGPD 7j, Option 5B : admin + api + worker + evals)
     pg_admin_user = f"docia_{ctx.env}_admin"
     pg_api_user_name = f"docia_{ctx.env}_api"
     pg_worker_user_name = f"docia_{ctx.env}_worker"
