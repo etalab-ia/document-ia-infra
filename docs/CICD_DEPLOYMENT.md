@@ -7,7 +7,7 @@ This document describes the automated continuous deployment (CD) architecture fo
 ## 1. Security & Design Principles
 
 1. **Zero Scaleway secrets and zero self-hosted runners on Pull Requests**:
-   - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`, `robin.yml`) on GitHub-hosted `ubuntu-latest` runners.
+   - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`) on GitHub-hosted `ubuntu-latest` runners (`robin.yml` is triggered manually only via `/robin` PR comments).
    - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
 2. **Maximum GitHub-hosted runner usage (`ubuntu-latest`), minimal private VPC ARC surface**:
    - **9 out of 11 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`, `apps`, `dbt`, `evals`) communicate exclusively with public HTTPS endpoints (Scaleway API, Kapsule managed control plane) and execute on **`ubuntu-latest`**.
@@ -29,7 +29,7 @@ This document describes the automated continuous deployment (CD) architecture fo
 
 | Target | Git Trigger | Tag Regex & Ancestor Guard (`scripts/verify_release_tag.sh`) | GitHub Environment | Stacks Deployed (DAG) | Private VPC ARC Runner |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Pull Request** | `pull_request` → `develop` | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`, `robin`) | None (`ubuntu-latest` only) |
+| **Pull Request** | `pull_request` → `develop` (`robin.yml`: manual `/robin` comment only) | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`; `robin` manual via `/robin`) | None (`ubuntu-latest` only) |
 | **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `network/staging`) | `docia-arc-staging` (`postgres_main`) |
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`postgres_main`) |
 | **Shared + Prod + dbt** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ `cluster`) → `postgres_main` → `apps`<br>**3. `dbt` (`shared`)**: `dbt` (depends on `postgres_analytics`, `network/prod`, `cluster/prod`) | `docia-arc-staging` (`postgres_analytics`) + `docia-arc-prod` (`postgres_main`) |

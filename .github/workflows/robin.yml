@@ -1,8 +1,6 @@
 name: Robin
 
 on:
-  pull_request:
-    types: [ready_for_review]
   issue_comment:
     types: [created]
 
@@ -12,25 +10,12 @@ permissions: {}
 jobs:
   review:
     if: |
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
       (
-        github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        !github.event.pull_request.draft
-      ) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request &&
-        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-        (
-          github.event.comment.body == '/review' ||
-          startsWith(github.event.comment.body, '/review ') ||
-          github.event.comment.body == '/robin' ||
-          startsWith(github.event.comment.body, '/robin ') ||
-          github.event.comment.body == '/summary' ||
-          startsWith(github.event.comment.body, '/summary ') ||
-          github.event.comment.body == '/help' ||
-          startsWith(github.event.comment.body, '/help ')
-        )
+        github.event.comment.body == '/robin' ||
+        startsWith(github.event.comment.body, '/robin ')
       )
     permissions:
       actions: read
@@ -38,7 +23,7 @@ jobs:
       issues: write
       pull-requests: write
     concurrency:
-      group: robin-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.workflow }}
+      group: robin-${{ github.event.issue.number }}-${{ github.workflow }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 45

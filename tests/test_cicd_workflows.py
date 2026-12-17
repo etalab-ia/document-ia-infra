@@ -1008,3 +1008,25 @@ def test_load_env_redacts_scw_stderr_and_passes_org_id_fallback(tmp_path: Path) 
     assert leaked_uuid not in result.stdout
     assert not (fake_home / "Library" / "Caches" / "TemporaryItems" / "document-ia-infra").exists()
     assert not (fake_xdg / "document-ia-infra-ciuser").exists()
+
+
+def test_robin_workflow_triggers_only_on_manual_robin_comment() -> None:
+    """`robin.yml` ne se déclenche plus sur `pull_request` mais uniquement via `/robin`."""
+    robin_path = WORKFLOWS_DIR / "robin.yml"
+    raw_text = robin_path.read_text(encoding="utf-8")
+    data = _load_yaml(robin_path)
+    triggers = _workflow_triggers(data)
+
+    assert "pull_request" not in triggers
+    assert "ready_for_review" not in raw_text
+    assert set(triggers.keys()) == {"issue_comment"}
+    assert triggers["issue_comment"] == {"types": ["created"]}
+
+    review_job = data["jobs"]["review"]
+    condition = review_job.get("if", "")
+    assert isinstance(condition, str)
+    assert "github.event_name == 'issue_comment'" in condition
+    assert "github.event.issue.pull_request" in condition
+    assert "github.event.comment.body == '/robin'" in condition
+    assert "startsWith(github.event.comment.body, '/robin ')" in condition
+    assert "pull_request" not in review_job.get("concurrency", {}).get("group", "")
