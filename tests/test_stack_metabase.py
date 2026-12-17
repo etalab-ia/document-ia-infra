@@ -17,7 +17,8 @@ import pytest
 import yaml
 
 from base import BaseStackOutput
-from cluster import ClusterStackOutput, ClusterStackSecrets
+from cluster import ClusterStackSecrets
+from cluster_addons import ClusterAddonsStackOutput
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from metabase import MetabaseStackOutput, get_metabase_stack_output
 from metabase.__main__ import build_metabase_stack
@@ -171,7 +172,7 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
     return cast(PostgresAnalyticsStackSecrets, base)
 
 
-def _mock_cluster_output(**overrides: Any) -> ClusterStackOutput:
+def _mock_cluster_output(**overrides: Any) -> ClusterAddonsStackOutput:
     base: dict[str, Any] = {
         "env": "prod",
         "cluster_id": "fr-par/k8s-documentia-prod-id",
@@ -187,7 +188,7 @@ def _mock_cluster_output(**overrides: Any) -> ClusterStackOutput:
         "lb_public_ip": "203.0.113.20",
     }
     base.update(overrides)
-    return cast(ClusterStackOutput, base)
+    return cast(ClusterAddonsStackOutput, base)
 
 
 def _mock_cluster_secrets(**overrides: Any) -> ClusterStackSecrets:

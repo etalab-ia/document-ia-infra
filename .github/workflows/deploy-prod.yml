@@ -65,7 +65,7 @@ jobs:
   deploy-dbt:
     name: Deploy dbt (shared)
     needs: [verify-release-tag, deploy-shared, deploy-prod]
-    runs-on: ubuntu-latest
+    runs-on: docia-arc-prod
     timeout-minutes: 30
     environment: production
     permissions:
@@ -93,7 +93,7 @@ jobs:
   deploy-metabase:
     name: Deploy metabase (shared)
     needs: [verify-release-tag, deploy-shared, deploy-prod]
-    runs-on: ubuntu-latest
+    runs-on: docia-arc-prod
     timeout-minutes: 30
     environment: production
     permissions:

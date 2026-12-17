@@ -106,3 +106,18 @@ TMP_FILE=""
 
 echo "✅ Kubeconfig extrait (chmod 600) : ${RESOLVED_OUTPUT_PATH}"
 printf '   export KUBECONFIG=%q\n' "${RESOLVED_OUTPUT_PATH}"
+cat <<EOF
+
+ℹ️  Accès API Server Kapsule restreint par ACL (SEC-04).
+   Si kubectl échoue (timeout / refus réseau), autorisez temporairement votre IPv4 (/32) :
+
+   # 1. Ouvrir l'accès API Kapsule pour votre IPv4 publique (/32) :
+   MY_IP="\$(curl -4 -fsS https://ifconfig.me)" && \\
+     pulumi -C stacks/cluster config set --stack ${ENV} --path 'cluster:k8s_api_allowed_cidrs[0]' "\${MY_IP}/32" && \\
+     make up stack=cluster env=${ENV}
+
+   # 2. Refermer immédiatement après l'intervention (et vérifier git diff) :
+   pulumi -C stacks/cluster config rm --stack ${ENV} cluster:k8s_api_allowed_cidrs && \\
+     make up stack=cluster env=${ENV}
+   # ⚠️  Ne jamais commiter votre IP dans stacks/cluster/Pulumi.${ENV}.yaml (vérifiez : git diff stacks/cluster/Pulumi.${ENV}.yaml)
+EOF

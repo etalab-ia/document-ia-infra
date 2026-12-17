@@ -52,7 +52,8 @@ from apps.workloads import (
     SECRET_CHECKSUM_ANNOTATION,
 )
 from base import BaseStackOutput
-from cluster import ClusterStackOutput, ClusterStackSecrets
+from cluster import ClusterStackSecrets
+from cluster_addons import ClusterAddonsStackOutput
 from data import DataStackOutput, DataStackSecrets
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackSecrets
@@ -220,7 +221,7 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
     return cast(PostgresAnalyticsStackSecrets, base)
 
 
-def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterStackOutput:
+def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterAddonsStackOutput:
     base: dict[str, Any] = {
         "boundary": env,
         "kapsule_cluster_id": f"fr-par/k8s-documentia-{env}-id",
@@ -234,7 +235,7 @@ def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterStack
         "arc_runner_scale_set_name": None,
     }
     base.update(overrides)
-    return cast(ClusterStackOutput, base)
+    return cast(ClusterAddonsStackOutput, base)
 
 
 def _mock_cluster_secrets() -> ClusterStackSecrets:
@@ -336,7 +337,7 @@ def _build_default_stack(
     data_out: DataStackOutput | None = None,
     data_sec: DataStackSecrets | None = None,
     pg_ana_sec: PostgresAnalyticsStackSecrets | None = None,
-    cluster_out: ClusterStackOutput | None = None,
+    cluster_out: ClusterAddonsStackOutput | None = None,
     cluster_sec: ClusterStackSecrets | None = None,
 ) -> AppsStackResources:
     return build_apps_stack(

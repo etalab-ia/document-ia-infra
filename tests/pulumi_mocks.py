@@ -539,6 +539,10 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             resource_id = f"{region}/{args.name}-id"
             state.setdefault("status", "ready")
             state.setdefault("currentSize", state.get("size", 1))
+        elif args.typ == "scaleway:kubernetes/acl:Acl":
+            region = str(state.get("region", "fr-par"))
+            cluster_id = str(state.get("clusterId") or f"{region}/{args.name}-id")
+            resource_id = cluster_id
         elif args.typ.startswith("scaleway:"):
             location = str(state.get("zone") or state.get("region") or "fr-par")
             resource_id = f"{location}/{args.name}-id"

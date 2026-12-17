@@ -8,7 +8,7 @@ from typing import Any, TypeIs
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext
+from infra_lib import KAPSULE_APISERVER_PORT, InfraContext, extract_kapsule_apiserver_hostname
 
 _ARC_CONTROLLER_CHART = (
     "oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set-controller"
@@ -30,6 +30,9 @@ _ARC_RUNNERS_NAMESPACE = "arc-runners"
 _ARC_CONTROLLER_SA_NAME = "arc-controller"
 _ARC_GITHUB_APP_SECRET_NAME = "arc-github-app-secret"
 _HELM_TIMEOUT_SECONDS = 600
+
+CILIUM_API_VERSION = "cilium.io/v2"
+ARC_K8S_APISERVER_CNP_NAME = "cnp-arc-runners-k8s-apiserver"
 
 _PLACEHOLDER_DIGEST = "0" * 64
 
@@ -90,23 +93,27 @@ class ArcConfig:
 
 @dataclass(frozen=True, slots=True)
 class ArcNetworkPoliciesBundle:
-    """Ensemble des `NetworkPolicy` Cilium/K8s créées dans `arc-runners`."""
+    """Ensemble des `NetworkPolicy` et `CiliumNetworkPolicy` créées dans `arc-runners`."""
 
     default_deny_all: k8s.networking.v1.NetworkPolicy
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
     arc_runners: k8s.networking.v1.NetworkPolicy
+    k8s_apiserver_fqdn: k8s.apiextensions.CustomResource
 
-    def all_policies(self) -> list[k8s.networking.v1.NetworkPolicy]:
+    def all_policies(
+        self,
+    ) -> list[k8s.networking.v1.NetworkPolicy | k8s.apiextensions.CustomResource]:
         return [
             self.default_deny_all,
             self.allow_coredns_egress,
             self.arc_runners,
+            self.k8s_apiserver_fqdn,
         ]
 
 
 @dataclass(frozen=True, slots=True)
 class ArcResourcesBundle:
-    """Ensemble des ressources Pulumi provisionnées pour ARC dans `stacks/cluster`."""
+    """Ensemble des ressources Pulumi provisionnées pour ARC dans `stacks/cluster_addons`."""
 
     systems_namespace: k8s.core.v1.Namespace
     runners_namespace: k8s.core.v1.Namespace
@@ -472,10 +479,11 @@ def _create_arc_network_policies(
     *,
     runners_namespace: k8s.core.v1.Namespace,
     private_subnet_cidr: pulumi.Output[str],
+    apiserver_url: pulumi.Output[str],
     analytics_subnet_cidr: str | None,
     k8s_provider: k8s.Provider,
 ) -> ArcNetworkPoliciesBundle:
-    """Provisionne les 3 NetworkPolicies Cilium dans `arc-runners` (default-deny, DNS, egress)."""
+    """Provisionne les 3 NetPols K8s + 1 CiliumNetworkPolicy `:6443` dans `arc-runners`."""
     netpol_opts = ctx.protect_options(
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
@@ -581,10 +589,63 @@ def _create_arc_network_policies(
         opts=netpol_opts,
     )
 
+    # 4. CiliumNetworkPolicy FQDN : Egress TCP :6443 strictement limité au FQDN de l'API Server
+    # Kapsule du cluster (SEC-04), avec règle proxy DNS kube-dns (matchPattern "*") requise
+    # par Cilium pour peupler son cache FQDN.
+    apiserver_hostname = apiserver_url.apply(extract_kapsule_apiserver_hostname)
+    k8s_apiserver_fqdn = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "arc-k8s-apiserver"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=ARC_K8S_APISERVER_CNP_NAME,
+            namespace=_ARC_RUNNERS_NAMESPACE,
+            labels=ctx.k8s_labels("arc-runners"),
+        ),
+        spec=apiserver_hostname.apply(
+            lambda host: {
+                "endpointSelector": {},
+                "egress": [
+                    {
+                        "toEndpoints": [
+                            {
+                                "matchLabels": {
+                                    "k8s:io.kubernetes.pod.namespace": "kube-system",
+                                    "k8s-app": "kube-dns",
+                                }
+                            }
+                        ],
+                        "toPorts": [
+                            {
+                                "ports": [
+                                    {"port": "53", "protocol": "UDP"},
+                                    {"port": "53", "protocol": "TCP"},
+                                ],
+                                "rules": {
+                                    "dns": [{"matchPattern": "*"}],
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "toFQDNs": [{"matchName": host}],
+                        "toPorts": [
+                            {
+                                "ports": [{"port": str(KAPSULE_APISERVER_PORT), "protocol": "TCP"}],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        opts=netpol_opts,
+    )
+
     return ArcNetworkPoliciesBundle(
         default_deny_all=default_deny_all,
         allow_coredns_egress=allow_coredns_egress,
         arc_runners=arc_runners,
+        k8s_apiserver_fqdn=k8s_apiserver_fqdn,
     )
 
 
@@ -593,6 +654,7 @@ def create_arc_resources(
     cfg: ArcConfig,
     *,
     private_subnet_cidr: pulumi.Output[str],
+    apiserver_url: pulumi.Output[str],
     k8s_provider: k8s.Provider,
 ) -> ArcResourcesBundle:
     """Provisionne le contrôleur ARC, le RunnerScaleSet éphémère, le Secret et les NetPols."""
@@ -660,11 +722,12 @@ def create_arc_resources(
         ),
     )
 
-    # 3. NetworkPolicies Cilium dans `arc-runners` (en place avant tout pod runner)
+    # 3. NetworkPolicies + CiliumNetworkPolicy `:6443` dans `arc-runners` (avant tout pod runner)
     network_policies = _create_arc_network_policies(
         ctx,
         runners_namespace=runners_namespace,
         private_subnet_cidr=private_subnet_cidr,
+        apiserver_url=apiserver_url,
         analytics_subnet_cidr=normalized_analytics_cidr,
         k8s_provider=k8s_provider,
     )
@@ -711,6 +774,7 @@ def create_arc_resources(
                     network_policies.default_deny_all,
                     network_policies.allow_coredns_egress,
                     network_policies.arc_runners,
+                    network_policies.k8s_apiserver_fqdn,
                 ],
             )
         ),

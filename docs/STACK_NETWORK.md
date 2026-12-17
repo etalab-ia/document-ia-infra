@@ -32,11 +32,11 @@ For each boundary (`staging`, `sandbox`, `prod`), `stacks/network` provisions:
    - Dynamic NAT masquerade (`enable_masquerade=True`) and IPAM default-route propagation (`ipam_configs=[GatewayNetworkIpamConfigArgs(push_default_route=True)]`).
    - Outbound SMTP explicitly disabled (`enable_smtp=False`).
    - Managed SSH Bastion on TCP port `61000` — **disabled by default across all environments (`staging`, `sandbox`, `prod`) in break-glass mode (ADR-008 / SEC-03)** with universal fail-closed IPv4 allowlisting whenever temporarily enabled (see Section 3.1).
-3. **Reserved Ingress Load Balancer IPv4** (`lb-ip-documentia-<env>`, `is_ipv6=False`): static public IPv4 target for OVH DNS `A` records, bound later to Traefik in `stacks/cluster`.
+3. **Reserved Ingress Load Balancer IPv4** (`lb-ip-documentia-<env>`, `is_ipv6=False`): static public IPv4 target for OVH DNS `A` records, bound later to Traefik in `stacks/cluster_addons`.
 4. **Write-Only Cockpit Loki Push Token** (`loki-push-documentia-<env>`): strictly scoped to `write_logs=True` (all 8 other scopes explicitly `False`), exported exclusively in encrypted `stack_secrets`.
 
 - **Upstream dependencies**: `stacks/base` (`env="shared"`) → `vpc_id`, `boundary_subnet_cidrs[boundary]`, `cockpit_loki_url`.
-- **Downstream consumers**: `stacks/data`, `stacks/cluster`, `stacks/apps`, plus operator SSH tunnels for `stacks/analytics`.
+- **Downstream consumers**: `stacks/data`, `stacks/cluster`, `stacks/cluster_addons`, `stacks/apps`, `stacks/evals`, `stacks/dbt`, `stacks/metabase`, plus operator SSH tunnels for `stacks/analytics`.
 
 ```mermaid
 flowchart LR
@@ -144,7 +144,7 @@ class NetworkStackOutput(TypedDict):
     pgw_public_ip: str          # Static NAT egress IPv4 & SSH Bastion host
     pgw_bastion_enabled: bool   # Effective Bastion state (False by default everywhere, SEC-03)
     pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
-    lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster
+    lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster_addons
     lb_public_ip: str           # Static ingress IPv4 (target for OVH DNS 'A' records)
     cockpit_loki_url: str       # Forwarded from stacks/base
     cockpit_metrics_url: str    # Forwarded from stacks/base (Prometheus remote-write)
@@ -152,7 +152,7 @@ class NetworkStackOutput(TypedDict):
 
 class NetworkStackSecrets(TypedDict):
     cockpit_loki_token: str     # Write-only Loki push token (encrypted in stack_secrets)
-    cockpit_metrics_token: str  # Write-only Metrics push token (write_metrics=True only, consumed by stacks/cluster)
+    cockpit_metrics_token: str  # Write-only Metrics push token (write_metrics=True only, consumed by stacks/cluster_addons)
 ```
 
 ---

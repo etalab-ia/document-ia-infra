@@ -16,10 +16,12 @@ if _STACKS_DIR not in sys.path:
 
 from base import BaseStackOutput, get_base_stack_output  # noqa: E402
 from cluster import (  # noqa: E402
-    ClusterStackOutput,
     ClusterStackSecrets,
-    get_cluster_stack_output,
     get_cluster_stack_secrets,
+)
+from cluster_addons import (  # noqa: E402
+    ClusterAddonsStackOutput,
+    get_cluster_addons_stack_output,
 )
 from data import (  # noqa: E402
     DataStackOutput,
@@ -93,7 +95,7 @@ def build_evals_stack(
     network_secrets: pulumi.Output[NetworkStackSecrets],
     data_output: pulumi.Output[DataStackOutput],
     data_secrets: pulumi.Output[DataStackSecrets],
-    cluster_output: pulumi.Output[ClusterStackOutput],
+    cluster_output: pulumi.Output[ClusterAddonsStackOutput],
     cluster_secrets: pulumi.Output[ClusterStackSecrets],
 ) -> EvalsStackResources:
     """Construit la stack singleton Layer 4C `evals` (`env=shared`) et exporte `stack_data`."""
@@ -140,10 +142,12 @@ def build_evals_stack(
     )
 
     ingress_class_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(out, "ingress_class_name", "ClusterAddonsStackOutput")
     )
     cert_manager_issuer_name = cluster_output.apply(
-        lambda out: _resolve_required_str(out, "cert_manager_issuer_name", "ClusterStackOutput")
+        lambda out: _resolve_required_str(
+            out, "cert_manager_issuer_name", "ClusterAddonsStackOutput"
+        )
     )
 
     # Validation des secrets de configuration Pulumi (fail-closed)
@@ -298,6 +302,6 @@ if __name__ == "__main__":
         network_secrets=get_network_stack_secrets(_cfg.network_env),
         data_output=get_data_stack_output(_cfg.data_env),
         data_secrets=get_data_stack_secrets(_cfg.data_env),
-        cluster_output=get_cluster_stack_output(_cfg.cluster_env),
+        cluster_output=get_cluster_addons_stack_output(_cfg.cluster_env),
         cluster_secrets=get_cluster_stack_secrets(_cfg.cluster_env),
     )

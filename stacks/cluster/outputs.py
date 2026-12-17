@@ -13,13 +13,9 @@ class ClusterStackOutput(TypedDict):
     boundary: str
     kapsule_cluster_id: str
     kapsule_version: str
+    apiserver_url: str
     api_system_pool_id: str
     workers_pool_id: str
-    ingress_class_name: str
-    cert_manager_issuer_name: str
-    load_balancer_ip: str
-    namespaces: dict[str, str]
-    arc_runner_scale_set_name: str | None
 
 
 class ClusterStackSecrets(TypedDict):

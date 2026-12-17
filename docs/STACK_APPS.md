@@ -8,7 +8,7 @@ This document specifies the architecture, security invariants, least-privilege r
 
 `stacks/apps` is **always instantiated per environment** (`staging`, `sandbox`, `prod`) in both **Topology A** (3 symmetric clusters) and **Topology B** (shared `non-prod` + dedicated `prod`), strictly rejecting `env="shared"`.
 
-It deploys the core Document IA application runtime into the environment's isolated Kubernetes namespace (`docia-<env>`) provisioned by `stacks/cluster`:
+It deploys the core Document IA application runtime into the environment's isolated Kubernetes namespace (`docia-<env>`) provisioned by `stacks/cluster_addons` (on top of the Kapsule cluster provisioned by `stacks/cluster`):
 
 1. **5 Role-Scoped Kubernetes Secrets + Dedicated Redis CA Secret + Private Registry Pull Secret** (`stacks/apps/secrets.py`): strictly compartmentalized per workload (`docia-api-secret`, `docia-worker-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-keda-redis-secret`), plus `docia-redis-ca-secret` (mounted **only** as a read-only file at `/etc/ssl/redis/ca.crt`, never injected into `os.environ` via `envFrom`) and `docia-registry-pull-secret` (`kubernetes.io/dockerconfigjson` targeting `BaseStackOutput.registry_endpoint`). Zero monolithic secret, zero plaintext credentials in Pod `env:` specs, and automatic SHA-256 rollout checksum annotations (`docia.beta.gouv.fr/secret-checksum` and `docia.beta.gouv.fr/redis-ca-checksum`) on every `PodTemplateSpec`.
 2. **Cilium / Kubernetes `NetworkPolicy` Defense-in-Depth** (`stacks/apps/network_policies.py`): namespace-wide `default-deny-all` (Ingress + Egress), `allow-coredns-egress` (UDP/TCP `:53` to `kube-system/kube-dns`), `allow-cert-manager-http01-solver` (Ingress TCP `:8089` from Traefik pods to ephemeral `acme.cert-manager.io/http01-solver: "true"` pods when `ingress_enabled=true`), 4 dedicated per-role Kubernetes `NetworkPolicy` objects (`api`, `worker`, `cron-ppi`, `cron-analytics`) with `/32`-pinned private data store egress and explicit private CIDR exclusions (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`) on public `:443` egress, plus a dedicated `CiliumNetworkPolicy` (`cnp-document-ia-worker-2ddoc-crl`, `cilium.io/v2`) allowing TCP `:80` egress on `document-ia-worker` **exclusively** via `toFQDNs` to the 8 ANTS 2D-Doc CRL Distribution Point hosts (keeping arbitrary cleartext `:80` egress blocked at the CNI layer). All `Deployment`, `CronJob`, and `Ingress` resources explicitly `depends_on` their respective `NetworkPolicy` / `CiliumNetworkPolicy` objects so no pod starts unfiltered.
@@ -36,7 +36,8 @@ flowchart TB
         NET["stacks/network (network_env)<br/>secret: cockpit_loki_token"]
         PG_ANA["stacks/postgres_analytics (shared)<br/>secret: env_db_passwords[env]"]
         DATA["stacks/data (ctx.env)<br/>s3_*, pg_main_*, redis_*, analytics_db_*<br/>secrets: s3/pg/redis creds + redis_ca_cert"]
-        CLU["stacks/cluster (cluster_env)<br/>namespaces[env], ingress_class_name, issuer<br/>secret: kubeconfig"]
+        CLU["stacks/cluster (cluster_env)<br/>secret: kubeconfig"]
+        CLU_ADD["stacks/cluster_addons (cluster_env)<br/>namespaces[env], ingress_class_name, cert_manager_issuer_name"]
         CFG["stacks/apps/Pulumi.&lt;env&gt;.yaml<br/>Encrypted secrets (pulumi config set --secret)"]
     end
 
