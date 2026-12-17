@@ -804,12 +804,20 @@ def build_data_stack(
         opts=ctx.protect_options(),
     )
 
+    # SEC-05 (moindre privilège PostgreSQL Main) :
+    # - Aucun rôle applicatif ne reçoit `is_admin=True` (pas d'appartenance au groupe `rdb`,
+    #   zéro `CREATEROLE` / `CREATEDB` et isolation vis-à-vis de `document_ia_evals`).
+    # - `docia_<env>_api` conserve `permission="all"` sur `document_ia` (DDL Alembic +
+    #   administration des grants/DefaultPrivileges via `stacks/postgres_main`).
+    # - `docia_<env>_worker` est limité à `permission="readwrite"` (0 downtime, `CONNECT`
+    #   préservé, `CREATE` révoqué) ; `stacks/postgres_main` resserre ensuite ses privilèges
+    #   au DML strict (`SELECT/INSERT/UPDATE/DELETE`) sans `TRUNCATE`.
     pg_user_api = scaleway.databases.User(
         ctx.resource_name("pg-main-user-api"),
         instance_id=pg_instance.id,
         name=pg_api_user_name,
         password=pg_api_password.result,
-        is_admin=True,
+        is_admin=False,
         region=ctx.region,
         opts=ctx.protect_options(),
     )
@@ -819,7 +827,7 @@ def build_data_stack(
         instance_id=pg_instance.id,
         name=pg_worker_user_name,
         password=pg_worker_password.result,
-        is_admin=True,
+        is_admin=False,
         region=ctx.region,
         opts=ctx.protect_options(),
     )
@@ -839,7 +847,7 @@ def build_data_stack(
         instance_id=pg_instance.id,
         user_name=pg_user_worker.name,
         database_name=pg_database.name,
-        permission="all",
+        permission="readwrite",
         region=ctx.region,
         opts=pulumi.ResourceOptions(depends_on=[pg_database, pg_user_worker]),
     )
