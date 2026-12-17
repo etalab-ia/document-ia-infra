@@ -309,8 +309,10 @@ flowchart TB
    pulumi -C stacks/cluster config set --stack staging arc_github_app_id "<APP_ID>"
    pulumi -C stacks/cluster config set --stack staging arc_github_app_installation_id "<INSTALLATION_ID>"
    pulumi -C stacks/cluster config set --stack staging --secret arc_github_app_private_key < private-key.pem
+   # For prod only (required for postgres_analytics direct VPC egress):
+   pulumi -C stacks/cluster config set --stack prod arc_analytics_subnet_cidr "172.16.0.0/24"
    ```
-3. **Bootstrap ARC locally** (repeat for `sandbox` and `prod` once secrets are configured):
+3. **Bootstrap ARC locally** (repeat for `sandbox` and `prod` once secrets are configured; note that `make up stack=cluster env=prod` **must** be executed manually once before the first `deploy-prod.yml` release so `docia-arc-prod` is registered and ready):
    ```bash
    make preview stack=cluster env=staging
    make up stack=cluster env=staging

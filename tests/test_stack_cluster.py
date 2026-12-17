@@ -953,6 +953,31 @@ def test_prod_arc_analytics_subnet_cidr_matches_base_shared_yaml() -> None:
     assert "cluster:arc_analytics_subnet_cidr" not in sandbox_raw["config"]
 
 
+def test_arc_private_key_uses_distinct_salts_and_ciphertexts_per_stack() -> None:
+    """Les 3 stacks cluster utilisent des `encryptionsalt` et ciphertexts `v1:` distincts."""
+    salts: list[str] = []
+    ciphertexts: list[str] = []
+
+    for env in ("staging", "sandbox", "prod"):
+        stack_yaml = _REPO_ROOT / "stacks" / "cluster" / f"Pulumi.{env}.yaml"
+        raw = yaml.safe_load(stack_yaml.read_text(encoding="utf-8"))
+        assert isinstance(raw, dict)
+        salt = raw.get("encryptionsalt")
+        assert isinstance(salt, str) and salt.startswith("v1:")
+        salts.append(salt)
+
+        config = raw.get("config")
+        assert isinstance(config, dict)
+        secret_entry = config.get("cluster:arc_github_app_private_key")
+        assert isinstance(secret_entry, dict)
+        secure_val = secret_entry.get("secure")
+        assert isinstance(secure_val, str) and secure_val.startswith("v1:")
+        ciphertexts.append(secure_val)
+
+    assert len(set(salts)) == 3
+    assert len(set(ciphertexts)) == 3
+
+
 # ---------------------------------------------------------------------------
 # 5. Helpers StackReference (`get_cluster_stack_output`, `get_cluster_stack_secrets`)
 # ---------------------------------------------------------------------------
@@ -1910,6 +1935,78 @@ def test_build_cluster_stack_arc_prod_nominal_and_protect_enabled() -> None:
         assert stack_data["arc_runner_scale_set_name"] == "docia-arc-prod"
 
     run_with_pulumi_mocks(mocks, _check, project="cluster", stack="prod")
+
+
+def test_build_cluster_stack_arc_sandbox_nominal() -> None:
+    """Vérifie ARC en `sandbox` (`docia-arc-sandbox`, `protect=False`, sans egress analytics)."""
+    mocks = DocumentIAMocks()
+    ctx = _cluster_context("sandbox")
+    pem = _synthetic_pem("PRIVATE KEY", "SYNTHETIC_PEM_BODY_SANDBOX_TEST")
+    net_out = _mock_network_output("sandbox", zone="fr-par-1", private_subnet_cidr="172.16.8.0/22")
+    net_sec = _mock_network_secrets("sandbox")
+
+    async def _check() -> None:
+        cfg = ClusterStackConfig(
+            network_env="sandbox",
+            arc=ArcConfig(
+                enabled=True,
+                analytics_subnet_cidr=None,
+                github_app_id="654321",
+                github_app_installation_id="11223344",
+                github_app_private_key=pulumi.Output.secret(pem),
+            ),
+        )
+        resources = build_cluster_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.from_input(net_sec),
+        )
+        await _await_cluster_resources(resources)
+
+        arc = resources["arc"]
+        assert arc is not None
+        assert arc.runner_scale_set_name == "docia-arc-sandbox"
+
+        # protect=False en sandbox sur toutes les ressources ARC
+        assert arc.systems_namespace._protect is False
+        assert arc.runners_namespace._protect is False
+        assert arc.github_app_secret._protect is False
+        assert arc.controller_release._protect is False
+        assert arc.scale_set_release._protect is False
+        for netpol in arc.network_policies.all_policies():
+            assert netpol._protect is False
+
+        # Egress limité à HTTPS public `:443` et `private_subnet_cidr:5432` (pas de 172.16.0.0/24)
+        netpol_runners = next(
+            np.inputs
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+            if np.inputs["metadata"]["name"] == "netpol-arc-runners"
+        )
+        egress = netpol_runners["spec"]["egress"]
+        assert len(egress) == 2
+        assert egress[0] == {
+            "to": [
+                {
+                    "ipBlock": {
+                        "cidr": "0.0.0.0/0",
+                        "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 443}],
+        }
+        assert egress[1] == {
+            "to": [{"ipBlock": {"cidr": "172.16.8.0/22"}}],
+            "ports": [{"protocol": "TCP", "port": 5432}],
+        }
+        assert "172.16.0.0/24" not in json.dumps(egress)
+
+        exported = get_exported_outputs()
+        stack_data = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
+        assert stack_data["arc_runner_scale_set_name"] == "docia-arc-sandbox"
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster", stack="sandbox")
 
 
 @pytest.mark.parametrize(
