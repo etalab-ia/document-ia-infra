@@ -77,9 +77,12 @@ All environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket c
    - **Deliberate operator read-lock (PII protection)**: Under Scaleway Object Storage's native policy model (`Version: "2023-04-17"`), attaching a single `Allow` statement targeting `application_id:<uuid>` (with no second human/operator statement) **deliberately locks out bucket content reads even for human operators in the Scaleway Console** — protecting uploaded citizen documents (PII) — while operators retain only break-glass administrative capability to manage the policy itself (`DeleteBucketPolicy` / `PutBucketPolicy`).
    - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
    - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, autonomous Python stdlib dynamic provider using AWS SigV4 `PutBucketEncryption` without CRC32 checksum headers to work around the `aws-sdk-go-v2` `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) enforces default server-side encryption at rest (**`SSE-ONE` / `SSE-S3` `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`.
-3. **Follow-up Hardening Required Before Production Go-Live (`$PULUMI_STATE_BUCKET`)**:
-   - Because each `s3-app-documentia-<env>` identity carries object-level IAM permissions on project `DocumentIA`, any bucket in `DocumentIA` that has **no** `BucketPolicy` (notably `$PULUMI_STATE_BUCKET`) would otherwise remain reachable by those application identities.
-   - **Action tracked before `prod` launch**: attach an explicit **`Effect: "Deny"` `BucketPolicy`** on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s of `s3-app-documentia-{staging,sandbox,prod}`. Using an explicit `Deny` scoped solely to those 3 application principals blocks all runtime workloads from accessing Pulumi state without blocking human operators or CI pipelines.
+3. **Pulumi State Bucket Isolation (`$PULUMI_STATE_BUCKET` — Closed via Issue #48 / `SEC-01`)**:
+   - Because each `s3-app-documentia-<env>` identity carries object-level IAM permissions on project `DocumentIA`, `$PULUMI_STATE_BUCKET` is explicitly hardened in **`stacks/base` (`env=shared`)** (see [docs/STACK_BASE.md](STACK_BASE.md#35-pulumi-s3-state-bucket-hardening-sec-01)) with:
+     - `scaleway.object.BucketAcl(acl="private", protect=True)`,
+     - `S3BucketServerSideEncryption(sse_algorithm="AES256", protect=True)` (`lib/infra_lib/s3_sse.py`), and
+     - a strict **Allowlist `scaleway.object.BucketPolicy`** (`Version: "2023-04-17"`, `Effect: "Allow"`, `protect=True`) evaluated in intersection (`IAM Policy ∩ BucketPolicy`) authorizing exclusively the encrypted operator/CI principals (`document-ia` and `document-ia-ci`).
+   - All three `s3-app-documentia-{staging,sandbox,prod}` identities — and any future IAM Application created in project `DocumentIA` — are **denied by default (`403 AccessDenied`)** on `$PULUMI_STATE_BUCKET`.
 
 ```mermaid
 sequenceDiagram
@@ -99,8 +102,8 @@ sequenceDiagram
     ProdBkt-->>Pod: 403 AccessDenied (Blocked by BucketPolicy)
 
     Pod->>S3: ListBucket / GetObject -> $PULUMI_STATE_BUCKET
-    S3->>StateBkt: Pre-prod hardening: explicit Effect=Deny for the 3 s3-app application_ids
-    StateBkt-->>Pod: 403 AccessDenied (Blocked by explicit Deny; operators/CI unaffected)
+    S3->>StateBkt: IAM Policy ∩ BucketPolicy (Allowlist in stacks/base: document-ia & document-ia-ci only)
+    StateBkt-->>Pod: 403 AccessDenied (Default-deny; not in state bucket allowlist)
 ```
 
 #### Why a Custom Dynamic Provider for S3 SSE-ONE (`AES256`) Instead of `scaleway.object.BucketServerSideEncryptionConfiguration`?
@@ -215,7 +218,7 @@ pulumi -C stacks/data config set --stack <env> --secret data:s3_access_key "<SCW
 pulumi -C stacks/data config set --stack <env> --secret data:s3_secret_key "<SCW_SECRET_KEY_UUID>"
 ```
 
-4. **Pre-Production Hardening (`$PULUMI_STATE_BUCKET`)**: Before going live in `prod`, attach an explicit `Effect: "Deny"` `BucketPolicy` on `$PULUMI_STATE_BUCKET` targeting the 3 `application_id`s of `s3-app-documentia-{staging,sandbox,prod}` so runtime workloads cannot access Pulumi state while operators and CI remain unaffected.
+4. **Pulumi State Bucket Hardening (`$PULUMI_STATE_BUCKET`, Issue #48 / `SEC-01`)**: Managed declaratively in `stacks/base` (`env=shared`) via an Allowlist `BucketPolicy` (`IAM Policy ∩ BucketPolicy`, default-deny for all `s3-app-documentia-*` workloads), `BucketAcl(private)`, and `S3BucketServerSideEncryption(AES256)` with `protect=True`. See [docs/SECURITY_AND_SECRETS.md](SECURITY_AND_SECRETS.md#managing-the-pulumi-state-bucket-allowlist-sec-01) for allowlist management and break-glass recovery.
 
 ### 4.2 Deployment & Live Smoke-Test Checklist (`staging`, `sandbox`, `prod`)
 
@@ -260,7 +263,7 @@ Verify every Stage Gate criterion before proceeding to Layer 4 (`stacks/apps`):
 2. **S3 Negative Test (CRITICAL — Cross-Environment & State Bucket Isolation)**:
    Using the **exact same credentials** (`s3-app-documentia-staging`):
    - `aws s3 ls s3://documents-documentia-prod --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`** (enforced by `documents-documentia-prod`'s `BucketPolicy`).
-   - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`** (once the pre-production `Effect: "Deny"` `BucketPolicy` targeting the 3 `s3-app-documentia-*` `application_id`s is applied on `$PULUMI_STATE_BUCKET`).
+   - `aws s3 ls s3://$PULUMI_STATE_BUCKET --endpoint-url https://s3.fr-par.scw.cloud` $\rightarrow$ **`403 AccessDenied`** (enforced by `$PULUMI_STATE_BUCKET`'s Allowlist `BucketPolicy` managed in `stacks/base` `env=shared`).
 3. **S3 Lifecycle, Encryption (`SSE-S3`) & ACL**:
    - Confirm `BucketPolicy` lock against operator credentials: `aws s3api get-bucket-lifecycle-configuration` and `aws s3api get-bucket-encryption` are expected to return **`403 AccessDenied`** once the per-bucket `BucketPolicy` is applied (verify `expiration.days = 7` and `abortIncompleteMultipartUploadDays = 1` in `pulumi -C stacks/data stack export --stack <env>`).
    - Confirm **`"ServerSideEncryption": "AES256"`** directly in the response of `PutObject` / `HeadObject` executed with the isolated `s3-app-documentia-staging` credentials from step 1.

@@ -23,6 +23,7 @@ It provisions the **project-wide shared foundation** inside the single Scaleway 
 1. **Shared Regional VPC** (`vpc-documentia-shared`, native Scaleway VPC v2 routing enabled by default, `enable_transitivity=False`, `protect=True`) hosting all non-overlapping Private Networks.
 2. **Scaleway Cockpit v2 & Custom Loki Log Source** (`observability.get_grafana_output` + `observability.get_config_output` + `observability.Source` `logs-documentia-shared`, `type="logs"`, `retention_days=90` for CNIL ≥ 3 months compliance, `protect=True`, alongside `metrics-documentia-shared`, `type="metrics"`, `retention_days=30`, `protect=True`).
 3. **Shared Private Container Registry** (`registry-documentia-shared`, `is_public=False`, `protect=True`).
+4. **Pulumi S3 State Bucket Hardening (`SEC-01`)** on the pre-bootstrapped `$PULUMI_STATE_BUCKET` (created out-of-band by `scripts/bootstrap.sh`, never replaced or deleted by Pulumi): `scaleway.object.BucketAcl` (`acl="private"`, `protect=True`), `S3BucketServerSideEncryption` (`AES256`, `protect=True`), and a strict **Allowlist `scaleway.object.BucketPolicy`** (`Version: "2023-04-17"`, `Effect: "Allow"`, `protect=True`, `depends_on=[state_bucket_acl, state_bucket_sse]`).
 
 > **Note (DINUM Organization IAM Governance):** In the DINUM Scaleway Organization, organization-level IAM Applications (`scaleway.iam.Application`, `Policy`, `ApiKey`) are **pre-created by the DINUM organization administrator** — Pulumi operators do not hold organization-level `IAMManager` privileges. Consequently, `stacks/base` creates **zero** `scaleway:iam/*` and **zero** `scaleway:secrets/*` resources. The GitHub Actions CI push IAM Application (`ci-registry-documentia-shared`, with policy `ContainerRegistryFullAccess` scoped strictly to Project `DocumentIA`) is provisioned out-of-band by the DINUM organization administrator.
 
@@ -45,6 +46,10 @@ flowchart LR
 
     REG["scaleway.registry.Namespace<br/>registry-documentia-shared (is_public=False, protect=True)"] --> OUT
 
+    SEC_CFG["Pulumi.shared.yaml (Encrypted Secrets)<br/>state_bucket_name + state_bucket_allowed_principals"] --> S_ACL["scaleway.object.BucketAcl<br/>state-bucket-acl (private, protect=True)"]
+    SEC_CFG --> S_SSE["S3BucketServerSideEncryption<br/>state-bucket-sse (AES256, protect=True)"]
+    S_ACL & S_SSE --> S_POL["scaleway.object.BucketPolicy<br/>state-bucket-policy (Allowlist 2023-04-17, protect=True)"]
+
     VPC --> OUT[["Export: BaseStackOutput<br/>(stack_data — 9 keys, 100% non-sensitive)"]]
 ```
 
@@ -62,6 +67,8 @@ flowchart LR
 | `base:boundary_subnet_cidrs.prod` | `172.16.12.0/22` | Private Network for `prod` (`stacks/network`) |
 | `base:cockpit_logs_retention_days` | `90` | Retention window (days) for custom application Loki logs (CNIL ≥ 3 months compliance, zero PPI) |
 | `base:cockpit_metrics_retention_days` | `30` | Retention window (days) for custom Prometheus metrics |
+| `base:state_bucket_name` *(secret)* | `secure: v1:...` | Encrypted Pulumi S3 state bucket name (`DNS-1123` strict, fail-closed consistency check against `PULUMI_STATE_BUCKET` when set in env) |
+| `base:state_bucket_allowed_principals` *(secret)* | `secure: v1:...` | Encrypted JSON array of authorized Scaleway IAM principals (`application_id:<uuid>` or `user_id:<uuid>`, non-empty, zero duplicates, redacted errors) |
 
 Before any Scaleway resource is created, `build_base_stack()` and `validate_ipam_config()` enforce:
 - **Singleton environment guard**: `ctx.env == "shared"` is mandatory.
@@ -94,6 +101,9 @@ Because `stacks/base` runs with `env="shared"` (`ctx.is_prod == False`), it expl
 | `logs_source` (`logs-documentia-shared`) | `True` | Protects 90-day production Loki log history (CNIL ≥ 3 months compliance) and ingestion endpoints |
 | `metrics_source` (`metrics-documentia-shared`) | `True` | Protects 30-day Prometheus metrics history and remote-write ingestion endpoints |
 | `registry` (`registry-documentia-shared`) | `True` | Protects all production container images against accidental deletion or namespace recreation |
+| `state_bucket_acl` (`state-bucket-acl-documentia-shared`) | `True` | Enforces `acl="private"` on `$PULUMI_STATE_BUCKET` |
+| `state_bucket_sse` (`state-bucket-sse-documentia-shared`) | `True` | Enforces default `SSE-S3` (`AES256`) encryption at rest on `$PULUMI_STATE_BUCKET` |
+| `state_bucket_policy` (`state-bucket-policy-documentia-shared`) | `True` | Enforces Allowlist `BucketPolicy` (`IAM Policy ∩ BucketPolicy`) locking out all runtime `s3-app-documentia-*` workloads |
 
 ### 3.3 Scaleway Cockpit v2 & Application Logs
 
@@ -111,7 +121,18 @@ In `pulumiverse-scaleway >= 1.62`, Scaleway Cockpit is automatically provisioned
   - In the DINUM Scaleway Organization, IAM Applications are created and managed exclusively by the **DINUM organization administrator** (Pulumi has no organization-level `IAMManager` permission).
   - The pre-created IAM Application `ci-registry-documentia-shared` — granted policy `ContainerRegistryFullAccess` scoped strictly to Project `DocumentIA` — is **exclusively reserved for GitHub Actions CI image pushes**.
   - **NEVER reuse `ci-registry-documentia-shared` credentials as a Kubernetes `imagePullSecret`**. `ContainerRegistryFullAccess` allows overwriting production tags or deleting images; a compromised pod in `staging` or `sandbox` could poison `prod` images. Downstream cluster stacks (`stacks/cluster`) MUST use dedicated per-environment IAM identities granted **`ContainerRegistryReadOnly`** only.
-- **Zero secrets in `stacks/base`**: `stacks/base` creates no `scaleway:iam/*` or `scaleway:secrets/*` resources and does **not** export `stack_secrets`.
+- **Zero exported secrets in `stacks/base`**: `stacks/base` creates no `scaleway:iam/*` or `scaleway:secrets/*` resources and does **not** export `stack_secrets` (its `BaseStackOutput` remains 100% non-sensitive; the two encrypted config keys for `$PULUMI_STATE_BUCKET` stay internal to the S3 hardening resources with `additional_secret_outputs`).
+
+### 3.5 Pulumi S3 State Bucket Hardening (`SEC-01`)
+
+To close the cross-environment state access vector inside the single Scaleway Project (`DocumentIA`), `stacks/base` hardens the pre-existing `$PULUMI_STATE_BUCKET` without owning the `scaleway.object.Bucket` resource itself (avoiding bootstrap cycles and replacement risk):
+
+- **Encrypted plan-time inputs**: `base:state_bucket_name` (`require_secret`) and `base:state_bucket_allowed_principals` (`require_secret_object`, single encrypted JSON array `secure: v1:...`) are validated fail-closed with **100% redacted error messages** (strict DNS-1123 bucket name, fail-closed consistency check against `os.environ["PULUMI_STATE_BUCKET"]` when defined, strict RFC 4122 UUIDs prefixed by `application_id:` or `user_id:`, rejection of wildcards/nil UUIDs/duplicates, canonical sorting for zero spurious diffs).
+- **Allowlist `BucketPolicy` (`Version: "2023-04-17"`, `Effect: "Allow"`, 2 statements)**:
+  - `AllowPulumiStateBucketManagement` (`Resource: [<bucket>]`): `s3:ListBucket`, `s3:GetBucketLocation`, `s3:ListBucketMultipartUploads`, `s3:ListBucketVersions`, `s3:GetBucketVersioning`, `s3:PutBucketVersioning`, `s3:GetBucketAcl`, `s3:PutBucketAcl`, `s3:GetEncryptionConfiguration`, `s3:PutEncryptionConfiguration`.
+  - `AllowPulumiStateObjectOperations` (`Resource: [<bucket>/*]`): `s3:GetObject`, `s3:GetObjectVersion`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`.
+  - **Explicitly excluded** (defense in depth): `s3:DeleteObjectVersion` (protects versioned state history from purge), `s3:PutObjectAcl`, and `s3:PutLifecycleConfiguration`.
+- **Anti-lockout ordering**: `state_bucket_policy` declares `depends_on=[state_bucket_acl, state_bucket_sse]` so ACL and SSE-S3 are always applied before the allowlist policy, while bucket-level `Get/PutBucketAcl`, `Get/PutEncryptionConfiguration`, and `Get/PutBucketVersioning` actions keep `make refresh stack=base env=shared` and idempotent `make bootstrap` runs working for authorized principals (`document-ia` and `document-ia-ci`).
 
 ---
 
@@ -142,7 +163,7 @@ Every field in `BaseStackOutput` (9 fields) is strictly non-sensitive (`is_secre
 
 The developer executing `make up stack=base env=shared` with their personal IAM key (ADR-005) needs **project-scoped permissions only** on Project **`DocumentIA`** (no organization-level `IAMManager` permission is required):
 
-- **Project `DocumentIA`**: `VPCFullAccess`, `ContainerRegistryFullAccess`, `ObservabilityFullAccess`, plus Pulumi S3 state bucket access.
+- **Project `DocumentIA`**: `VPCFullAccess`, `ContainerRegistryFullAccess`, `ObservabilityFullAccess`, and `ObjectStorageFullAccess` (required for `BucketAcl`, `S3BucketServerSideEncryption`, `BucketPolicy`, and break-glass `DeleteBucketPolicy` on `$PULUMI_STATE_BUCKET`).
 
 ### 5.2 Deployment & Live Smoke-Test Checklist
 
@@ -164,7 +185,10 @@ Verify each Stage Gate criterion:
    - `scw registry namespace list region=fr-par` confirms `registry-documentia-shared` with `is_public: false`.
    - Test `docker login rg.fr-par.scw.cloud -u nologin --password-stdin` using the API key provisioned by the DINUM organization administrator for `ci-registry-documentia-shared`.
 4. **Cockpit & Loki**: Open `cockpit_grafana_url` via Scaleway IAM SSO and confirm the custom `logs-documentia-shared` Loki datasource is listed.
-5. **Idempotence (0 diff)**: Re-run `make preview stack=base env=shared` and confirm **0 resources to create/update/replace/delete**.
+5. **Pulumi State Bucket Isolation (`SEC-01`)**:
+   - Run `make refresh stack=base env=shared` (confirms `GetBucketAcl`, `GetBucketPolicy`, and S3 backend R/W remain operational for `document-ia`).
+   - Using `s3-app-documentia-staging` credentials, verify `aws s3 ls "s3://${PULUMI_STATE_BUCKET}" --endpoint-url https://s3.fr-par.scw.cloud` returns **`403 AccessDenied`**.
+6. **Idempotence (0 diff)**: Re-run `make preview stack=base env=shared` and confirm **0 resources to create/update/replace/delete**.
 
 ### 5.3 CI Registry API Key Rotation Procedure
 

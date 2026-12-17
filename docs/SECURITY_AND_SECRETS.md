@@ -94,8 +94,55 @@ Standard S3 requests (`ListBuckets`, `CreateBucket`, `GetObject`, `PutObject`) d
 3. If the developer had access to `PULUMI_CONFIG_PASSPHRASE` and prod secrets, consider rotating the passphrase (`pulumi stack change-secrets-provider passphrase` per stack) and updating `/pulumi/config` in Scaleway Secret Manager.
 
 ### Protecting Pulumi State
-* The state bucket has **Object Versioning enabled** (`scripts/bootstrap.sh`), allowing point-in-time recovery of `.pulumi/stacks/<project>/<env>.json` if state corruption ever occurs.
+* **`scripts/bootstrap.sh` (idempotent baseline)**: Enables **Object Versioning**, applies **`acl="private"`**, and enables default **`SSE-S3` (`AES256`)** server-side encryption at rest on `$PULUMI_STATE_BUCKET`.
+* **`stacks/base` (`env=shared`, Issue #48 / `SEC-01`)**: Enforces `scaleway.object.BucketAcl(acl="private")`, `S3BucketServerSideEncryption(sse_algorithm="AES256")`, and a strict **Allowlist `scaleway.object.BucketPolicy`** (`Version: "2023-04-17"`, `Effect: "Allow"`, `protect=True`) evaluated in intersection (`IAM Policy ∩ BucketPolicy`).
+  * **Authorized principals**: exclusively the local IAM Application (`document-ia`) and the CI/CD IAM Application (`document-ia-ci`), stored encrypted via `pulumi config set --secret` in `stacks/base/Pulumi.shared.yaml` (zero plaintext UUIDs or bucket names in Git).
+  * **Blocked by default (`403 AccessDenied`)**: `s3-app-documentia-{staging,sandbox,prod}` and any other IAM identity in project `DocumentIA` not explicitly listed in `base:state_bucket_allowed_principals`.
+  * **History protection**: `s3:DeleteObjectVersion` is intentionally omitted from the allowlist so versioned state history cannot be purged through normal backend credentials.
 * The `/pulumi/config` secret is created with **`protected=true`** in Scaleway Secret Manager to prevent accidental deletion.
+
+### Managing the Pulumi State Bucket Allowlist (`SEC-01`)
+1. **Retrieve target Scaleway IAM Application UUIDs** (never commit plaintext UUIDs to Git):
+   ```bash
+   scw iam application list
+   ```
+2. **Update the encrypted allowlist in `stacks/base/Pulumi.shared.yaml`** (single encrypted JSON array — Option A):
+   ```bash
+   pulumi -C stacks/base config set --stack shared --secret \
+     base:state_bucket_name "$PULUMI_STATE_BUCKET"
+   pulumi -C stacks/base config set --stack shared --secret \
+     base:state_bucket_allowed_principals '["application_id:<UUID_DOCUMENT_IA>","application_id:<UUID_DOCUMENT_IA_CI>"]'
+   ```
+3. **Anti-lockout rule when removing or rotating an identity**:
+   * **Never remove the currently executing principal** in the same `pulumi up` run: `PutBucketPolicy` takes effect immediately before Pulumi writes the updated state checkpoint (`PutObject`) and releases `.pulumi/locks/...` (`DeleteObject`).
+   * Always **add** the replacement identity first (`make up stack=base env=shared`), switch execution to an identity already present in the allowlist, and only then remove the old identity.
+4. **Preview, apply & verify**:
+   ```bash
+   make preview stack=base env=shared   # Confirm in-place ~ update on state-bucket-policy (0 replace/delete)
+   make up stack=base env=shared
+   make refresh stack=base env=shared   # Confirms GetBucketAcl + GetBucketPolicy + backend R/W
+   ```
+
+### Break-Glass Recovery (`DeleteBucketPolicy` on `$PULUMI_STATE_BUCKET`)
+If an allowlist misconfiguration ever blocks S3 state backend operations (requires a Scaleway admin / operator with `ObjectStorageFullAccess` on project `DocumentIA`):
+1. **Remove the `BucketPolicy` out-of-band**:
+   ```bash
+   aws --profile scw-pulumi-backend \
+     --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud" \
+     --region "${SCW_DEFAULT_REGION}" \
+     s3api delete-bucket-policy --bucket "${PULUMI_STATE_BUCKET}"
+   ```
+2. **Inspect and clear any orphaned Pulumi state lock** (if lockout occurred mid-`up`):
+   ```bash
+   aws --profile scw-pulumi-backend \
+     --endpoint-url "https://s3.${SCW_DEFAULT_REGION}.scw.cloud" \
+     --region "${SCW_DEFAULT_REGION}" \
+     s3 ls "s3://${PULUMI_STATE_BUCKET}/.pulumi/locks/" --recursive
+   # If a stale lock remains:
+   pulumi -C stacks/base cancel --stack shared
+   ```
+3. **Fix `base:state_bucket_allowed_principals`**, resync state (`make refresh stack=base env=shared`), and **immediately re-apply** the allowlist (`make up stack=base env=shared`).
+4. **Mandatory post-recovery verification** before closing the break-glass window: confirm `aws s3api get-bucket-policy` returns the restored allowlist and that `s3-app-documentia-staging` receives `403 AccessDenied` on `$PULUMI_STATE_BUCKET`.
 
 ---
 

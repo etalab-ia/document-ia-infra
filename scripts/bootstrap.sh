@@ -40,6 +40,10 @@ if [ -z "$BUCKET_NAME" ]; then
   fi
 fi
 
+# Défense en profondeur : compatibilité Scaleway Object Storage avec AWS CLI v2 / SDK récents
+export AWS_REQUEST_CHECKSUM_CALCULATION="${AWS_REQUEST_CHECKSUM_CALCULATION:-when_required}"
+export AWS_RESPONSE_CHECKSUM_VALIDATION="${AWS_RESPONSE_CHECKSUM_VALIDATION:-when_required}"
+
 S3_ENDPOINT="https://s3.${SCW_DEFAULT_REGION}.scw.cloud"
 AWS_CMD=(aws --profile scw-pulumi-backend --endpoint-url "$S3_ENDPOINT" --region "$SCW_DEFAULT_REGION")
 
@@ -51,7 +55,7 @@ echo "   • Vault   : ${SCW_VAULT_SECRET_PATH}/${SCW_VAULT_SECRET_NAME}"
 echo ""
 
 # -----------------------------------------------------------------------------
-# 1. Bucket Scaleway Object Storage pour le state Pulumi (avec versioning)
+# 1. Bucket Scaleway Object Storage pour le state Pulumi (ACL + versioning + SSE)
 # -----------------------------------------------------------------------------
 echo "1️⃣  Vérification du bucket S3 '${BUCKET_NAME}'..."
 if "${AWS_CMD[@]}" s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
@@ -64,11 +68,23 @@ else
   echo "   ✅ Bucket créé."
 fi
 
+echo "   🔒 Application de l'ACL 'private' sur '${BUCKET_NAME}'..."
+"${AWS_CMD[@]}" s3api put-bucket-acl \
+  --bucket "${BUCKET_NAME}" \
+  --acl private
+echo "   ✅ ACL 'private' appliquée."
+
 echo "   🔒 Activation du versioning sur '${BUCKET_NAME}'..."
 "${AWS_CMD[@]}" s3api put-bucket-versioning \
   --bucket "${BUCKET_NAME}" \
   --versioning-configuration Status=Enabled
 echo "   ✅ Versioning activé."
+
+echo "   🔒 Activation du chiffrement SSE-S3 (AES256) sur '${BUCKET_NAME}'..."
+"${AWS_CMD[@]}" s3api put-bucket-encryption \
+  --bucket "${BUCKET_NAME}" \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+echo "   ✅ Chiffrement SSE-S3 (AES256) activé."
 
 # -----------------------------------------------------------------------------
 # 2. Secret Scaleway Secret Manager (type: key_value) :
