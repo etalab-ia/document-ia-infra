@@ -132,12 +132,12 @@ def _validate_helm_version(version: str, chart_name: str) -> None:
 
 
 def _validate_analytics_subnet_cidr(raw_cidr: object, *, env: str) -> str:
-    """Valide `arc_analytics_subnet_cidr` (RFC 1918 strict, autorisé uniquement en `staging`)."""
-    if env != "staging":
+    """Valide `arc_analytics_subnet_cidr` (RFC 1918 strict, autorisé uniquement en `prod`)."""
+    if env != "prod":
         raise ValueError(
             "Garde-fou environnement : arc_analytics_subnet_cidr est uniquement autorisé en "
-            f"'staging' (rejeté en {env!r} : l'instance pg-analytics n'est accessible que "
-            "depuis 'staging')."
+            f"'prod' (rejeté en {env!r} : seul le déploiement 'prod' exécute "
+            "postgres_analytics)."
         )
     if not isinstance(raw_cidr, str) or not raw_cidr.strip() or "/" not in raw_cidr:
         raise ValueError(
@@ -553,7 +553,7 @@ def _create_arc_network_policies(
         ),
     ]
     if analytics_subnet_cidr is not None:
-        # 3. PostgreSQL analytics (staging uniquement : pg-analytics :5432)
+        # 3. PostgreSQL analytics (prod uniquement : pg-analytics :5432)
         egress_rules.append(
             k8s.networking.v1.NetworkPolicyEgressRuleArgs(
                 to=[

@@ -46,7 +46,7 @@ jobs:
     secrets: inherit
     with:
       github_environment: production
-      arc_runner: docia-arc-staging
+      arc_runner: docia-arc-prod
       checkout_ref: ${{ needs.verify-release-tag.outputs.verified_sha }}
 
   deploy-prod:

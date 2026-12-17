@@ -9,10 +9,10 @@ on:
         type: string
         default: production
       arc_runner:
-        description: "Label du runner ARC pour postgres_analytics (docia-arc-staging par défaut)"
+        description: "Label du runner ARC pour postgres_analytics (docia-arc-prod par défaut)"
         required: false
         type: string
-        default: docia-arc-staging
+        default: docia-arc-prod
       checkout_ref:
         description: "Référence Git à extraire (SHA ou tag de release)"
         required: false
