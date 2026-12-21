@@ -43,6 +43,7 @@ class DataStackSecrets(TypedDict):
     pg_main_api_password: str
     pg_main_worker_password: str
     pg_main_evals_password: str
+    pg_ca_certificate: str
     redis_username: str
     redis_password: str
     redis_ca_cert: str

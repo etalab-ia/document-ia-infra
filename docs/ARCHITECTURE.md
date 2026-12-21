@@ -1408,7 +1408,7 @@ flowchart LR
     REF_BASE --> VPC_ACL_V6["scaleway.network.Acl (IPv6, protect=True)<br/>(is_ipv6=True, default_policy='drop', rules=[])"]
 
     ACL & DB & VPC_ACL_V4 & VPC_ACL_V6 --> OUT[["Export: AnalyticsStackOutput<br/>(stack_data)"]]
-    RDB --> OUT_SEC[["Export: AnalyticsStackSecrets<br/>(stack_secrets — encrypted admin password)"]]
+    RDB --> OUT_SEC[["Export: AnalyticsStackSecrets<br/>(stack_secrets — 2 encrypted keys: admin password + RDB CA PEM)"]]
 ```
 
 ##### Typed Output Contracts (`stacks/analytics/outputs.py`)
@@ -1426,6 +1426,7 @@ class AnalyticsStackOutput(TypedDict):
 
 class AnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.secret(...) under stack_secrets
     analytics_db_admin_password: str
+    pg_ca_certificate: str            # Scaleway Managed PostgreSQL RDB TLS CA PEM (SEC-06)
 ```
 
 #### 5.5.2. Layer 1B-2 — `stacks/postgres_analytics` (SQL Schemas & RBAC)
@@ -1565,7 +1566,7 @@ flowchart LR
 
     REF_NET --> PG & REDIS
     BKT_ACL & BKT_POL & PG_ACL & PG_USRS & REDIS & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 22 non-sensitive keys)"]]
-    CFG_IAM & PG_USRS & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 9 encrypted keys)"]]
+    CFG_IAM & PG & PG_USRS & REDIS --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 10 encrypted keys)"]]
 ```
 
 #### Typed Output Contracts (`stacks/data/outputs.py`)
@@ -1603,6 +1604,7 @@ class DataStackSecrets(TypedDict):    # Exported via pulumi.Output.secret(...) u
     pg_main_api_password: str
     pg_main_worker_password: str
     pg_main_evals_password: str
+    pg_ca_certificate: str            # Scaleway Managed PostgreSQL RDB TLS CA PEM (SEC-06)
     redis_username: str
     redis_password: str
     redis_ca_cert: str                # Scaleway Managed Redis TLS CA certificate (for apps + KEDA TriggerAuthentication)

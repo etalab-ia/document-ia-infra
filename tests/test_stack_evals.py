@@ -66,6 +66,7 @@ from evals.workloads import (
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackSecrets
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DEFAULT_MOCK_REDIS_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
@@ -217,6 +218,7 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "pg_main_api_password": _synthetic_secret("mock-pg-api", 2),
         "pg_main_worker_password": _synthetic_secret("mock-pg-worker", 2),
         "pg_main_evals_password": _synthetic_uri_reserved_token(f"evals-{env}"),
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
         "redis_username": f"docia_{env}_redis",
         "redis_password": _synthetic_secret("mock-redis", 2),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,

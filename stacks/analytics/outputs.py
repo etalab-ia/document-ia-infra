@@ -23,6 +23,7 @@ class AnalyticsStackSecrets(TypedDict):
     """Contrat d'outputs sensibles exportés par `stacks/analytics` sous `stack_secrets`."""
 
     analytics_db_admin_password: str
+    pg_ca_certificate: str
 
 
 def get_analytics_stack_output(env: str = "shared") -> pulumi.Output[AnalyticsStackOutput]:

@@ -53,7 +53,7 @@ flowchart LR
     end
 
     ACL & SSE & POL & PG_ACL & PG_USRS & R_CL & REF_ANA --> OUT[["Export: DataStackOutput<br/>(stack_data — 22 non-sensitive keys)"]]
-    CFG & PG_PWD & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 9 encrypted keys)"]]
+    CFG & PG_PWD & PG_INST & R_PWD & R_CL --> OUT_SEC[["Export: DataStackSecrets<br/>(stack_secrets — 10 encrypted keys)"]]
 ```
 
 ---
@@ -125,7 +125,7 @@ sequenceDiagram
 
 - **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
 - **GDPR-aligned backups (`EVENT_STORE_PPI_RETENTION_DAYS=7`)**: `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_retention=7` (any value `> 7` or `< 1` is rejected at plan-time), and `backup_schedule_frequency=6` hours in `prod` (`<= 12` enforced in `prod`) / `24` hours in non-prod.
-- **Storage & Encryption**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time).
+- **Storage, Encryption, Connection Audit Logs & TLS CA Export (`SEC-06` Phase 1)**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time). Engine settings enforce `settings={"log_connections": "on", "log_disconnections": "on"}` (PostgreSQL 16 `SIGHUP` reload, no instance replacement) for connection/disconnection audit logging. The per-instance Scaleway RDB CA certificate (`pg_instance.certificate`, validated as a non-empty PEM `-----BEGIN CERTIFICATE-----` block) is exported strictly inside encrypted `DataStackSecrets.pg_ca_certificate` to prepare `verify-ca` enforcement in `stacks/apps` (Phase 2 tracked in [#71](https://github.com/etalab-ia/document-ia-infra/issues/71), blocked by [etalab-ia/document-ia#324](https://github.com/etalab-ia/document-ia/issues/324)).
 - **Distinct `admin`, `api`, `worker`, and `evals` accounts (Option 5B — Zero SSH Tunnel)**:
   - `docia_<env>_admin`: initial RDB instance admin user; its generated 32-character URL-safe password remains strictly in the encrypted Pulumi state and is **never exported** in `DataStackSecrets`.
   - **Strict Least-Privilege Application Roles (`SEC-05` — All `is_admin=False`)**: None of the application roles (`docia_<env>_api`, `docia_<env>_worker`, `docia_<env>_evals`) are members of the Scaleway managed `rdb` admin group (`is_admin=False`, zero `CREATEROLE` / `CREATEDB` / cross-database admin capabilities; all protected with `protect=True` in `prod`):
@@ -186,13 +186,14 @@ class DataStackOutput(TypedDict):
 
 
 class DataStackSecrets(TypedDict):
-    """9 encrypted keys exported under `stack_secrets` (`pulumi.Output.secret`)."""
+    """10 encrypted keys exported under `stack_secrets` (`pulumi.Output.secret`)."""
     s3_iam_application_id: str        # DINUM IAM Application UUID (encrypted)
     s3_access_key: str
     s3_secret_key: str
     pg_main_api_password: str
     pg_main_worker_password: str
     pg_main_evals_password: str
+    pg_ca_certificate: str            # Scaleway Managed PostgreSQL RDB TLS CA PEM (SEC-06)
     redis_username: str               # docia_<env>_redis
     redis_password: str
     redis_ca_cert: str                # Scaleway Managed Redis TLS CA PEM

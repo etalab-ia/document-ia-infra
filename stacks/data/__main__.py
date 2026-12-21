@@ -58,6 +58,10 @@ _DEFAULT_PG_BACKUP_RETENTION_DAYS = 7
 _MIN_PG_BACKUP_RETENTION_DAYS = 1
 _MAX_PG_BACKUP_RETENTION_DAYS = 7
 _DEFAULT_PG_PORT = 5432
+_REQUIRED_PG_SETTINGS: dict[str, str] = {
+    "log_connections": "on",
+    "log_disconnections": "on",
+}
 
 _DEFAULT_REDIS_VERSION = "8.6.6"
 _MIN_REDIS_MAJOR_VERSION = 7
@@ -582,29 +586,34 @@ def _extract_redis_port(
     return _validate_tcp_port(raw_port, "le cluster Redis")
 
 
-def _validate_redis_ca_cert(raw_cert: object) -> str:
-    """Valide que le certificat CA TLS Redis est un bloc PEM complet non vide."""
+def _validate_pem_ca_cert(raw_cert: object, label: str) -> str:
+    """Valide qu'un certificat CA est un bloc PEM complet non vide (valeur masquée en erreur)."""
     begin_marker = "-----BEGIN CERTIFICATE-----"
     end_marker = "-----END CERTIFICATE-----"
     if not isinstance(raw_cert, str):
         raise ValueError(
-            "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r})."
+            f"Certificat CA {label} absent ou invalide (attendu un bloc PEM complet "
+            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
         )
     begin_idx = raw_cert.find(begin_marker)
     end_idx = raw_cert.find(end_marker)
     if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
         raise ValueError(
-            "Certificat CA TLS Redis absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r})."
+            f"Certificat CA {label} absent ou invalide (attendu un bloc PEM complet "
+            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
         )
     body = raw_cert[begin_idx + len(begin_marker) : end_idx]
     if not body.strip():
         raise ValueError(
-            "Certificat CA TLS Redis absent ou invalide (corps PEM vide entre "
-            f"{begin_marker!r} et {end_marker!r})."
+            f"Certificat CA {label} absent ou invalide (corps PEM vide entre "
+            f"{begin_marker!r} et {end_marker!r}, valeur masquée)."
         )
     return raw_cert.strip()
+
+
+def _validate_redis_ca_cert(raw_cert: object) -> str:
+    """Valide que le certificat CA TLS Redis est un bloc PEM complet non vide."""
+    return _validate_pem_ca_cert(raw_cert, "TLS Redis")
 
 
 def _build_bucket_policy_json(env: str, bucket_name: str, application_id: str) -> str:
@@ -783,6 +792,7 @@ def build_data_stack(
         backup_same_region=True,
         backup_schedule_frequency=cfg.pg_backup_schedule_frequency,
         backup_schedule_retention=cfg.pg_backup_schedule_retention,
+        settings=dict(_REQUIRED_PG_SETTINGS),
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),
@@ -883,6 +893,9 @@ def build_data_stack(
 
     pg_main_private_host = pg_instance.private_network.apply(_extract_pg_private_ip)
     pg_main_port = pg_instance.private_network.apply(_extract_pg_private_port)
+    pg_ca_certificate = pulumi.Output.secret(
+        pg_instance.certificate.apply(lambda cert: _validate_pem_ca_cert(cert, "PostgreSQL Main"))
+    )
 
     # 3. Managed Redis 8.6.6 (>= 7.0, 100% privé, TLS & noeviction)
     redis_username = f"docia_{ctx.env}_redis"
@@ -914,7 +927,7 @@ def build_data_stack(
     redis_port = redis_cluster.private_networks.apply(_extract_redis_port)
     redis_ca_cert = redis_cluster.certificate.apply(_validate_redis_ca_cert)
 
-    # 4. Export des contrats typés `stack_data` (22 clés non sensibles) & `stack_secrets` (9 clés)
+    # 4. Export des contrats typés `stack_data` (22 clés non sensibles) & `stack_secrets` (10 clés)
     stack_data: dict[str, Any] = {
         "env": ctx.env,
         "network_boundary": cfg.network_env,
@@ -952,6 +965,7 @@ def build_data_stack(
         "pg_main_api_password": pg_api_password.result,
         "pg_main_worker_password": pg_worker_password.result,
         "pg_main_evals_password": pg_evals_password.result,
+        "pg_ca_certificate": pg_ca_certificate,
         "redis_username": redis_username,
         "redis_password": redis_password.result,
         "redis_ca_cert": redis_ca_cert,

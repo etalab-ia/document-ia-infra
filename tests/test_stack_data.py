@@ -28,6 +28,7 @@ from data.__main__ import (
     DataStackConfig,
     _extract_pg_private_port,
     _extract_redis_port,
+    _validate_pem_ca_cert,
     _validate_redis_ca_cert,
     _validate_tcp_port,
     build_data_stack,
@@ -38,6 +39,7 @@ from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackOutput
 from postgres_analytics import PostgresAnalyticsStackOutput
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DEFAULT_MOCK_REDIS_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
@@ -526,6 +528,10 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert pg.inputs["backupSameRegion"] is True
         assert pg.inputs["backupScheduleFrequency"] == 24
         assert pg.inputs["backupScheduleRetention"] == 7
+        assert pg.inputs["settings"] == {
+            "log_connections": "on",
+            "log_disconnections": "on",
+        }
 
         pg_acl = mocks.find_resource("pg-main-acl-documentia-staging")
         assert pg_acl is not None
@@ -596,7 +602,7 @@ def test_build_data_stack_staging_topology_a() -> None:
         ):
             assert getattr(resources[res_key], "_protect", False) is False, res_key
 
-        # 5. Contrats d'outputs `stack_data` (22 clés non sensibles) & `stack_secrets` (9 clés)
+        # 5. Contrats d'outputs `stack_data` (22 clés non sensibles) & `stack_secrets` (10 clés)
         assert set(data_out.keys()) == set(DataStackOutput.__annotations__)
         assert len(data_out) == 22
         assert data_out["env"] == "staging"
@@ -621,13 +627,15 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert data_out["analytics_db_user"] == "docia_staging_analytics"
 
         assert set(secrets_out.keys()) == set(DataStackSecrets.__annotations__)
-        assert len(secrets_out) == 9
+        assert len(secrets_out) == 10
         assert secrets_out["s3_iam_application_id"] == _TEST_APP_ID
         assert secrets_out["s3_access_key"] == _TEST_ACCESS_KEY
         assert secrets_out["s3_secret_key"] == _TEST_SECRET_KEY
         assert secrets_out["pg_main_api_password"].startswith("mock-password-")
         assert secrets_out["pg_main_worker_password"].startswith("mock-password-")
         assert secrets_out["pg_main_evals_password"].startswith("mock-password-")
+        assert secrets_out["pg_ca_certificate"] == DEFAULT_MOCK_PG_CA_CERT
+        assert await is_output_secret(resources["stack_secrets"]["pg_ca_certificate"]) is True
         assert secrets_out["redis_username"] == "docia_staging_redis"
         assert secrets_out["redis_password"].startswith("mock-password-")
         assert "-----BEGIN CERTIFICATE-----" in secrets_out["redis_ca_cert"]
@@ -800,6 +808,7 @@ def test_build_data_stack_rejects_public_pg_ip() -> None:
             "ip": "198.51.100.10",
             "port": 5432,
         }
+        state["certificate"] = DEFAULT_MOCK_PG_CA_CERT
         return f"fr-par/{args.name}-id", state
 
     mocks = DocumentIAMocks(
@@ -939,6 +948,7 @@ def test_data_stack_output_and_secrets_helpers() -> None:
         "pg_main_api_password": "mock-api-password",
         "pg_main_worker_password": "mock-worker-password",
         "pg_main_evals_password": "mock-evals-password",
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
         "redis_username": "docia_staging_redis",
         "redis_password": "mock-redis-password",
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
@@ -958,6 +968,7 @@ def test_data_stack_output_and_secrets_helpers() -> None:
         assert await is_output_secret(sec_out) is True
         sec = await resolve_output(sec_out)
         assert sec["s3_iam_application_id"] == _TEST_APP_ID
+        assert sec["pg_ca_certificate"] == DEFAULT_MOCK_PG_CA_CERT
         assert sec["redis_ca_cert"] == DEFAULT_MOCK_REDIS_CA_CERT
 
     run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
@@ -1102,6 +1113,67 @@ def test_evals_password_override_special_matches_scaleway_and_never_percent_enco
 def test_validate_redis_ca_cert_rejects_empty_or_inverted_pem(bad_pem: str) -> None:
     with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
         _validate_redis_ca_cert(bad_pem)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "   ",
+        "not-a-pem-certificate-SENSITIVE_LEAK_MARKER",
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANtruncated",
+        "-----END CERTIFICATE-----\nMIIBIjAN\n-----BEGIN CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n   \n\t  \n-----END CERTIFICATE-----",
+        None,
+        12345,
+    ],
+)
+def test_validate_pem_ca_cert_rejects_invalid_pg_cert_without_leaking(bad_cert: object) -> None:
+    with pytest.raises(
+        ValueError, match="Certificat CA PostgreSQL Main absent ou invalide"
+    ) as exc_info:
+        _validate_pem_ca_cert(bad_cert, "PostgreSQL Main")
+    assert "SENSITIVE_LEAK_MARKER" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "not-a-pem-certificate-PG_LEAK_SENTINEL",
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANtruncated",
+    ],
+)
+def test_build_data_stack_rejects_invalid_pg_ca_cert(bad_cert: str) -> None:
+    def _bad_cert_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
+        state = dict(args.inputs or {})
+        state["privateNetwork"] = {
+            "pnId": "fr-par/pn-id",
+            "enableIpam": True,
+            "ip": "172.16.0.10",
+            "port": 5432,
+        }
+        state["certificate"] = bad_cert
+        return f"fr-par/{args.name}-id", state
+
+    mocks = DocumentIAMocks(
+        resource_handlers={"scaleway:databases/instance:Instance": _bad_cert_pg},
+    )
+
+    def _run() -> None:
+        build_data_stack(
+            _data_ctx(),
+            _valid_cfg(),
+            pulumi.Output.from_input(_mock_network_output()),
+            pulumi.Output.from_input(_mock_pg_analytics_output()),
+        )
+
+    with pytest.raises(
+        ValueError, match="Certificat CA PostgreSQL Main absent ou invalide"
+    ) as exc_info:
+        run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
+    assert "PG_LEAK_SENTINEL" not in str(exc_info.value)
 
 
 # ===========================================================================

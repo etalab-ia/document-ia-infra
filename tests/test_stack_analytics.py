@@ -22,6 +22,7 @@ from analytics.__main__ import (
     ANALYTICS_DB_ADMIN_USER,
     ANALYTICS_DB_NAME,
     AnalyticsStackConfig,
+    _validate_pg_ca_cert,
     build_analytics_stack,
     load_analytics_config,
     validate_analytics_config,
@@ -44,6 +45,7 @@ from postgres_analytics.__main__ import (
     validate_postgres_analytics_config,
 )
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
     is_output_secret,
@@ -136,6 +138,7 @@ def _mock_analytics_output() -> AnalyticsStackOutput:
 def _mock_analytics_secrets() -> AnalyticsStackSecrets:
     return {
         "analytics_db_admin_password": "mock-analytics-admin-secret",
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
     }
 
 
@@ -270,6 +273,10 @@ def test_build_analytics_stack_nominal() -> None:
         assert pg.inputs["backupSameRegion"] is True
         assert pg.inputs["backupScheduleFrequency"] == 24
         assert pg.inputs["backupScheduleRetention"] == 30
+        assert pg.inputs["settings"] == {
+            "log_connections": "on",
+            "log_disconnections": "on",
+        }
 
         # 4. databases.Acl vide (docia_analytics est créée dans stacks/postgres_analytics)
         pg_acl = mocks.find_resource("pg-analytics-acl-documentia-shared")
@@ -335,7 +342,10 @@ def test_build_analytics_stack_nominal() -> None:
         assert data_out["analytics_db_admin_user"] == ANALYTICS_DB_ADMIN_USER
 
         assert set(secrets_out.keys()) == set(AnalyticsStackSecrets.__annotations__)
+        assert len(secrets_out) == 2
         assert secrets_out["analytics_db_admin_password"].startswith("mock-password-")
+        assert secrets_out["pg_ca_certificate"] == DEFAULT_MOCK_PG_CA_CERT
+        assert await is_output_secret(resources["stack_secrets"]["pg_ca_certificate"]) is True
 
         exported = get_exported_outputs()
         assert STACK_DATA_KEY in exported
@@ -358,6 +368,7 @@ def test_analytics_stack_output_helpers() -> None:
         assert await is_output_secret(sec_out) is True
         sec = await resolve_output(sec_out)
         assert sec["analytics_db_admin_password"] == "mock-analytics-admin-secret"
+        assert sec["pg_ca_certificate"] == DEFAULT_MOCK_PG_CA_CERT
 
     run_with_pulumi_mocks(mocks, _run, project="consumer", stack="shared")
 
@@ -366,6 +377,7 @@ def test_build_analytics_stack_rejects_invalid_private_ip() -> None:
     def _bad_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
         state = dict(args.inputs or {})
         state["privateNetwork"] = {"pnId": "fr-par/pn-id", "enableIpam": True, "ip": "not-an-ip"}
+        state["certificate"] = DEFAULT_MOCK_PG_CA_CERT
         return f"fr-par/{args.name}-id", state
 
     mocks = DocumentIAMocks(
@@ -392,6 +404,7 @@ def test_build_analytics_stack_rejects_public_ip() -> None:
             "ip": "198.51.100.10",
             "port": 5432,
         }
+        state["certificate"] = DEFAULT_MOCK_PG_CA_CERT
         return f"fr-par/{args.name}-id", state
 
     mocks = DocumentIAMocks(
@@ -441,6 +454,7 @@ def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
             "ip": "172.16.0.10",
             "port": 15432,
         }
+        state["certificate"] = DEFAULT_MOCK_PG_CA_CERT
         return f"fr-par/{args.name}-id", state
 
     mocks = DocumentIAMocks(
@@ -468,6 +482,66 @@ def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
             assert rules[idx + 1]["srcPortHigh"] == 15432
 
     run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "   ",
+        "not-a-pem-certificate-ANALYTICS_LEAK_MARKER",
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANtruncated",
+        "-----END CERTIFICATE-----\nMIIBIjAN\n-----BEGIN CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n   \n\t  \n-----END CERTIFICATE-----",
+        None,
+        12345,
+    ],
+)
+def test_validate_pg_ca_cert_rejects_invalid_values_without_leaking(bad_cert: object) -> None:
+    with pytest.raises(
+        ValueError, match="Certificat CA PostgreSQL analytics absent ou invalide"
+    ) as exc_info:
+        _validate_pg_ca_cert(bad_cert)
+    assert "ANALYTICS_LEAK_MARKER" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "not-a-pem-certificate-ANALYTICS_STACK_LEAK",
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANtruncated",
+    ],
+)
+def test_build_analytics_stack_rejects_invalid_pg_ca_cert(bad_cert: str) -> None:
+    def _bad_cert_pg(args: pulumi.runtime.MockResourceArgs) -> tuple[str, dict[str, Any]]:
+        state = dict(args.inputs or {})
+        state["privateNetwork"] = {
+            "pnId": "fr-par/pn-id",
+            "enableIpam": True,
+            "ip": "172.16.0.10",
+            "port": 5432,
+        }
+        state["certificate"] = bad_cert
+        return f"fr-par/{args.name}-id", state
+
+    mocks = DocumentIAMocks(
+        resource_handlers={"scaleway:databases/instance:Instance": _bad_cert_pg},
+    )
+
+    def _run() -> None:
+        build_analytics_stack(
+            _analytics_ctx(),
+            AnalyticsStackConfig(),
+            pulumi.Output.from_input(_mock_base_output()),
+        )
+
+    with pytest.raises(
+        ValueError, match="Certificat CA PostgreSQL analytics absent ou invalide"
+    ) as exc_info:
+        run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
+    assert "ANALYTICS_STACK_LEAK" not in str(exc_info.value)
 
 
 # ===========================================================================
