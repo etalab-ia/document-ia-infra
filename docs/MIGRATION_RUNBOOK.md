@@ -96,10 +96,11 @@ Run all infrastructure commands from the repository root inside `nix develop` (w
    scw registry image list region=fr-par name=metabase
    scw registry image list region=fr-par name=oauth2-proxy
    ```
-   - **Mandatory `SEC-06` image prerequisite**: target `sandbox` and `prod` images for `api`, `worker`, `remove-ppi`, and `replicate-analytics` **must include `etalab-ia/document-ia#325`** (support for `POSTGRES_SSL_MODE=verify-ca` + `POSTGRES_SSL_ROOT_CERT` / `ANALYTICS_POSTGRES_SSL_ROOT_CERT`, enforced fail-closed by `SEC-06`). Immutable digest pinning (`@sha256:...`) is strongly recommended (as already applied on `staging` with `staging-372ed6e`).
+   - **Mandatory `SEC-06` image prerequisite**: target `sandbox` and `prod` images for `api`, `worker`, `remove-ppi`, and `replicate-analytics` **must include `etalab-ia/document-ia#325`** (support for `POSTGRES_SSL_MODE=verify-ca` + `POSTGRES_SSL_ROOT_CERT` / `ANALYTICS_POSTGRES_SSL_ROOT_CERT`, enforced fail-closed by `SEC-06`).
+   - **Mandatory `SEC-10` immutable digest pinning (`prod`)**: in **`prod`**, immutable `@sha256:` pinning via the 4 keys `apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, and `apps:replicate_analytics_image_digest` is **enforced fail-closed** (`apps:*_image` overrides are forbidden in `prod`; resolve digests read-only via `make resolve-app-digests version=<TARGET_RELEASE_TAG>`). In `sandbox`/`staging`, digests remain optional (and mutually exclusive with `apps:*_image` overrides).
    - `metabase` and `oauth2-proxy` are pinned by digest in `stacks/metabase/Pulumi.shared.yaml` (mirrored via `make mirror-metabase` and `make mirror-oauth2-proxy`).
    - `docia-dbt` is pinned by digest in `stacks/dbt/Pulumi.shared.yaml`.
-2. **Verify local CLI tools**: `pulumi`, `scw`, `kubectl`, `psql`, `pg_dump`, `pg_restore`, `dig`, `jq`, `curl`, and the `scalingo` CLI (authenticated to the Scalingo region hosting the source apps).
+2. **Verify local CLI tools**: `pulumi`, `scw`, `kubectl`, `skopeo`, `psql`, `pg_dump`, `pg_restore`, `dig`, `jq`, `curl`, and the `scalingo` CLI (authenticated to the Scalingo region hosting the source apps).
 3. **Prepare encrypted secrets** (never commit plaintext secrets to Git and never pass secret values as CLI arguments where they would leak into shell history or `ps`):
    - Have ready for `sandbox` and `prod`: `OPENAI_API_KEY`, `API_KEY_PEPPER_HASH` (≥ 32 chars), `API_KEY_PEPPER_CHK` (≥ 32 chars), `WEBHOOK_SECRET_ENCRYPTION_KEY` (44-char Fernet key), `DOCUMENT_IA_API_KEY`, and `SCW_REGISTRY_SECRET_KEY`.
    - **Important**: To preserve existing client API keys and encrypted webhook secrets across the PostgreSQL migration from Scalingo, reuse the **exact same** `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY` values from the corresponding Scalingo environment.
@@ -539,11 +540,21 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    # Layer 3B — Optional local drift check on prod cluster_addons (requires temporary SEC-04 break-glass via scripts/with_k8s_access.sh)
    # make preview stack=cluster_addons env=prod
    ```
-4. **Configure `stacks/apps/Pulumi.prod.yaml`** domain, release tag (**`<TARGET_RELEASE_TAG>` must include `etalab-ia/document-ia#325`**, as `apps:pg_ssl_mode="verify-ca"` is enforced fail-closed per `SEC-06`; `@sha256:...` digest pinning recommended), and all 6 encrypted secrets via interactive hidden prompts (reusing Scalingo `prod` `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY`):
+4. **Configure `stacks/apps/Pulumi.prod.yaml`** domain, release tag (**`<TARGET_RELEASE_TAG>` must include `etalab-ia/document-ia#325`**, as `apps:pg_ssl_mode="verify-ca"` is enforced fail-closed per `SEC-06`), **mandatory `SEC-10` fail-closed `@sha256:` image digests** for all 4 workloads (`apps:*_image` overrides are forbidden in `prod`, and the 4 digests must be committed on `main` before any `deploy-prod.yml` GitHub Release), and all 6 encrypted secrets via interactive hidden prompts (reusing Scalingo `prod` `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY`):
    ```bash
+   # Resolve the 4 linux/amd64 digests read-only from registry-documentia-shared
+   # via skopeo inspect + ephemeral 0600 auth.json (SEC-10)
+   make resolve-app-digests version="<TARGET_RELEASE_TAG>"
+
    pulumi -C stacks/apps config set --stack prod apps:base_domain "documentia.numerique.gouv.fr"
    pulumi -C stacks/apps config set --stack prod apps:base_url "https://api.documentia.numerique.gouv.fr"
    pulumi -C stacks/apps config set --stack prod apps:app_image_version "<TARGET_RELEASE_TAG>"
+   # Mandatory in prod (fail-closed per SEC-10; apps:*_image overrides are forbidden in prod;
+   # commit these 4 digests on main before triggering any deploy-prod.yml GitHub Release)
+   pulumi -C stacks/apps config set --stack prod apps:api_image_digest "sha256:<API_DIGEST>"
+   pulumi -C stacks/apps config set --stack prod apps:worker_image_digest "sha256:<WORKER_DIGEST>"
+   pulumi -C stacks/apps config set --stack prod apps:remove_ppi_image_digest "sha256:<REMOVE_PPI_DIGEST>"
+   pulumi -C stacks/apps config set --stack prod apps:replicate_analytics_image_digest "sha256:<REPLICATE_ANALYTICS_DIGEST>"
 
    for key in \
      apps:openai_api_key \
@@ -603,6 +614,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    pulumi -C stacks/cluster config set --stack prod --path 'cluster:k8s_api_allowed_cidrs[0]' "${OPERATOR_IP}"
    make up stack=cluster env=prod
 
+   # Confirm in preview that all 4 workloads resolve to <registry>/<image>:<tag>@sha256:<64hex> (SEC-10)
    make preview stack=apps env=prod
    make up stack=apps env=prod
 
@@ -619,6 +631,8 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    # Confirm PSA restricted labels on docia-prod and docia-dbt and CronJob registration (SEC-09)
    kubectl get ns docia-prod docia-dbt --show-labels
    kubectl -n docia-dbt get cronjobs
+   # Confirm immutable @sha256: digest pinning on 100% of application containers (SEC-10)
+   kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}' | tr ' ' '\n'
 
    # Immediately close break-glass Kapsule API Server ACL on cluster/prod (SEC-04)
    pulumi -C stacks/cluster config rm --stack prod cluster:k8s_api_allowed_cidrs
@@ -644,11 +658,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 
 | Domain | Verification Criterion | Mandatory Before |
 |---|---|---|
-| **Registry** | `api`, `worker`, `remove-ppi`, `replicate-analytics` (must include `etalab-ia/document-ia#325` for `verify-ca` + `POSTGRES_SSL_ROOT_CERT`, `SEC-06`), `evals`, `dbt` (`@sha256:...`), `metabase` (`@sha256:...`), and `oauth2-proxy` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/registry-documentia-shared` | Phase 1 (`sandbox`) |
+| **Registry** | `api`, `worker`, `remove-ppi`, `replicate-analytics` (must include `etalab-ia/document-ia#325` for `verify-ca` + `POSTGRES_SSL_ROOT_CERT`, `SEC-06`; in `prod`, all 4 `stacks/apps` workloads have their `@sha256:...` digests resolved via `make resolve-app-digests` and configured in `stacks/apps/Pulumi.prod.yaml`, `SEC-10`), `evals`, `dbt` (`@sha256:...`), `metabase` (`@sha256:...`), and `oauth2-proxy` (`@sha256:...`) images present in `rg.fr-par.scw.cloud/registry-documentia-shared` | Phase 1 (`sandbox`) / Phase 4 (`prod`) |
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
-| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
+| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); immutable `@sha256:` digest pinning enforced fail-closed on all 4 `stacks/apps` workloads in `prod` (`apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, `apps:replicate_analytics_image_digest`), zero `apps:*_image` overrides in `stacks/apps/Pulumi.prod.yaml`, confirmed by `kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}'` (`SEC-10`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
 | **CI/CD & ARC (`SEC-02` & `SEC-04`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; `cnp-arc-runners-k8s-apiserver` (`CiliumNetworkPolicy`) enforced in `arc-runners` on all 3 envs; all K8s & PG jobs execute on `docia-arc-<env>` (`cluster_addons`, `postgres_main`, `apps` validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` exclusively on `docia-arc-prod`, verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
