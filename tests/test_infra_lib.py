@@ -691,6 +691,23 @@ def test_load_env_unsets_pg_sysconf_and_locale_vars() -> None:
     assert {"PGSYSCONFDIR", "PGLOCALEDIR"}.issubset(unset_vars)
 
 
+def test_load_env_unsets_grafana_runtime_vars() -> None:
+    """Vérifie que `scripts/load_env.sh` nettoie les variables Grafana hôtes (SEC-08)."""
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "load_env.sh"
+    script_content = script_path.read_text(encoding="utf-8")
+
+    match = re.search(
+        r"^\s*unset\s+GRAFANA_HTTP_HEADERS\b.*$",
+        script_content,
+        flags=re.MULTILINE,
+    )
+    assert match is not None, (
+        "Directive `unset GRAFANA_HTTP_HEADERS ...` introuvable dans scripts/load_env.sh"
+    )
+    unset_vars = set(match.group(0).split()[1:])
+    assert {"GRAFANA_HTTP_HEADERS", "GRAFANA_AUTH", "GRAFANA_URL"}.issubset(unset_vars)
+
+
 # =============================================================================
 # Validation CIDR IPv4 public fail-closed (`lib/infra_lib/cidr.py`)
 # =============================================================================

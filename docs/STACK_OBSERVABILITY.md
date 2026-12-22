@@ -19,9 +19,9 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 flowchart LR
     REF_BASE[["StackReference: stacks/base (shared)<br/>cockpit_grafana_url, cockpit_loki_url, cockpit_metrics_url"]]
     CFG["Pulumi.shared.yaml<br/>preconfigured_alert_products, rule_namespace,<br/>webhook_type + optional secure: webhook_url"]
-    ENV["Env: SCW_SECRET_KEY<br/>(Personal IAM Key — never in Git)"]
+    ENV["Runtime Env: GRAFANA_HTTP_HEADERS<br/>(injected from SCW_SECRET_KEY by with_observability_auth.sh / ci_pulumi_deploy.sh — never in Git or S3 state)"]
 
-    REF_BASE & ENV --> G_PROV["pulumiverse_grafana.Provider<br/>url=cockpit_grafana_url, auth='anonymous'<br/>http_headers={'X-Auth-Token': secret}<br/>store_dashboard_sha256=True"]
+    REF_BASE & ENV --> G_PROV["pulumiverse_grafana.Provider<br/>url=cockpit_grafana_url, auth='anonymous'<br/>(0 http_headers input — reads GRAFANA_HTTP_HEADERS at runtime)<br/>store_dashboard_sha256=True"]
 
     G_PROV & SOURCES --> DS_LOKI["grafana.oss.get_data_source_output<br/>name='<source.name> - <region>' -> uid"]
     G_PROV --> G_FLD["grafana.oss.Folder<br/>title='Document IA', uid='document-ia'"]
@@ -48,7 +48,7 @@ flowchart LR
 Scaleway Cockpit v2 authenticates Grafana natively via Scaleway IAM. `stacks/observability` configures `pulumiverse_grafana.Provider` with:
 - `url=cockpit_grafana_url` (validated HTTPS URL from `stacks/base`).
 - `auth="anonymous"` (disables legacy basic auth).
-- `http_headers=pulumi.Output.secret({"X-Auth-Token": resolved_scw_secret_key})` (uses the operator's personal `SCW_SECRET_KEY`, wrapped as a Pulumi secret so it never leaks in diffs or unencrypted state).
+- **Runtime-only IAM header (`SEC-08`)**: `http_headers` is **deliberately omitted** from `grafana.Provider` so that `SCW_SECRET_KEY` is never persisted in the shared Pulumi S3 state (`observability/shared`). Instead, `scripts/with_observability_auth.sh` (routed automatically by `Makefile` for `stack=observability`) and `scripts/ci_pulumi_deploy.sh` (CI/CD, with GitHub Actions `::add-mask::`) serialize `SCW_SECRET_KEY` from the process environment into `GRAFANA_HTTP_HEADERS='{"X-Auth-Token": "..."}'` for the `pulumi-resource-grafana` plugin at runtime. Plan-time validation (`validate_grafana_runtime_auth()`) fails fast if `GRAFANA_HTTP_HEADERS` is missing, malformed, or contains control characters (CRLF injection guard), without ever returning or logging the secret.
 - `store_dashboard_sha256=True` (prevents drift on volatile Grafana-side fields like `version` or internal numeric `id`).
 - `delete_before_replace=True` on every `grafana.oss.Dashboard` resource so replacements on fixed dashboard UIDs never delete a newly created dashboard.
 
@@ -86,7 +86,7 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 
 | Control | Implementation | Threat Mitigated |
 |---|---|---|
-| **IAM SSO Only** | `pulumiverse_grafana.Provider(auth="anonymous", http_headers=Output.secret({"X-Auth-Token": SCW_SECRET_KEY}))` | Eliminates static Grafana admin passwords and preserves per-operator Audit Trail |
+| **IAM SSO Only (Zero State Secret — `SEC-08`)** | `pulumiverse_grafana.Provider(auth="anonymous")` with `http_headers` omitted; `GRAFANA_HTTP_HEADERS` (`X-Auth-Token`) injected strictly at runtime by `scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh` (JSON-serialized from env, never passed in argv, `::add-mask::` in CI) and validated plan-time by `validate_grafana_runtime_auth()` | Eliminates static Grafana admin passwords, preserves per-operator Audit Trail, and prevents `SCW_SECRET_KEY` persistence in the shared S3 Pulumi state |
 | **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_alerts=True`; all 7 read/write/metrics/traces scopes explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
 | **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_grafana_url()` validates `cockpit_grafana_url` against `.dashboard.cockpit.scaleway.com`, `.dashboard.obs.<region>.scw.cloud`, and `.dashboard.cockpit.<region>.scw.cloud`; `validate_cockpit_endpoint_url()` validates `cockpit_loki_url`, `loki_source_url`, and `alert_manager_url` against `.cockpit.<region>.scw.cloud` and `.obs.<region>.scw.cloud`. Both enforce `https://`, port `443` only, no userinfo/query/fragment or percent-encoded path traversal (`..`, `\`), and HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Auth-Token` IAM key & `X-Token`) to arbitrary hosts or via 30x redirects |
 | **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, valid port range (`1–65535`, blocking `:0`), rejects whitespace and embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), abbreviated/octal/hex IPv4 literals, non-RFC-1123 hostnames/non-alphabetic TLDs, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
@@ -205,6 +205,10 @@ pulumi -C stacks/observability config set --stack shared --secret \
 *(Optional: set `observability:webhook_type generic` if using a raw JSON webhook instead of Slack/Mattermost.)*
 
 ### 7.3 Deployment & Stage Gate Verification
+
+> [!NOTE]
+> Always invoke `preview`, `up`, `refresh`, and `destroy` via `make <cmd> stack=observability env=shared` (not raw `pulumi`), so `scripts/with_observability_auth.sh` injects `GRAFANA_HTTP_HEADERS` at runtime (`SEC-08`).
+
 ```bash
 # 1. Offline static checks, unit tests & secret scanning
 make check
@@ -233,5 +237,15 @@ Verify each Stage Gate criterion:
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
 4. **Loki Ruler API**:
    Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
-5. **Idempotence (0 diff)**:
+5. **Zero `SCW_SECRET_KEY` in Grafana Provider State (`SEC-08`)**:
+   ```bash
+   pulumi -C stacks/observability stack export --stack shared --show-secrets | python3 -c '
+   import json, os, sys
+   res = [r for r in json.load(sys.stdin)["deployment"]["resources"] if r.get("type") == "pulumi:providers:grafana"]
+   blob = json.dumps(res)
+   print("grafana_scw_secret:", blob.count(os.environ["SCW_SECRET_KEY"]), "httpHeaders:", blob.count("httpHeaders"))
+   '
+   ```
+   Confirm both counts are `0`. *(Note: an unfiltered `grep` across the entire stack export still reports `2` encrypted occurrences inside `pulumi:providers:scaleway::default_*` — `inputs.secretKey` and `outputs.secretKey` — which is upstream `pulumiverse-scaleway` Terraform Bridge behavior shared across all Scaleway stacks.)*
+6. **Idempotence (0 diff)**:
    Re-run `make preview stack=observability env=shared` and confirm **0 resources to create/update/replace/delete**.

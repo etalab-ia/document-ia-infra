@@ -15,6 +15,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
    * `scripts/load_env.sh` logs only **key names** loaded from Secret Manager, never values.
    * Secret Manager key/value parsing avoids `eval`, validates environment variable names against `^[A-Z_][A-Z0-9_]*$`, and passes pairs NUL-delimited from Python.
    * `scripts/resolve_app_digests.sh` and `scripts/mirror_metabase.sh` generate an ephemeral `chmod 600` `auth.json` inside a `0700` temporary directory via `jq` + `env.SCW_SECRET_KEY` (cleaned up on `EXIT`/`INT`/`TERM`) so `SCW_SECRET_KEY` is never exposed in `ps` process arguments.
+   * `scripts/with_observability_auth.sh` (local `Makefile` wrapper for `stack=observability`) and `scripts/ci_pulumi_deploy.sh` (CI/CD, with GitHub Actions `::add-mask::`) serialize `SCW_SECRET_KEY` from the process environment into `GRAFANA_HTTP_HEADERS` JSON (never passed in `argv`/`ps`), while `grafana.Provider` omits `http_headers` so `SCW_SECRET_KEY` is never persisted in the shared Pulumi S3 state (`SEC-08`).
 5. **Strict cross-stack separation (`stack_data` vs. `stack_secrets`)**:
    * Non-sensitive network and resource coordinates are exported under `STACK_DATA_KEY` (`"stack_data"`) via `infra_lib.export_stack_data(...)` and consumed via `infra_lib.get_stack_data(project_name, env)`.
    * Infra-generated credentials (database/Redis passwords, S3 IAM keys, Cockpit tokens, kubeconfig) are strictly exported under `STACK_SECRETS_KEY` (`"stack_secrets"`) via `infra_lib.export_stack_secrets(...)`, which unconditionally wraps the payload in `pulumi.Output.secret(...)` so values are encrypted in the S3 state backend and masked as `[secret]` in `pulumi preview` / `pulumi stack output`.
@@ -57,6 +58,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
 | **PostgreSQL CLI (`psql`)** | `unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGREALM`<br>`PGPASSFILE="$RUNTIME_DIR/pgpass"`<br>`PSQL_HISTORY="/dev/null"` | Inherited `PG*` vars cleared; `~/.pgpass` ignored and `~/.psql_history` never written |
 | **Redis CLI (`redis-cli`)** | `unset REDISCLI_AUTH`<br>`REDISCLI_HISTFILE="/dev/null"` | Inherited Redis auth cleared; `~/.rediscli_history` never written (prevents plaintext `AUTH` leakage) |
 | **SSH Bastion (`ssh`)** | `DOCIA_BASTION_SSH_KEY="$PROJECT_ROOT/.ssh/id_ed25519_docia_bastion"`<br>`-i "$DOCIA_BASTION_SSH_KEY" -o IdentitiesOnly=yes`<br>`-o StrictHostKeyChecking=yes` + ephemeral `0600` `known_hosts` auto-pinned in S3 state by `stacks/network` (`BastionHostKey` → `pgw_bastion_host_key`) | `~/.ssh/id_*` and `~/.ssh/known_hosts` untouched (zero TOFU / zero `accept-new`) |
+| **Grafana Provider (`pulumiverse-grafana`)** | `unset GRAFANA_HTTP_HEADERS GRAFANA_AUTH GRAFANA_URL` (`GRAFANA_HTTP_HEADERS` injected strictly at runtime by `scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh`, `SEC-08`) | Inherited host Grafana credentials cleared; zero `SCW_SECRET_KEY` persisted in S3 state |
 | **Python / `uv`** | `UV_PYTHON="<nix-store>/bin/python3.14"`<br>`UV_PYTHON_DOWNLOADS=never` | System/pyenv/Homebrew Python untouched |
 
 ---

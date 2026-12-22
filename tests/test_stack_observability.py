@@ -31,8 +31,8 @@ from observability.__main__ import (
     ObservabilityStackConfig,
     build_observability_stack,
     load_observability_config,
-    resolve_scw_secret_key,
     select_preconfigured_alert_ids,
+    validate_grafana_runtime_auth,
     validate_observability_config,
 )
 from observability.cockpit_api import (
@@ -65,6 +65,7 @@ _PROJECT_ID = "11111111-2222-3333-4444-555555555555"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _OBS_STACK_DIR = _REPO_ROOT / "stacks" / "observability"
 _MOCK_SCW_SECRET = "mock-iam-secret-for-unit-tests"
+_MOCK_GRAFANA_HTTP_HEADERS = json.dumps({"X-Auth-Token": _MOCK_SCW_SECRET})
 _MOCK_WEBHOOK_URL = "https://chat.example.org/hooks/docia-alerts"
 _MOCK_ALERTMANAGER_URL = f"https://{_PROJECT_ID}.alertmanager.cockpit.fr-par.scw.cloud"
 _MOCK_LOKI_RULER_URL = f"https://{_PROJECT_ID}.logs.cockpit.fr-par.scw.cloud"
@@ -1254,16 +1255,63 @@ def test_validate_observability_config_rejects_invalid_inputs(
         validate_observability_config(_shared_context(env=env), cfg)
 
 
-def test_resolve_scw_secret_key_requires_non_empty_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`resolve_scw_secret_key` lève `ValueError` explicite si `SCW_SECRET_KEY` est absent."""
-    monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
-    with pytest.raises(ValueError, match="SCW_SECRET_KEY"):
-        resolve_scw_secret_key()
+def test_validate_grafana_runtime_auth_missing_or_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`validate_grafana_runtime_auth` échoue fail-closed si l'en-tête est absent ou vide."""
+    monkeypatch.delenv("GRAFANA_HTTP_HEADERS", raising=False)
+    with pytest.raises(ValueError) as exc_missing:
+        validate_grafana_runtime_auth()
+    msg_missing = str(exc_missing.value)
+    assert "GRAFANA_HTTP_HEADERS" in msg_missing
+    assert "make preview stack=observability env=shared" in msg_missing
+    assert "make up stack=observability env=shared" in msg_missing
 
-    with pytest.raises(ValueError, match="SCW_SECRET_KEY"):
-        resolve_scw_secret_key("   ")
+    for empty_val in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="GRAFANA_HTTP_HEADERS"):
+            validate_grafana_runtime_auth(empty_val)
 
-    assert resolve_scw_secret_key("  valid-secret  ") == "valid-secret"
+
+@pytest.mark.parametrize(
+    ("raw_payload", "expected_fragment"),
+    [
+        ("{not-valid-json: sentinel-secret-token}", "JSON valide"),
+        ("[]", "objet JSON"),
+        ("12345", "objet JSON"),
+        ("null", "objet JSON"),
+        (json.dumps("sentinel-secret-token"), "objet JSON"),
+        (json.dumps({}), "X-Auth-Token"),
+        (json.dumps({"Authorization": "Bearer sentinel-secret-token"}), "X-Auth-Token"),
+        (json.dumps({"X-Auth-Token": None}), "X-Auth-Token"),
+        (json.dumps({"X-Auth-Token": 12345}), "X-Auth-Token"),
+        (json.dumps({"X-Auth-Token": ["sentinel-secret-token"]}), "X-Auth-Token"),
+        (json.dumps({"X-Auth-Token": ""}), "vide"),
+        (json.dumps({"X-Auth-Token": "   "}), "vide"),
+        (json.dumps({"X-Auth-Token": "sentinel-secret-token\r\nX-Injected: 1"}), "contrôle"),
+        (json.dumps({"X-Auth-Token": "sentinel-secret-token\nnext"}), "contrôle"),
+        (json.dumps({"X-Auth-Token": "sentinel-secret-token\x00null"}), "contrôle"),
+        (json.dumps({"X-Auth-Token": "sentinel-secret-token\x7fdel"}), "contrôle"),
+    ],
+)
+def test_validate_grafana_runtime_auth_rejects_invalid_payloads_without_leaking(
+    raw_payload: str,
+    expected_fragment: str,
+) -> None:
+    """`validate_grafana_runtime_auth` rejette tout payload invalide sans fuiter le secret."""
+    with pytest.raises(ValueError) as exc_info:
+        validate_grafana_runtime_auth(raw_payload)
+    message = str(exc_info.value)
+    assert expected_fragment in message
+    assert "sentinel-secret-token" not in message
+
+
+def test_validate_grafana_runtime_auth_accepts_valid_headers_from_arg_and_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`validate_grafana_runtime_auth` accepte un JSON valide et ne retourne jamais le secret."""
+    valid_payload = json.dumps({"X-Auth-Token": "valid-scw-iam-token"})
+    assert validate_grafana_runtime_auth(valid_payload) is None
+
+    monkeypatch.setenv("GRAFANA_HTTP_HEADERS", valid_payload)
+    assert validate_grafana_runtime_auth() is None
 
 
 @pytest.mark.parametrize(
@@ -1366,7 +1414,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
             ctx,
             cfg,
             base_out,
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
         exported = get_exported_outputs()
@@ -1377,17 +1425,17 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert await is_output_secret(stack_data_output) is False
         resolved_data = await resolve_output(stack_data_output)
 
-        # 1. Provider Grafana IAM SSO (auth="anonymous", X-Auth-Token secret, SHA256)
+        # 1. Provider Grafana IAM SSO (auth="anonymous", 0 httpHeaders dans le state — SEC-08)
         providers = mocks.resources_by_type("pulumi:providers:grafana")
         assert len(providers) == 1
+        assert providers[0].name == "grafana-provider-documentia-shared"
         prov_inputs = providers[0].inputs
         assert prov_inputs["url"] == f"https://{_PROJECT_ID}.dashboard.obs.fr-par.scw.cloud"
         assert is_rpc_secret(prov_inputs["auth"]) is True
         assert unwrap_rpc_secret(prov_inputs["auth"]) == "anonymous"
-        assert is_rpc_secret(prov_inputs["httpHeaders"]) is True
-        assert json.loads(unwrap_rpc_secret(prov_inputs["httpHeaders"])) == {
-            "X-Auth-Token": _MOCK_SCW_SECRET
-        }
+        assert "httpHeaders" not in prov_inputs
+        assert "http_headers" not in prov_inputs
+        assert _MOCK_SCW_SECRET not in json.dumps(prov_inputs, default=str)
         assert prov_inputs["storeDashboardSha256"] == "true"
         assert prov_inputs["retries"] == "3"
         assert prov_inputs["retryWait"] == "2"
@@ -1545,7 +1593,7 @@ def test_build_observability_stack_with_webhook_and_rule_groups(
             ctx,
             cfg,
             base_out,
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             alerts_dir=alerts_dir,
         )
 
@@ -1607,7 +1655,7 @@ def test_build_observability_stack_fails_fast_on_unknown_preconfigured_product()
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match="UnknownService"):
@@ -1657,7 +1705,7 @@ def test_build_observability_stack_fails_fast_when_loki_source_missing() -> None
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match="Source Cockpit Loki"):
@@ -1691,7 +1739,7 @@ def test_build_observability_stack_rejects_invalid_base_urls(
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output(grafana_url=grafana_url, loki_url=loki_url)),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match=error_fragment):
@@ -1756,7 +1804,7 @@ def test_build_observability_stack_injects_custom_redis_lag_alert_threshold() ->
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
         for dash in resources["dashboards"]:
             await resolve_output(dash.config_json)
@@ -2159,7 +2207,7 @@ def test_build_observability_stack_rejects_invalid_webhook_url_fail_fast() -> No
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match="HTTPS"):
@@ -2525,7 +2573,9 @@ def test_build_observability_stack_accepts_global_scaleway_grafana_domain() -> N
 
     async def _scenario() -> None:
         base_out = pulumi.Output.from_input(_mock_base_output(grafana_url=global_grafana_url))
-        build_observability_stack(ctx, cfg, base_out, scw_secret_key=_MOCK_SCW_SECRET)
+        build_observability_stack(
+            ctx, cfg, base_out, grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS
+        )
 
         exported = get_exported_outputs()
         resolved = await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
@@ -2582,7 +2632,7 @@ def test_build_observability_stack_supports_custom_grafana_loki_datasource_name(
             ctx,
             loaded_cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
         exported = get_exported_outputs()
         await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
@@ -2690,7 +2740,7 @@ def test_build_observability_stack_discovers_arbitrary_loki_source_by_push_url(
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output(loki_url=custom_push_url)),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             alerts_dir=alerts_dir,
         )
         for rg in resources["rule_groups"]:
@@ -2736,7 +2786,7 @@ def test_build_observability_stack_fails_fast_when_push_url_matches_no_source() 
                     loki_url="https://unmatched.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
                 )
             ),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match="Source Cockpit Loki introuvable"):
@@ -2997,7 +3047,7 @@ def test_alertmanager_webhook_resource_sets_delete_before_replace() -> None:
                 ctx,
                 cfg,
                 pulumi.Output.from_input(_mock_base_output()),
-                scw_secret_key=_MOCK_SCW_SECRET,
+                grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             )
         assert resources["alertmanager_webhook"] is not None
         await resolve_output(resources["alertmanager_webhook"].id)
@@ -3134,7 +3184,7 @@ def test_build_observability_stack_warns_when_loki_source_not_synchronized_with_
                 ctx,
                 cfg,
                 pulumi.Output.from_input(_mock_base_output(loki_url=loki_push_url)),
-                scw_secret_key=_MOCK_SCW_SECRET,
+                grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             )
             exported = get_exported_outputs()
             await resolve_output(pulumi.Output.from_input(exported[STACK_DATA_KEY]))
@@ -3252,7 +3302,7 @@ def test_build_observability_stack_resolves_metrics_ds_and_sets_delete_before_re
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
         )
@@ -3314,7 +3364,7 @@ def test_build_observability_stack_fails_closed_when_metrics_placeholder_used_wi
             ctx,
             cfg,
             pulumi.Output.from_input(cast(BaseStackOutput, base_without_metrics)),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
         )
@@ -3372,7 +3422,7 @@ def test_build_observability_stack_supports_custom_grafana_metrics_datasource_na
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
         )
@@ -3420,7 +3470,7 @@ def test_build_observability_stack_rejects_invalid_cockpit_metrics_url(
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output(metrics_url=metrics_url)),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match=error_fragment):
@@ -3497,7 +3547,7 @@ def test_build_observability_stack_fails_closed_on_ambiguous_cockpit_source(
             ctx,
             cfg,
             pulumi.Output.from_input(_mock_base_output()),
-            scw_secret_key=_MOCK_SCW_SECRET,
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
         )
 
     with pytest.raises(ValueError, match=f"Plusieurs sources Cockpit {label}") as exc_info:
@@ -3527,7 +3577,7 @@ def test_dashboard_resources_set_delete_before_replace() -> None:
                 ctx,
                 ObservabilityStackConfig(),
                 pulumi.Output.from_input(_mock_base_output()),
-                scw_secret_key=_MOCK_SCW_SECRET,
+                grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             )
         assert len(resources["dashboards"]) >= 1
         await resolve_output(resources["dashboards"][0].id)

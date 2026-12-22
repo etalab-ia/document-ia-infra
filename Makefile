@@ -136,6 +136,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh preview "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh preview "$(env)"
+else ifeq ($(stack),observability)
+	@bash scripts/with_observability_auth.sh preview "$(env)"
 else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
 	@bash scripts/with_k8s_access.sh preview "$(stack)" "$(env)"
 else
@@ -149,6 +151,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh up "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh up "$(env)"
+else ifeq ($(stack),observability)
+	@bash scripts/with_observability_auth.sh up "$(env)"
 else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
 	@bash scripts/with_k8s_access.sh up "$(stack)" "$(env)"
 else
@@ -162,6 +166,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh refresh "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh refresh "$(env)"
+else ifeq ($(stack),observability)
+	@bash scripts/with_observability_auth.sh refresh "$(env)"
 else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
 	@bash scripts/with_k8s_access.sh refresh "$(stack)" "$(env)"
 else
@@ -175,6 +181,8 @@ ifeq ($(stack),postgres_analytics)
 	@bash scripts/with_analytics_tunnel.sh destroy "$(env)"
 else ifeq ($(stack),postgres_main)
 	@bash scripts/with_main_db_tunnel.sh destroy "$(env)"
+else ifeq ($(stack),observability)
+	@bash scripts/with_observability_auth.sh destroy "$(env)"
 else ifneq ($(filter $(stack),cluster_addons apps evals dbt metabase),)
 	@bash scripts/with_k8s_access.sh destroy "$(stack)" "$(env)"
 else
