@@ -11,7 +11,7 @@ Layer 1B is intentionally split into **two singleton stacks** (`env="shared"` st
 1. **`stacks/analytics` (`env=shared`, 100% Scaleway cloud-native, zero SSH)**:
    - Private Network `pn-analytics-documentia-shared` (`172.16.0.0/24`) inside `vpc-documentia-shared`.
    - Managed PostgreSQL 16 `pg-analytics-documentia-shared` (`enable_ipam=True`, zero public IP / zero Load Balancer endpoint, Scaleway Block Storage `sbs_5k` with `encryption_at_rest=True`, 30-day same-region backups in `fr-par`, `protect=True`).
-   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`).
+   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`, `protect=True` — `SEC-11`).
    - Dual-stack **VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, `protect=True`) on `vpc-documentia-shared`:
      - **IPv4** (`vpc-acl-documentia-shared`): dynamically pinned to the IPAM-allocated `/32` private IP of `pg-analytics-documentia-shared`, with 6 stateless rules (forward `:5432` + return Linux ephemeral ports `32768–65535`) for `staging`, `sandbox`, and `prod` (each boundary CIDR validated as RFC 1918).
      - **IPv6** (`vpc-acl-ipv6-documentia-shared`): `default_policy="drop"`, `rules=[]`.
@@ -33,7 +33,7 @@ flowchart TD
     subgraph S1["Stack 1: stacks/analytics (env=shared — 0 SSH)"]
         PN["PrivateNetwork<br/>pn-analytics-documentia-shared<br/>172.16.0.0/24"]
         PG["PostgreSQL 16 (RDB)<br/>pg-analytics-documentia-shared<br/>enable_ipam=True, sbs_5k, encryption_at_rest=True<br/>backup 30d fr-par, protect=True"]
-        PG_ACL["databases.Acl<br/>acl_rules=[]"]
+        PG_ACL["databases.Acl<br/>acl_rules=[], protect=True"]
         VPC4["network.Acl IPv4 (drop, protect=True)<br/>6 rules pinned to &lt;db_ip&gt;/32<br/>fwd :5432 / ret 32768-65535"]
         VPC6["network.Acl IPv6 (drop, rules=[], protect=True)"]
         PN --> PG

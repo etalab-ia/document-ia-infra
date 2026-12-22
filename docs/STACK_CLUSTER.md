@@ -453,7 +453,8 @@ kubectl -n docia-staging run netcheck --rm -it --restart=Never \
     nc -zv -w 3 <analytics_db_private_host> 5432
   '
 
-# 6. Idempotency check (must show 0 diff)
+# 6. Kapsule auto_upgrade & idempotency check (SEC-11: enabled=true, Sat non-prod / Sun prod 03:00 UTC, 0 diff)
+scw k8s cluster get <kapsule_cluster_id> region=fr-par
 make preview stack=cluster env=staging
 make preview stack=cluster_addons env=staging
 ```

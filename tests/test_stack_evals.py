@@ -238,7 +238,7 @@ def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterAddon
         "network_boundary": env,
         "cluster_id": f"fr-par/k8s-documentia-{env}-id",
         "cluster_name": f"k8s-documentia-{env}",
-        "cluster_version": "1.37.2",
+        "cluster_version": "1.37",
         "api_server_url": f"https://k8s-{env}.fr-par.scw.cloud:6443",
         "ingress_class_name": "traefik",
         "cert_manager_issuer_name": "letsencrypt-prod",
