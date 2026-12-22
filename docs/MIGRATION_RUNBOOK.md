@@ -106,7 +106,7 @@ Run all infrastructure commands from the repository root inside `nix develop` (w
    - **Important**: To preserve existing client API keys and encrypted webhook secrets across the PostgreSQL migration from Scalingo, reuse the **exact same** `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, and `WEBHOOK_SECRET_ENCRYPTION_KEY` values from the corresponding Scalingo environment.
 4. **Verify shared foundation layers are up and healthy**:
    - `stacks/base` (`shared`), `stacks/analytics` (`shared`), `stacks/postgres_analytics` (`shared`), and `stacks/observability` (`shared`) must be deployed and green.
-   - Ensure `stacks/analytics` (`shared`) and `stacks/postgres_analytics` (`shared`) are deployed up-to-date so they export `PostgresAnalyticsStackSecrets.pg_ca_certificate` (required fail-closed by `stacks/apps` to mount `docia-pg-analytics-ca-secret`, `SEC-06`).
+   - Ensure `stacks/analytics` (`shared`) and `stacks/postgres_analytics` (`shared`) are deployed up-to-date so they export `PostgresAnalyticsStackSecrets.pg_ca_certificate` (required fail-closed by `stacks/apps` to mount `docia-pg-analytics-ca-secret`, `SEC-06`) and enforce `protect=True` on `pg-analytics-acl-documentia-shared` (`SEC-11`; `pg-analytics` intentionally remains single-node `DB-DEV-M` / `is_ha_cluster=false`).
 
 ---
 
@@ -122,6 +122,7 @@ make preview stack=network env=sandbox
 make up stack=network env=sandbox
 
 # Layer 2 — Provision isolated S3 bucket, private PG 16 Main (exports encrypted DataStackSecrets.pg_ca_certificate RDB CA PEM, SEC-06), and private Redis 8.6.6 TLS
+# Note (SEC-11): security guardrails (`s3_bucket_acl`, `s3_bucket_sse`, `s3_bucket_policy`, `pg_acl`) enforce `protect=True` on all envs (including sandbox)
 make preview stack=data env=sandbox
 make up stack=data env=sandbox
 ```
@@ -140,9 +141,12 @@ make up stack=network env=sandbox
 make preview stack=postgres_main env=sandbox
 make up stack=postgres_main env=sandbox
 
-# Layer 3A — Provision Kapsule cluster, node pools, and scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
+# Layer 3A — Provision Kapsule cluster (minor branch `1.37`, `upgrade_pools=True`, `auto_upgrade` Sat 03:00 UTC — SEC-11), private node pools, and scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
 make preview stack=cluster env=sandbox
 make up stack=cluster env=sandbox
+# Confirm `auto_upgrade.enabled=true` (saturday 03:00 UTC) and 0 drift on re-preview (SEC-11)
+scw k8s cluster get "$(pulumi -C stacks/cluster stack output --stack sandbox stack_data --json | jq -r '.kapsule_cluster_id | split("/") | last')" region=fr-par
+make preview stack=cluster env=sandbox
 ```
 
 > [!IMPORTANT]
@@ -417,9 +421,12 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
      make preview stack=network env=prod
      make up stack=network env=prod
 
-     # Layer 3A — prod Kapsule cluster (PRO2-XXS, protect=True) + scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
+     # Layer 3A — prod Kapsule cluster (minor branch `1.37`, `upgrade_pools=True`, `auto_upgrade` Sun 03:00 UTC — SEC-11, PRO2-XXS, protect=True) + scaleway.kubernetes.Acl (`scaleway_ranges=True`, `protect=True`)
      make preview stack=cluster env=prod
      make up stack=cluster env=prod
+     # Confirm `auto_upgrade.enabled=true` (sunday 03:00 UTC) and 0 drift on re-preview (SEC-11)
+     scw k8s cluster get "$(pulumi -C stacks/cluster stack output --stack prod stack_data --json | jq -r '.kapsule_cluster_id | split("/") | last')" region=fr-par
+     make preview stack=cluster env=prod
 
      # Open temporary break-glass Kapsule API Server access on cluster/prod (SEC-04)
      # Keep open only for cluster_addons/prod, metabase/shared, and Step 7 kubectl checks below — close immediately afterwards
@@ -530,11 +537,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    # Layer 1A — Confirm prod network (lb-ip-documentia-prod = 51.158.74.216; Bastion SSH disabled by default per ADR-008)
    make preview stack=network env=prod
 
-   # Layer 2 — Provision prod HA PG 16 Main (exports encrypted DataStackSecrets.pg_ca_certificate RDB CA PEM, SEC-06), HA Redis 8.6.6 TLS, S3 (protect=True)
+   # Layer 2 — Provision prod HA PG 16 Main (exports encrypted DataStackSecrets.pg_ca_certificate RDB CA PEM, SEC-06), HA Redis 8.6.6 TLS, S3 (stateful resources + SEC-11 guardrails `s3_bucket_acl`/`s3_bucket_sse`/`s3_bucket_policy`/`pg_acl` all `protect=True`)
    make preview stack=data env=prod
    make up stack=data env=prod
 
-   # Layer 3A — Confirm prod Kapsule cluster & ACL (PRO2-XXS, protect=True)
+   # Layer 3A — Confirm prod Kapsule cluster (`1.37`, `upgrade_pools=True`, `auto_upgrade` Sun 03:00 UTC — SEC-11) & ACL (PRO2-XXS, protect=True, 0 diff)
    make preview stack=cluster env=prod
 
    # Layer 3B — Optional local drift check on prod cluster_addons (requires temporary SEC-04 break-glass via scripts/with_k8s_access.sh)
@@ -662,7 +669,7 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
-| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); immutable `@sha256:` digest pinning enforced fail-closed on all 4 `stacks/apps` workloads in `prod` (`apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, `apps:replicate_analytics_image_digest`), zero `apps:*_image` overrides in `stacks/apps/Pulumi.prod.yaml`, confirmed by `kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}'` (`SEC-10`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
+| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); immutable `@sha256:` digest pinning enforced fail-closed on all 4 `stacks/apps` workloads in `prod` (`apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, `apps:replicate_analytics_image_digest`), zero `apps:*_image` overrides in `stacks/apps/Pulumi.prod.yaml`, confirmed by `kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}'` (`SEC-10`); universal Pulumi `protect=True` security guardrails enforced across all environments (`s3_bucket_acl`, `s3_bucket_sse`, `s3_bucket_policy`, and `pg_acl` in `stacks/data` on `sandbox`/`staging`/`prod`, plus `pg_acl` in `stacks/analytics` `shared`) and Kapsule `auto_upgrade` enabled drift-free (`cluster:kapsule_version="1.37"`, `upgrade_pools=True`, pool `ignore_changes=["version"]`, staggered `saturday` `03:00` UTC non-prod / `sunday` `03:00` UTC `prod` windows verified via `scw k8s cluster get` and 0-diff `make preview stack=cluster`, `SEC-11`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
 | **CI/CD & ARC (`SEC-02` & `SEC-04`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; `cnp-arc-runners-k8s-apiserver` (`CiliumNetworkPolicy`) enforced in `arc-runners` on all 3 envs; all K8s & PG jobs execute on `docia-arc-<env>` (`cluster_addons`, `postgres_main`, `apps` validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` exclusively on `docia-arc-prod`, verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts | Phase 1 & Phase 4 |
