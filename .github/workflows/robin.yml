@@ -28,7 +28,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Verify PR is internal (not from a fork)
+        id: pr_origin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${REPOSITORY:-}" || ! "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "is_internal=false" >> "${GITHUB_OUTPUT}"
+            echo "::error::Invalid repository or PR number."
+            exit 1
+          fi
+
+          if ! head_repo="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.repo.full_name // ""')"; then
+            echo "is_internal=false" >> "${GITHUB_OUTPUT}"
+            echo "::error::Failed to query PR #${PR_NUMBER} origin from GitHub API (fail-closed)."
+            exit 1
+          fi
+
+          if [[ -n "${head_repo}" && "${head_repo}" == "${REPOSITORY}" ]]; then
+            echo "is_internal=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_internal=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Skipping Robin: PR #${PR_NUMBER} does not originate from ${REPOSITORY}."
+          fi
+
       - name: Robin
+        if: steps.pr_origin.outputs.is_internal == 'true'
         uses: antongulin/robin@a31f9735129fc4945d216aa6dd6b68a98209820a # v2.13.5
         with:
           github-token: ${{ github.token }}

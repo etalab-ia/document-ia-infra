@@ -7,7 +7,8 @@ This document describes the automated continuous deployment (CD) architecture fo
 ## 1. Security & Design Principles
 
 1. **Zero Scaleway secrets and zero self-hosted runners on Pull Requests**:
-   - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`) on GitHub-hosted `ubuntu-latest` runners (`robin.yml` is triggered manually only via `/robin` PR comments).
+   - Because `etalab-ia/document-ia-infra` is a **public repository**, Pull Requests only trigger static verification workflows (`document-ia-infra-ci.yml`, `osv-scanner.yml`) on GitHub-hosted `ubuntu-latest` runners (`robin.yml` is triggered manually only via `/robin` PR comments from maintainers).
+   - **Anti-fork PR origin guard on `robin.yml` (`SEC-12`)**: Before invoking the third-party LLM action `antongulin/robin` (which uses `secrets.LLM_API_KEY` and `pull-requests: write`), the `pr_origin` step queries the GitHub API (`repos/${REPOSITORY}/pulls/${PR_NUMBER}`) via `env:` variables (zero `${{ ... }}` shell interpolation) and verifies `head.repo.full_name == github.repository` (fail-closed on forks, deleted forks where `head.repo == null`, or API errors). Fork PRs skip the `Robin` step cleanly so `secrets.LLM_API_KEY` is never consumed.
    - No Scaleway credentials and no private VPC ARC runners are ever reachable from external PRs or forks.
 2. **Strict Scaleway API vs. Private VPC / Kubernetes API runner separation (`SEC-04`)**:
    - **6 out of 13 stacks** (`base`, `network`, `analytics`, `observability`, `data`, `cluster`) communicate exclusively with the public Scaleway Control API (`TCP/443`) and execute on GitHub-hosted **`ubuntu-latest`** runners. Keeping Layer 3A `stacks/cluster` on `ubuntu-latest` ensures Kapsule control plane, node pool, and `scaleway.kubernetes.Acl` management remains available even during day-0 bootstrap or ARC recovery.
@@ -29,7 +30,7 @@ This document describes the automated continuous deployment (CD) architecture fo
 
 | Target | Git Trigger | Tag Regex & Ancestor Guard (`scripts/verify_release_tag.sh`) | GitHub Environment | Stacks Deployed (DAG) | Private VPC ARC Runner |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Pull Request** | `pull_request` → `develop` (`robin.yml`: manual `/robin` comment only) | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`; `robin` manual via `/robin`) | None (`ubuntu-latest` only) |
+| **Pull Request** | `pull_request` → `develop` (`robin.yml`: manual `/robin` comment on internal PRs only, `SEC-12`) | N/A (static CI only) | None | None (`uv-lock`, `build-lint-test`, `gitleaks`, `osv-scanner`; `robin` manual via `/robin`) | None (`ubuntu-latest` only) |
 | **Staging + evals** | `push` → `develop` | Branch `develop` only | `staging` | **1. `staging`**: `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps`<br>**2. `evals` (`shared`)**: `evals` (depends on `data/staging`, `cluster/staging`, `cluster_addons/staging`, `network/staging`) | `docia-arc-staging` (`cluster_addons`, `postgres_main`, `apps`, `evals`) |
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`cluster_addons`, `postgres_main`, `apps`) |
 | **Shared + Prod + dbt + metabase** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps`<br>**3. `dbt` & `metabase` (`shared`)**: `dbt` ∥ `metabase` (depend on `postgres_analytics`, `network/prod`, `cluster/prod`, `cluster_addons/prod`) | `docia-arc-prod` (`postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, `metabase`) |
@@ -118,6 +119,7 @@ flowchart TD
 | `.github/workflows/deploy-staging.yml` | Staging (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `evals` (`shared`) deployment triggered on `push` to `develop`. |
 | `.github/workflows/deploy-sandbox.yml` | Sandbox deployment triggered on `release` (`published`) with `-sandbox` tag verification. |
 | `.github/workflows/deploy-prod.yml` | Shared (`base`, `analytics`, `observability`, `postgres_analytics`) → Production (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `dbt` ∥ `metabase` (`shared`) deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
+| `.github/workflows/robin.yml` | Manual LLM PR review workflow (`antongulin/robin`, triggered exclusively via `/robin` comment from maintainers) hardened with the `SEC-12` fail-closed `pr_origin` anti-fork guard (`head.repo.full_name == github.repository`, zero `actions/checkout`, zero `${{ ... }}` shell interpolation). |
 
 ---
 

@@ -12,6 +12,7 @@ Dépôt d'Infrastructure as Code (**IaC**) pour le projet **Document IA**, dépl
 > * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architecture globale, diagrammes et décisions techniques (ADRs).
 > * [docs/SECURITY_AND_SECRETS.md](docs/SECURITY_AND_SECRETS.md) — Modèle de sécurité, matrice d'isolation locale et matrice IAM Scaleway.
 > * [docs/VULNERABILITY_MANAGEMENT_POLICY.md](docs/VULNERABILITY_MANAGEMENT_POLICY.md) — Politique CI/CD de sécurité : OSV-Scanner (Politique D7), Gitleaks, Dependabot et Branch Protection.
+> * [docs/CICD_DEPLOYMENT.md](docs/CICD_DEPLOYMENT.md) — Pipelines CI/CD GitHub Actions, déploiements Pulumi DAG, durcissement `SEC-12` (`robin.yml`) et configuration des GitHub Environments.
 > * [docs/STACK_BASE.md](docs/STACK_BASE.md) — Layer 0 (`stacks/base`) : VPC partagé, Cockpit logs/métriques, Container Registry privé & durcissement S3 state (`SEC-01`).
 > * [docs/STACK_NETWORK.md](docs/STACK_NETWORK.md) — Layer 1A (`stacks/network`) : Private Networks, Public Gateways NAT/Bastion, LB IPs & tokens Loki.
 > * [docs/STACK_ANALYTICS.md](docs/STACK_ANALYTICS.md) — Layer 1B (`stacks/analytics` & `stacks/postgres_analytics`) : PG 16 privé, VPC ACLs `/32`, RBAC dbt/Metabase & tunnel SSH.
@@ -277,12 +278,14 @@ pulumi -C stacks/test config set --stack dev --secret ma_cle "ma_valeur"
 │   ├── dependabot.yml         # Mises à jour hebdomadaires uv & github-actions (cooldown 7j)
 │   └── workflows/
 │       ├── document-ia-infra-ci.yml  # CI : uv lock, uv build, Ruff, Pyright, Pytest, Gitleaks
-│       └── osv-scanner.yml    # Scan vulnérabilités OSV-Scanner & Politique D7 (bloquant)
+│       ├── osv-scanner.yml    # Scan vulnérabilités OSV-Scanner & Politique D7 (bloquant)
+│       └── robin.yml          # Revue de PR manuelle (/robin) avec garde-fou anti-fork SEC-12
 ├── .gitleaks.toml             # Règles Gitleaks (Scaleway, Document IA, exclusion .env.local.example)
 ├── .osv-scanner.toml          # Exceptions temporaires OSV (Politique D7, <= 30j)
 ├── .pre-commit-config.yaml    # Hooks locaux pre-commit / pre-push (Ruff, Gitleaks, uv lock)
 ├── docs/
 │   ├── ARCHITECTURE.md                  # Architecture détaillée, diagrammes Mermaid & ADRs
+│   ├── CICD_DEPLOYMENT.md               # Pipelines CI/CD GitHub Actions, DAG Pulumi & garde-fou SEC-12
 │   ├── SECURITY_AND_SECRETS.md          # Modèle de sécurité, isolation locale & matrice IAM Scaleway
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # Politique CI/CD sécurité (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
