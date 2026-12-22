@@ -153,7 +153,7 @@ flowchart TD
     L2B["Layer 2B : stacks/postgres_main (staging / sandbox / prod — via Bastion)<br/>RBAC déclaratif PG 16 Main (docia_&lt;env&gt;_worker sur objets docia_&lt;env&gt;_api)"]
     L3A["Layer 3A : stacks/cluster (staging / sandbox / prod — Scaleway API :443)<br/>Kapsule Cilium, Node Pools privés, ACL API :6443 (SEC-04)"]
     L3B["Layer 3B : stacks/cluster_addons (staging / sandbox / prod — ARC / K8s :6443)<br/>Namespaces, Traefik, cert-manager, KEDA, Alloy, ARC (+ CNP :6443),<br/>PSA restricted &amp; System NetPols (SEC-09)"]
-    L4["Layers 4 / 4B / 4C / 4D (ARC / K8s :6443)<br/>stacks/apps · stacks/dbt · stacks/evals · stacks/metabase"]
+    L4["Layers 4 / 4B / 4C / 4D (ARC / K8s :6443)<br/>stacks/apps (digests @sha256 prod SEC-10) · stacks/dbt · stacks/evals · stacks/metabase"]
 
     L0 --> L1A
     L0 --> L1B1
@@ -185,7 +185,7 @@ flowchart TD
 | **8. Layer 2B** | `stacks/postgres_main` (`staging`, `sandbox`, `prod`) | `data (<env>)`, `network (network_boundary)` | `make up stack=postgres_main env=staging` *(puis `sandbox`, `prod`)* |
 | **9. Layer 3A** | `stacks/cluster` (`staging`, `sandbox`, `prod`) | `network (network_env)` *(+ VPC ACLs `analytics`)* | `make up stack=cluster env=staging` *(puis `sandbox`, `prod`)* |
 | **10. Layer 3B** | `stacks/cluster_addons` (`staging`, `sandbox`, `prod`) | `cluster (cluster_env)`, `network (network_env)` | `make up stack=cluster_addons env=staging` *(puis `sandbox`, `prod`)* |
-| **11. Layer 4** | `stacks/apps` (`staging`, `sandbox`, `prod`) | `base`, `network`, `postgres_analytics`, `data`, `cluster`, `cluster_addons` | `make up stack=apps env=staging` *(puis `sandbox`, `prod`)* |
+| **11. Layer 4** | `stacks/apps` (`staging`, `sandbox`, `prod`) | `base`, `network`, `postgres_analytics`, `data`, `cluster`, `cluster_addons` *(+ `SEC-10` digests `@sha256` en `prod`)* | `make up stack=apps env=staging` *(puis `sandbox` ; en `prod` : `make resolve-app-digests version=<tag>` avant `make up stack=apps env=prod`)* |
 | **12. Layer 4B/4C/4D** | `stacks/dbt`, `stacks/evals`, `stacks/metabase` (`shared`) | `base`, `network`, `cluster`, `cluster_addons` *(+ `postgres_analytics` ou `data`)* | `make up stack=dbt env=shared` · `evals` · `metabase` |
 
 > **Note ACL Kapsule `:6443` (SEC-04 — Break-glass partout)** : Les API Servers Kapsule (`:6443`) sont verrouillés par défaut via `scaleway.kubernetes.Acl` (`scaleway_ranges=True`, `protect=True` sur tous les environnements) ; en CI/CD, toutes les stacks Kubernetes (`cluster_addons`, `apps`, `evals`, `dbt`, `metabase`) s'exécutent sur les runners ARC in-VPC (`docia-arc-<env>`) confinés au FQDN `:6443` du cluster courant. En local, `make preview|up|refresh|destroy` sur ces stacks exécute le preflight `scripts/with_k8s_access.sh` (sonde TLS `:6443` de 3s, bypassable via `K8S_DIRECT_CONNECT=1`), qui échoue rapidement avec les commandes copier-coller d'ouverture temporaire IPv4 `/32` (`cluster:k8s_api_allowed_cidrs[0]`) et de révocation, également rappelées par `scripts/kubeconfig.sh`.
