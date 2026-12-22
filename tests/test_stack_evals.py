@@ -295,10 +295,10 @@ def test_pulumi_shared_yaml_has_expected_defaults_and_zero_plaintext_secrets() -
     assert stripped["document_ia_base_url"] == "https://scw.staging.api.document-ia.beta.gouv.fr/"
     assert stripped["enable_evals"] == "false"
     assert stripped["ingress_enabled"] == "true"
-    assert stripped["image_version"] == "staging-e822514"
+    assert stripped["image_version"] == "staging-372ed6e"
     assert (
         stripped["image_digest"]
-        == "sha256:463894401bce561ca021f3a4fe3e3c5d47239849d84aaade2265ddfc30ebf943"
+        == "sha256:6a3578aa6a4a87dd37097026ad96858df653b2b2ff75d5a0e360ab4aa9feec5a"
     )
     assert stripped["pg_ssl_mode"] == "require"
     assert (

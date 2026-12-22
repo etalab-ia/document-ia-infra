@@ -61,6 +61,7 @@ from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackSecrets
 from postgres_analytics import PostgresAnalyticsStackOutput, PostgresAnalyticsStackSecrets
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DEFAULT_MOCK_REGISTRY_DIGEST,
     DocumentIAMocks,
     get_exported_outputs,
@@ -209,6 +210,7 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
             "sandbox": "mock-analytics-password-sandbox",
             "prod": "mock-analytics-password-prod",
         },
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
     }
     base.update(overrides)
     return cast(PostgresAnalyticsStackSecrets, base)

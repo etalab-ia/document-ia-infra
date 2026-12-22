@@ -7,12 +7,22 @@ import pulumi_kubernetes as k8s
 
 from apps.config import AppsStackConfig
 from apps.network_policies import NetworkPoliciesBundle
-from apps.secrets import REGISTRY_PULL_SECRET_NAME, SECRET_NAMES, AppSecretsBundle
+from apps.secrets import (
+    PG_ANALYTICS_CA_MOUNT_PATH,
+    PG_MAIN_CA_MOUNT_PATH,
+    REGISTRY_PULL_SECRET_NAME,
+    SECRET_NAMES,
+    AppSecretsBundle,
+)
 from apps.workloads import (
+    PG_ANALYTICS_CA_CHECKSUM_ANNOTATION,
+    PG_MAIN_CA_CHECKSUM_ANNOTATION,
     SECRET_CHECKSUM_ANNOTATION,
     build_container_security_context,
     build_empty_dir_volume,
     build_non_secret_env_vars,
+    build_pg_analytics_ca_volume,
+    build_pg_main_ca_volume,
     build_pod_security_context,
 )
 from infra_lib import InfraContext
@@ -57,6 +67,7 @@ def create_cronjobs(
     # ------------------------------------------------------------------
     ppi_labels = ctx.k8s_labels("document-ia-remove-ppi")
     ppi_tmp_vol, ppi_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
+    ppi_pg_ca_vol, ppi_pg_ca_mount = build_pg_main_ca_volume(SECRET_NAMES["pg-main-ca"])
 
     ppi_env_map: dict[str, pulumi.Input[str]] = {
         "APP_ENV": effective_app_env,
@@ -64,9 +75,9 @@ def create_cronjobs(
         "EVENT_STORE_PPI_BATCH_SIZE": str(cfg.ppi_batch_size),
         "LOKI_URL": loki_url,
         "LOKI_LOGGING_ENABLED": "true",
+        "POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
     }
-    if cfg.pg_ssl_mode is not None:
-        ppi_env_map["POSTGRES_SSL_MODE"] = cfg.pg_ssl_mode
 
     remove_ppi = k8s.batch.v1.CronJob(
         ctx.resource_name("cron", "remove-ppi"),
@@ -91,6 +102,7 @@ def create_cronjobs(
                             labels=ppi_labels,
                             annotations={
                                 SECRET_CHECKSUM_ANNOTATION: secrets.checksums["cron-ppi"],
+                                PG_MAIN_CA_CHECKSUM_ANNOTATION: secrets.checksums["pg-main-ca"],
                             },
                         ),
                         spec=k8s.core.v1.PodSpecArgs(
@@ -117,10 +129,10 @@ def create_cronjobs(
                                         requests={"cpu": "100m", "memory": "256Mi"},
                                         limits={"cpu": "500m", "memory": "512Mi"},
                                     ),
-                                    volume_mounts=[ppi_tmp_mount],
+                                    volume_mounts=[ppi_tmp_mount, ppi_pg_ca_mount],
                                 )
                             ],
-                            volumes=[ppi_tmp_vol],
+                            volumes=[ppi_tmp_vol, ppi_pg_ca_vol],
                         ),
                     ),
                 ),
@@ -130,6 +142,7 @@ def create_cronjobs(
             provider=k8s_provider,
             depends_on=[
                 secrets.cron_ppi_secret,
+                secrets.pg_main_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.cron_ppi,
@@ -142,6 +155,10 @@ def create_cronjobs(
     # ------------------------------------------------------------------
     ana_labels = ctx.k8s_labels("document-ia-replicate-analytics")
     ana_tmp_vol, ana_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
+    ana_pg_main_ca_vol, ana_pg_main_ca_mount = build_pg_main_ca_volume(SECRET_NAMES["pg-main-ca"])
+    ana_pg_ana_ca_vol, ana_pg_ana_ca_mount = build_pg_analytics_ca_volume(
+        SECRET_NAMES["pg-analytics-ca"]
+    )
 
     ana_env_map: dict[str, pulumi.Input[str]] = {
         "APP_ENV": effective_app_env,
@@ -149,10 +166,11 @@ def create_cronjobs(
         "ANALYTICS_EVENT_BATCH_SIZE": str(cfg.analytics_event_batch_size),
         "LOKI_URL": loki_url,
         "LOKI_LOGGING_ENABLED": "true",
+        "POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
+        "ANALYTICS_POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "ANALYTICS_POSTGRES_SSL_ROOT_CERT": PG_ANALYTICS_CA_MOUNT_PATH,
     }
-    if cfg.pg_ssl_mode is not None:
-        ana_env_map["POSTGRES_SSL_MODE"] = cfg.pg_ssl_mode
-        ana_env_map["ANALYTICS_POSTGRES_SSL_MODE"] = cfg.pg_ssl_mode
 
     replicate_analytics = k8s.batch.v1.CronJob(
         ctx.resource_name("cron", "replicate-analytics"),
@@ -177,6 +195,10 @@ def create_cronjobs(
                             labels=ana_labels,
                             annotations={
                                 SECRET_CHECKSUM_ANNOTATION: secrets.checksums["cron-analytics"],
+                                PG_MAIN_CA_CHECKSUM_ANNOTATION: secrets.checksums["pg-main-ca"],
+                                PG_ANALYTICS_CA_CHECKSUM_ANNOTATION: secrets.checksums[
+                                    "pg-analytics-ca"
+                                ],
                             },
                         ),
                         spec=k8s.core.v1.PodSpecArgs(
@@ -203,10 +225,14 @@ def create_cronjobs(
                                         requests={"cpu": "250m", "memory": "512Mi"},
                                         limits={"cpu": "1000m", "memory": "1Gi"},
                                     ),
-                                    volume_mounts=[ana_tmp_mount],
+                                    volume_mounts=[
+                                        ana_tmp_mount,
+                                        ana_pg_main_ca_mount,
+                                        ana_pg_ana_ca_mount,
+                                    ],
                                 )
                             ],
-                            volumes=[ana_tmp_vol],
+                            volumes=[ana_tmp_vol, ana_pg_main_ca_vol, ana_pg_ana_ca_vol],
                         ),
                     ),
                 ),
@@ -216,6 +242,8 @@ def create_cronjobs(
             provider=k8s_provider,
             depends_on=[
                 secrets.cron_analytics_secret,
+                secrets.pg_main_ca_secret,
+                secrets.pg_analytics_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.cron_analytics,

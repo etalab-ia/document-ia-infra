@@ -199,6 +199,31 @@ def _resolve_tunnel_port() -> int:
     return port
 
 
+def _validate_pg_ca_cert(raw_cert: object) -> str:
+    """Valide que le certificat CA PostgreSQL analytics est un bloc PEM complet non vide."""
+    begin_marker = "-----BEGIN CERTIFICATE-----"
+    end_marker = "-----END CERTIFICATE-----"
+    if not isinstance(raw_cert, str):
+        raise ValueError(
+            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
+            f"(attendu un bloc PEM complet {begin_marker!r} ... {end_marker!r}, valeur masquée)."
+        )
+    begin_idx = raw_cert.find(begin_marker)
+    end_idx = raw_cert.find(end_marker)
+    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
+        raise ValueError(
+            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
+            f"(attendu un bloc PEM complet {begin_marker!r} ... {end_marker!r}, valeur masquée)."
+        )
+    body = raw_cert[begin_idx + len(begin_marker) : end_idx]
+    if not body.strip():
+        raise ValueError(
+            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
+            f"(corps PEM vide entre {begin_marker!r} et {end_marker!r}, valeur masquée)."
+        )
+    return raw_cert.strip()
+
+
 def _validate_base_boundaries(
     base_output: Mapping[str, object],
     expected_envs: tuple[str, ...],
@@ -253,6 +278,9 @@ def build_postgres_analytics_stack(
             "AnalyticsStackSecrets",
             redact_value=True,
         )
+    )
+    pg_ca_certificate = pulumi.Output.secret(
+        analytics_secrets.apply(lambda sec: _validate_pg_ca_cert(sec.get("pg_ca_certificate")))
     )
 
     direct_connect = os.environ.get("ANALYTICS_DIRECT_CONNECT") == "1"
@@ -706,6 +734,7 @@ def build_postgres_analytics_stack(
         "metabase_db_password": metabase_password.result,
         "dbt_db_password": dbt_password.result,
         "env_db_passwords": env_db_passwords,
+        "pg_ca_certificate": pg_ca_certificate,
     }
     if frozenset(stack_secrets) != _EXPECTED_SECRET_KEYS:
         raise RuntimeError(

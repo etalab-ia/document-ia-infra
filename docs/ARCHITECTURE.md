@@ -1476,6 +1476,7 @@ class PostgresAnalyticsStackSecrets(TypedDict): # Exported via pulumi.Output.sec
     metabase_db_password: str
     dbt_db_password: str
     env_db_passwords: dict[str, str]    # {"staging": "...", "sandbox": "...", "prod": "..."}
+    pg_ca_certificate: str              # Forwarded Scaleway RDB TLS CA PEM (SEC-06)
 ```
 
 ---

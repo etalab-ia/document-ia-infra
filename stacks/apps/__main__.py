@@ -269,8 +269,20 @@ def build_apps_stack(
             lambda sec: validate_pem_certificate(sec.get("redis_ca_cert"), "redis_ca_cert")
         )
     )
+    pg_main_ca_cert = pulumi.Output.secret(
+        data_secrets.apply(
+            lambda sec: validate_pem_certificate(sec.get("pg_ca_certificate"), "pg_main_ca_cert")
+        )
+    )
     analytics_db_password = pulumi.Output.secret(
         pg_analytics_secrets.apply(lambda sec: _resolve_analytics_env_password(sec, ctx.env))
+    )
+    pg_analytics_ca_cert = pulumi.Output.secret(
+        pg_analytics_secrets.apply(
+            lambda sec: validate_pem_certificate(
+                sec.get("pg_ca_certificate"), "pg_analytics_ca_cert"
+            )
+        )
     )
 
     # Secrets propres à `stacks/apps` (validation plan-time sur `Output[str]`, sans écho)
@@ -373,6 +385,8 @@ def build_apps_stack(
             redis_username=redis_username,
             redis_password=redis_password,
             redis_ca_cert=redis_ca_cert,
+            pg_main_ca_cert=pg_main_ca_cert,
+            pg_analytics_ca_cert=pg_analytics_ca_cert,
             s3_access_key=s3_access_key,
             s3_secret_key=s3_secret_key,
             loki_bearer_token=loki_bearer_token,

@@ -32,6 +32,7 @@ class PostgresAnalyticsStackSecrets(TypedDict):
     metabase_db_password: str
     dbt_db_password: str
     env_db_passwords: dict[str, str]
+    pg_ca_certificate: str
 
 
 def get_postgres_analytics_stack_output(

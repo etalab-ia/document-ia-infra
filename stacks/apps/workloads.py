@@ -9,6 +9,9 @@ import pulumi_kubernetes as k8s
 from apps.config import AppsStackConfig
 from apps.network_policies import NetworkPoliciesBundle
 from apps.secrets import (
+    PG_ANALYTICS_CA_MOUNT_DIR,
+    PG_MAIN_CA_MOUNT_DIR,
+    PG_MAIN_CA_MOUNT_PATH,
     REDIS_CA_MOUNT_DIR,
     REGISTRY_PULL_SECRET_NAME,
     SECRET_NAMES,
@@ -20,8 +23,12 @@ from infra_lib import InfraContext
 HARDENED_UID = 10001
 HARDENED_GID = 10001
 REDIS_CA_VOLUME_NAME = "redis-ca"
+PG_MAIN_CA_VOLUME_NAME = "pg-main-ca"
+PG_ANALYTICS_CA_VOLUME_NAME = "pg-analytics-ca"
 SECRET_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/secret-checksum"
 REDIS_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/redis-ca-checksum"
+PG_MAIN_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/pg-main-ca-checksum"
+PG_ANALYTICS_CA_CHECKSUM_ANNOTATION = "docia.beta.gouv.fr/pg-analytics-ca-checksum"
 
 # Alignement graceful shutdown API sur SYNC_EXECUTION_MAX_WAIT_SECONDS="60" :
 # Gunicorn laisse 65s de grâce aux requêtes en cours (timeout worker 70s) et Kubernetes
@@ -78,24 +85,64 @@ def build_empty_dir_volume(
     return volume, mount
 
 
+def build_ca_volume(
+    *,
+    volume_name: str,
+    secret_name: str,
+    secret_key: str,
+    mount_dir: str,
+) -> tuple[k8s.core.v1.VolumeArgs, k8s.core.v1.VolumeMountArgs]:
+    """Monte un certificat CA (`secret_key` -> `ca.crt`) en lecture seule (`0444`)."""
+    volume = k8s.core.v1.VolumeArgs(
+        name=volume_name,
+        secret=k8s.core.v1.SecretVolumeSourceArgs(
+            secret_name=secret_name,
+            default_mode=0o444,
+            items=[k8s.core.v1.KeyToPathArgs(key=secret_key, path="ca.crt")],
+        ),
+    )
+    mount = k8s.core.v1.VolumeMountArgs(
+        name=volume_name,
+        mount_path=mount_dir,
+        read_only=True,
+    )
+    return volume, mount
+
+
 def build_redis_ca_volume(
     secret_name: str,
 ) -> tuple[k8s.core.v1.VolumeArgs, k8s.core.v1.VolumeMountArgs]:
     """Monte le certificat CA Redis (`redis-ca.crt`) en lecture seule sous `/etc/ssl/redis`."""
-    volume = k8s.core.v1.VolumeArgs(
-        name=REDIS_CA_VOLUME_NAME,
-        secret=k8s.core.v1.SecretVolumeSourceArgs(
-            secret_name=secret_name,
-            default_mode=0o444,
-            items=[k8s.core.v1.KeyToPathArgs(key="redis-ca.crt", path="ca.crt")],
-        ),
+    return build_ca_volume(
+        volume_name=REDIS_CA_VOLUME_NAME,
+        secret_name=secret_name,
+        secret_key="redis-ca.crt",
+        mount_dir=REDIS_CA_MOUNT_DIR,
     )
-    mount = k8s.core.v1.VolumeMountArgs(
-        name=REDIS_CA_VOLUME_NAME,
-        mount_path=REDIS_CA_MOUNT_DIR,
-        read_only=True,
+
+
+def build_pg_main_ca_volume(
+    secret_name: str,
+) -> tuple[k8s.core.v1.VolumeArgs, k8s.core.v1.VolumeMountArgs]:
+    """Monte la CA PostgreSQL Main (`pg-main-ca.crt`) en RO sous `/etc/ssl/postgres/main`."""
+    return build_ca_volume(
+        volume_name=PG_MAIN_CA_VOLUME_NAME,
+        secret_name=secret_name,
+        secret_key="pg-main-ca.crt",
+        mount_dir=PG_MAIN_CA_MOUNT_DIR,
     )
-    return volume, mount
+
+
+def build_pg_analytics_ca_volume(
+    secret_name: str,
+) -> tuple[k8s.core.v1.VolumeArgs, k8s.core.v1.VolumeMountArgs]:
+    """Monte la CA PG Analytics (`pg-analytics-ca.crt`) en RO sous `/etc/ssl/postgres/analytics`."""
+    return build_ca_volume(
+        volume_name=PG_ANALYTICS_CA_VOLUME_NAME,
+        secret_name=secret_name,
+        secret_key="pg-analytics-ca.crt",
+        mount_dir=PG_ANALYTICS_CA_MOUNT_DIR,
+    )
 
 
 def build_non_secret_env_vars(
@@ -142,6 +189,7 @@ def create_workloads(
     api_labels = ctx.k8s_labels("document-ia-api")
     api_tmp_vol, api_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "512Mi")
     api_ca_vol, api_ca_mount = build_redis_ca_volume(SECRET_NAMES["redis-ca"])
+    api_pg_ca_vol, api_pg_ca_mount = build_pg_main_ca_volume(SECRET_NAMES["pg-main-ca"])
 
     api_env_map: dict[str, pulumi.Input[str]] = {
         "APP_ENV": effective_app_env,
@@ -176,9 +224,9 @@ def create_workloads(
         "S3_USE_SSL": "true",
         "LOKI_URL": loki_url,
         "LOKI_LOGGING_ENABLED": "true",
+        "POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
     }
-    if cfg.pg_ssl_mode is not None:
-        api_env_map["POSTGRES_SSL_MODE"] = cfg.pg_ssl_mode
 
     api_deployment = k8s.apps.v1.Deployment(
         ctx.resource_name("deploy", "api"),
@@ -214,6 +262,7 @@ def create_workloads(
                     annotations={
                         SECRET_CHECKSUM_ANNOTATION: secrets.checksums["api"],
                         REDIS_CA_CHECKSUM_ANNOTATION: secrets.checksums["redis-ca"],
+                        PG_MAIN_CA_CHECKSUM_ANNOTATION: secrets.checksums["pg-main-ca"],
                     },
                 ),
                 spec=k8s.core.v1.PodSpecArgs(
@@ -274,10 +323,10 @@ def create_workloads(
                                 timeout_seconds=3,
                                 failure_threshold=3,
                             ),
-                            volume_mounts=[api_tmp_mount, api_ca_mount],
+                            volume_mounts=[api_tmp_mount, api_ca_mount, api_pg_ca_mount],
                         )
                     ],
-                    volumes=[api_tmp_vol, api_ca_vol],
+                    volumes=[api_tmp_vol, api_ca_vol, api_pg_ca_vol],
                 ),
             ),
         ),
@@ -286,6 +335,7 @@ def create_workloads(
             depends_on=[
                 secrets.api_secret,
                 secrets.redis_ca_secret,
+                secrets.pg_main_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.api,
@@ -324,6 +374,7 @@ def create_workloads(
     worker_labels = ctx.k8s_labels("document-ia-worker")
     worker_tmp_vol, worker_tmp_mount = build_empty_dir_volume("tmp", "/tmp", "1Gi")
     worker_ca_vol, worker_ca_mount = build_redis_ca_volume(SECRET_NAMES["redis-ca"])
+    worker_pg_ca_vol, worker_pg_ca_mount = build_pg_main_ca_volume(SECRET_NAMES["pg-main-ca"])
 
     # Note : Ne PAS définir `TESSDATA_PREFIX` afin de conserver le chemin baked dans l'image Nix
     # (`/app/document-ia-worker/.models/tessdata`).
@@ -364,9 +415,9 @@ def create_workloads(
         "S3_USE_SSL": "true",
         "LOKI_URL": loki_url,
         "LOKI_LOGGING_ENABLED": "true",
+        "POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
     }
-    if cfg.pg_ssl_mode is not None:
-        worker_env_map["POSTGRES_SSL_MODE"] = cfg.pg_ssl_mode
 
     worker_deployment = k8s.apps.v1.Deployment(
         ctx.resource_name("deploy", "worker"),
@@ -386,6 +437,7 @@ def create_workloads(
                     annotations={
                         SECRET_CHECKSUM_ANNOTATION: secrets.checksums["worker"],
                         REDIS_CA_CHECKSUM_ANNOTATION: secrets.checksums["redis-ca"],
+                        PG_MAIN_CA_CHECKSUM_ANNOTATION: secrets.checksums["pg-main-ca"],
                     },
                 ),
                 spec=k8s.core.v1.PodSpecArgs(
@@ -420,10 +472,10 @@ def create_workloads(
                                 requests={"cpu": "500m", "memory": "2Gi"},
                                 limits={"cpu": "2000m", "memory": "3Gi"},
                             ),
-                            volume_mounts=[worker_tmp_mount, worker_ca_mount],
+                            volume_mounts=[worker_tmp_mount, worker_ca_mount, worker_pg_ca_mount],
                         )
                     ],
-                    volumes=[worker_tmp_vol, worker_ca_vol],
+                    volumes=[worker_tmp_vol, worker_ca_vol, worker_pg_ca_vol],
                 ),
             ),
         ),
@@ -433,6 +485,7 @@ def create_workloads(
             depends_on=[
                 secrets.worker_secret,
                 secrets.redis_ca_secret,
+                secrets.pg_main_ca_secret,
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.worker,

@@ -14,12 +14,18 @@ from infra_lib import InfraContext
 
 REDIS_CA_MOUNT_DIR = "/etc/ssl/redis"
 REDIS_CA_MOUNT_PATH = f"{REDIS_CA_MOUNT_DIR}/ca.crt"
+PG_MAIN_CA_MOUNT_DIR = "/etc/ssl/postgres/main"
+PG_MAIN_CA_MOUNT_PATH = f"{PG_MAIN_CA_MOUNT_DIR}/ca.crt"
+PG_ANALYTICS_CA_MOUNT_DIR = "/etc/ssl/postgres/analytics"
+PG_ANALYTICS_CA_MOUNT_PATH = f"{PG_ANALYTICS_CA_MOUNT_DIR}/ca.crt"
 REGISTRY_PULL_SECRET_NAME = "docia-registry-pull-secret"
 
 SECRET_NAMES: dict[str, str] = {
     "api": "docia-api-secret",
     "worker": "docia-worker-secret",
     "redis-ca": "docia-redis-ca-secret",
+    "pg-main-ca": "docia-pg-main-ca-secret",
+    "pg-analytics-ca": "docia-pg-analytics-ca-secret",
     "cron-ppi": "docia-cron-ppi-secret",
     "cron-analytics": "docia-cron-analytics-secret",
     "keda-redis": "docia-keda-redis-secret",
@@ -58,6 +64,8 @@ SECRET_ALLOWED_KEYS: dict[str, frozenset[str]] = {
         }
     ),
     "redis-ca": frozenset({"redis-ca.crt"}),
+    "pg-main-ca": frozenset({"pg-main-ca.crt"}),
+    "pg-analytics-ca": frozenset({"pg-analytics-ca.crt"}),
     "cron-ppi": frozenset(
         {
             "POSTGRESQL_URL",
@@ -81,12 +89,32 @@ SECRET_ALLOWED_KEYS: dict[str, frozenset[str]] = {
 }
 
 # Matrice déclarative stricte des clés explicitement interdites par rôle (fail-closed).
+_ALL_CREDENTIAL_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "POSTGRESQL_URL",
+        "ANALYTICS_POSTGRESQL_URL",
+        "REDIS_URL",
+        "S3_ACCESS_KEY_ID",
+        "S3_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "API_KEY_PEPPER_HASH",
+        "API_KEY_PEPPER_CHK",
+        "WEBHOOK_SECRET_ENCRYPTION_KEY",
+        "DOCUMENT_IA_API_KEY",
+        "LOKI_BEARER_TOKEN",
+        "DBT_PASSWORD",
+        "DBT_PG_PASSWORD",
+    }
+)
+
 SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
     "api": frozenset(
         {
             "ANALYTICS_POSTGRESQL_URL",
             "OPENAI_API_KEY",
             "redis-ca.crt",
+            "pg-main-ca.crt",
+            "pg-analytics-ca.crt",
             "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
@@ -98,31 +126,21 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "DOCUMENT_IA_API_KEY",
             "ANALYTICS_POSTGRESQL_URL",
             "redis-ca.crt",
+            "pg-main-ca.crt",
+            "pg-analytics-ca.crt",
             "DBT_PASSWORD",
             "DBT_PG_PASSWORD",
         }
     ),
-    "redis-ca": frozenset(
-        {
-            "POSTGRESQL_URL",
-            "ANALYTICS_POSTGRESQL_URL",
-            "REDIS_URL",
-            "S3_ACCESS_KEY_ID",
-            "S3_SECRET_ACCESS_KEY",
-            "OPENAI_API_KEY",
-            "API_KEY_PEPPER_HASH",
-            "API_KEY_PEPPER_CHK",
-            "WEBHOOK_SECRET_ENCRYPTION_KEY",
-            "DOCUMENT_IA_API_KEY",
-            "LOKI_BEARER_TOKEN",
-            "DBT_PASSWORD",
-            "DBT_PG_PASSWORD",
-        }
-    ),
+    "redis-ca": _ALL_CREDENTIAL_SECRET_KEYS | frozenset({"pg-main-ca.crt", "pg-analytics-ca.crt"}),
+    "pg-main-ca": _ALL_CREDENTIAL_SECRET_KEYS | frozenset({"redis-ca.crt", "pg-analytics-ca.crt"}),
+    "pg-analytics-ca": _ALL_CREDENTIAL_SECRET_KEYS | frozenset({"redis-ca.crt", "pg-main-ca.crt"}),
     "cron-ppi": frozenset(
         {
             "REDIS_URL",
             "redis-ca.crt",
+            "pg-main-ca.crt",
+            "pg-analytics-ca.crt",
             "S3_ACCESS_KEY_ID",
             "S3_SECRET_ACCESS_KEY",
             "ANALYTICS_POSTGRESQL_URL",
@@ -139,6 +157,8 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
         {
             "REDIS_URL",
             "redis-ca.crt",
+            "pg-main-ca.crt",
+            "pg-analytics-ca.crt",
             "S3_ACCESS_KEY_ID",
             "S3_SECRET_ACCESS_KEY",
             "OPENAI_API_KEY",
@@ -150,24 +170,8 @@ SECRET_FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
             "DBT_PG_PASSWORD",
         }
     ),
-    "keda-redis": frozenset(
-        {
-            "POSTGRESQL_URL",
-            "ANALYTICS_POSTGRESQL_URL",
-            "REDIS_URL",
-            "redis-ca.crt",
-            "S3_ACCESS_KEY_ID",
-            "S3_SECRET_ACCESS_KEY",
-            "OPENAI_API_KEY",
-            "API_KEY_PEPPER_HASH",
-            "API_KEY_PEPPER_CHK",
-            "WEBHOOK_SECRET_ENCRYPTION_KEY",
-            "DOCUMENT_IA_API_KEY",
-            "LOKI_BEARER_TOKEN",
-            "DBT_PASSWORD",
-            "DBT_PG_PASSWORD",
-        }
-    ),
+    "keda-redis": _ALL_CREDENTIAL_SECRET_KEYS
+    | frozenset({"redis-ca.crt", "pg-main-ca.crt", "pg-analytics-ca.crt"}),
 }
 
 # Clés sensibles qui ne doivent jamais apparaître en clair dans `container.env`.
@@ -211,6 +215,8 @@ class AppSecretsInputs:
     redis_username: pulumi.Output[str] = field(repr=False)
     redis_password: pulumi.Output[str] = field(repr=False)
     redis_ca_cert: pulumi.Output[str] = field(repr=False)
+    pg_main_ca_cert: pulumi.Output[str] = field(repr=False)
+    pg_analytics_ca_cert: pulumi.Output[str] = field(repr=False)
     s3_access_key: pulumi.Output[str] = field(repr=False)
     s3_secret_key: pulumi.Output[str] = field(repr=False)
     loki_bearer_token: pulumi.Output[str] = field(repr=False)
@@ -231,6 +237,8 @@ class AppSecretsBundle:
     api_secret: k8s.core.v1.Secret
     worker_secret: k8s.core.v1.Secret
     redis_ca_secret: k8s.core.v1.Secret
+    pg_main_ca_secret: k8s.core.v1.Secret
+    pg_analytics_ca_secret: k8s.core.v1.Secret
     cron_ppi_secret: k8s.core.v1.Secret
     cron_analytics_secret: k8s.core.v1.Secret
     keda_redis_secret: k8s.core.v1.Secret
@@ -242,6 +250,8 @@ class AppSecretsBundle:
             self.api_secret,
             self.worker_secret,
             self.redis_ca_secret,
+            self.pg_main_ca_secret,
+            self.pg_analytics_ca_secret,
             self.cron_ppi_secret,
             self.cron_analytics_secret,
             self.keda_redis_secret,
@@ -538,6 +548,28 @@ def create_app_secrets(
         k8s_provider=k8s_provider,
     )
 
+    # 3b. docia-pg-main-ca-secret (CA PostgreSQL Main monté en volume RO uniquement, hors envFrom)
+    pg_main_ca_payload = inputs.pg_main_ca_cert.apply(lambda cert: {"pg-main-ca.crt": cert})
+    pg_main_ca_secret, checksums["pg-main-ca"] = _create_role_secret(
+        ctx,
+        role="pg-main-ca",
+        namespace=namespace,
+        payload=pg_main_ca_payload,
+        k8s_provider=k8s_provider,
+    )
+
+    # 3c. docia-pg-analytics-ca-secret (CA PG Analytics monté uniquement sur replicate-analytics)
+    pg_analytics_ca_payload = inputs.pg_analytics_ca_cert.apply(
+        lambda cert: {"pg-analytics-ca.crt": cert}
+    )
+    pg_analytics_ca_secret, checksums["pg-analytics-ca"] = _create_role_secret(
+        ctx,
+        role="pg-analytics-ca",
+        namespace=namespace,
+        payload=pg_analytics_ca_payload,
+        k8s_provider=k8s_provider,
+    )
+
     # 4. docia-cron-ppi-secret (PG Main worker + Loki uniquement)
     cron_ppi_payload = pulumi.Output.all(
         pg_worker_url,
@@ -627,6 +659,8 @@ def create_app_secrets(
         api_secret=api_secret,
         worker_secret=worker_secret,
         redis_ca_secret=redis_ca_secret,
+        pg_main_ca_secret=pg_main_ca_secret,
+        pg_analytics_ca_secret=pg_analytics_ca_secret,
         cron_ppi_secret=cron_ppi_secret,
         cron_analytics_secret=cron_analytics_secret,
         keda_redis_secret=keda_redis_secret,
