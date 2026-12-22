@@ -22,6 +22,7 @@ from infra_lib.stack_output import (
     get_stack_reference,
     get_stack_secrets,
 )
+from infra_lib.tls import validate_pem_certificate
 
 __all__ = [
     "DEFAULT_MIN_PUBLIC_IPV4_PREFIXLEN",
@@ -40,5 +41,6 @@ __all__ = [
     "get_stack_secrets",
     "load_cidr_list_config",
     "validate_kapsule_apiserver_url",
+    "validate_pem_certificate",
     "validate_public_ipv4_cidrs",
 ]

@@ -18,6 +18,7 @@ from infra_lib import (
     S3BucketServerSideEncryption,
     export_stack_data,
     export_stack_secrets,
+    validate_pem_certificate,
 )
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -58,10 +59,6 @@ _DEFAULT_PG_BACKUP_RETENTION_DAYS = 7
 _MIN_PG_BACKUP_RETENTION_DAYS = 1
 _MAX_PG_BACKUP_RETENTION_DAYS = 7
 _DEFAULT_PG_PORT = 5432
-_REQUIRED_PG_SETTINGS: dict[str, str] = {
-    "log_connections": "on",
-    "log_disconnections": "on",
-}
 
 _DEFAULT_REDIS_VERSION = "8.6.6"
 _MIN_REDIS_MAJOR_VERSION = 7
@@ -588,27 +585,7 @@ def _extract_redis_port(
 
 def _validate_pem_ca_cert(raw_cert: object, label: str) -> str:
     """Valide qu'un certificat CA est un bloc PEM complet non vide (valeur masquée en erreur)."""
-    begin_marker = "-----BEGIN CERTIFICATE-----"
-    end_marker = "-----END CERTIFICATE-----"
-    if not isinstance(raw_cert, str):
-        raise ValueError(
-            f"Certificat CA {label} absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    begin_idx = raw_cert.find(begin_marker)
-    end_idx = raw_cert.find(end_marker)
-    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
-        raise ValueError(
-            f"Certificat CA {label} absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    body = raw_cert[begin_idx + len(begin_marker) : end_idx]
-    if not body.strip():
-        raise ValueError(
-            f"Certificat CA {label} absent ou invalide (corps PEM vide entre "
-            f"{begin_marker!r} et {end_marker!r}, valeur masquée)."
-        )
-    return raw_cert.strip()
+    return validate_pem_certificate(raw_cert, label)
 
 
 def _validate_redis_ca_cert(raw_cert: object) -> str:
@@ -792,7 +769,9 @@ def build_data_stack(
         backup_same_region=True,
         backup_schedule_frequency=cfg.pg_backup_schedule_frequency,
         backup_schedule_retention=cfg.pg_backup_schedule_retention,
-        settings=dict(_REQUIRED_PG_SETTINGS),
+        # Note SEC-06 : Scaleway Managed RDB PostgreSQL-16 n'expose ni `log_connections` ni
+        # `log_disconnections` dans `available_settings` (vérifié live sur
+        # `GET /rdb/v1/regions/fr-par/database-engines`).
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),

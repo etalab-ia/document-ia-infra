@@ -273,10 +273,8 @@ def test_build_analytics_stack_nominal() -> None:
         assert pg.inputs["backupSameRegion"] is True
         assert pg.inputs["backupScheduleFrequency"] == 24
         assert pg.inputs["backupScheduleRetention"] == 30
-        assert pg.inputs["settings"] == {
-            "log_connections": "on",
-            "log_disconnections": "on",
-        }
+        # Scaleway Managed RDB PG-16 ne supporte pas log_connections/log_disconnections
+        assert "settings" not in pg.inputs
 
         # 4. databases.Acl vide (docia_analytics est créée dans stacks/postgres_analytics)
         pg_acl = mocks.find_resource("pg-analytics-acl-documentia-shared")
@@ -500,7 +498,7 @@ def test_build_analytics_stack_propagates_dynamic_db_port_to_vpc_acl() -> None:
 )
 def test_validate_pg_ca_cert_rejects_invalid_values_without_leaking(bad_cert: object) -> None:
     with pytest.raises(
-        ValueError, match="Certificat CA PostgreSQL analytics absent ou invalide"
+        ValueError, match="Certificat CA PEM invalide pour PostgreSQL analytics"
     ) as exc_info:
         _validate_pg_ca_cert(bad_cert)
     assert "ANALYTICS_LEAK_MARKER" not in str(exc_info.value)
@@ -538,7 +536,7 @@ def test_build_analytics_stack_rejects_invalid_pg_ca_cert(bad_cert: str) -> None
         )
 
     with pytest.raises(
-        ValueError, match="Certificat CA PostgreSQL analytics absent ou invalide"
+        ValueError, match="Certificat CA PEM invalide pour PostgreSQL analytics"
     ) as exc_info:
         run_with_pulumi_mocks(mocks, _run, project="analytics", stack="shared")
     assert "ANALYTICS_STACK_LEAK" not in str(exc_info.value)
@@ -970,7 +968,7 @@ def test_build_postgres_analytics_rejects_invalid_pg_ca_cert(bad_cert: object) -
         )
 
     with pytest.raises(
-        ValueError, match="Certificat CA PostgreSQL analytics absent ou invalide"
+        ValueError, match="Certificat CA PEM invalide pour PostgreSQL analytics"
     ) as exc_info:
         run_with_pulumi_mocks(mocks, _run, project="postgres_analytics", stack="shared")
     assert "PG_ANALYTICS_FORWARD_LEAK" not in str(exc_info.value)

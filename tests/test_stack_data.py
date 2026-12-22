@@ -528,10 +528,8 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert pg.inputs["backupSameRegion"] is True
         assert pg.inputs["backupScheduleFrequency"] == 24
         assert pg.inputs["backupScheduleRetention"] == 7
-        assert pg.inputs["settings"] == {
-            "log_connections": "on",
-            "log_disconnections": "on",
-        }
+        # Scaleway Managed RDB PG-16 ne supporte pas log_connections/log_disconnections
+        assert "settings" not in pg.inputs
 
         pg_acl = mocks.find_resource("pg-main-acl-documentia-staging")
         assert pg_acl is not None
@@ -871,7 +869,7 @@ def test_build_data_stack_rejects_invalid_redis_ca_cert() -> None:
             pulumi.Output.from_input(_mock_pg_analytics_output()),
         )
 
-    with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour TLS Redis"):
         run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
 
 
@@ -1007,7 +1005,7 @@ def test_build_data_stack_rejects_truncated_redis_ca_cert() -> None:
             pulumi.Output.from_input(_mock_pg_analytics_output()),
         )
 
-    with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour TLS Redis"):
         run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
 
 
@@ -1111,7 +1109,7 @@ def test_evals_password_override_special_matches_scaleway_and_never_percent_enco
     ],
 )
 def test_validate_redis_ca_cert_rejects_empty_or_inverted_pem(bad_pem: str) -> None:
-    with pytest.raises(ValueError, match="Certificat CA TLS Redis absent ou invalide"):
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour TLS Redis"):
         _validate_redis_ca_cert(bad_pem)
 
 
@@ -1131,7 +1129,7 @@ def test_validate_redis_ca_cert_rejects_empty_or_inverted_pem(bad_pem: str) -> N
 )
 def test_validate_pem_ca_cert_rejects_invalid_pg_cert_without_leaking(bad_cert: object) -> None:
     with pytest.raises(
-        ValueError, match="Certificat CA PostgreSQL Main absent ou invalide"
+        ValueError, match="Certificat CA PEM invalide pour PostgreSQL Main"
     ) as exc_info:
         _validate_pem_ca_cert(bad_cert, "PostgreSQL Main")
     assert "SENSITIVE_LEAK_MARKER" not in str(exc_info.value)
@@ -1170,7 +1168,7 @@ def test_build_data_stack_rejects_invalid_pg_ca_cert(bad_cert: str) -> None:
         )
 
     with pytest.raises(
-        ValueError, match="Certificat CA PostgreSQL Main absent ou invalide"
+        ValueError, match="Certificat CA PEM invalide pour PostgreSQL Main"
     ) as exc_info:
         run_with_pulumi_mocks(mocks, _run, project="data", stack="staging")
     assert "PG_LEAK_SENTINEL" not in str(exc_info.value)

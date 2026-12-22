@@ -405,7 +405,10 @@ def create_app_secrets(
     inputs: AppSecretsInputs,
     k8s_provider: k8s.Provider,
 ) -> AppSecretsBundle:
-    """Crée les 5 Secrets K8s par rôle + `docia-redis-ca-secret` (volume seul) + pull secret OCI."""
+    """Crée les 5 Secrets K8s par rôle + 3 Secrets CA volume seul
+    (`docia-redis-ca-secret`, `docia-pg-main-ca-secret`, `docia-pg-analytics-ca-secret`)
+    + pull secret OCI (9 Secrets au total).
+    """
     pg_api_url = pulumi.Output.secret(
         pulumi.Output.all(
             inputs.pg_main_api_user,

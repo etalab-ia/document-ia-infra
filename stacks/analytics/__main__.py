@@ -12,7 +12,12 @@ import pulumi
 import pulumi_random as random
 import pulumiverse_scaleway as scaleway
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    export_stack_data,
+    export_stack_secrets,
+    validate_pem_certificate,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -33,10 +38,6 @@ _MAX_BACKUP_RETENTION_DAYS = 365
 _MIN_VOLUME_SIZE_GB = 5
 _MAX_VOLUME_SIZE_GB = 10000
 _DEFAULT_DB_PORT = 5432
-_REQUIRED_PG_SETTINGS: dict[str, str] = {
-    "log_connections": "on",
-    "log_disconnections": "on",
-}
 _EPHEMERAL_PORT_LOW = 32768
 _EPHEMERAL_PORT_HIGH = 65535
 _MAX_TCP_PORT = 65535
@@ -256,27 +257,7 @@ def _extract_private_network_port(
 
 def _validate_pg_ca_cert(raw_cert: object) -> str:
     """Valide que le certificat CA PostgreSQL analytics est un bloc PEM complet non vide."""
-    begin_marker = "-----BEGIN CERTIFICATE-----"
-    end_marker = "-----END CERTIFICATE-----"
-    if not isinstance(raw_cert, str):
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    begin_idx = raw_cert.find(begin_marker)
-    end_idx = raw_cert.find(end_marker)
-    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide (attendu un bloc PEM complet "
-            f"{begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    body = raw_cert[begin_idx + len(begin_marker) : end_idx]
-    if not body.strip():
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide (corps PEM vide entre "
-            f"{begin_marker!r} et {end_marker!r}, valeur masquée)."
-        )
-    return raw_cert.strip()
+    return validate_pem_certificate(raw_cert, "PostgreSQL analytics")
 
 
 def _build_vpc_ipv4_acl_rules(
@@ -374,7 +355,9 @@ def build_analytics_stack(
         backup_same_region=True,
         backup_schedule_frequency=_DEFAULT_BACKUP_FREQUENCY_HOURS,
         backup_schedule_retention=cfg.backup_schedule_retention,
-        settings=dict(_REQUIRED_PG_SETTINGS),
+        # Note SEC-06 : Scaleway Managed RDB PostgreSQL-16 n'expose ni `log_connections` ni
+        # `log_disconnections` dans `available_settings` (vérifié live sur
+        # `GET /rdb/v1/regions/fr-par/database-engines`).
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),

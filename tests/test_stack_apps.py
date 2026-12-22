@@ -1486,6 +1486,86 @@ def test_secret_rotation_updates_pod_template_checksum() -> None:
     assert checksums[0] != checksums[1]
 
 
+def test_pg_ca_rotation_updates_expected_workload_checksums() -> None:
+    """La rotation des CA PG Main et PG Analytics met à jour uniquement les checksums attendus."""
+    main_v1 = "-----BEGIN CERTIFICATE-----\nMOCKPGMAINCAV1\n-----END CERTIFICATE-----"
+    main_v2 = "-----BEGIN CERTIFICATE-----\nMOCKPGMAINCAV2\n-----END CERTIFICATE-----"
+    analytics_v1 = "-----BEGIN CERTIFICATE-----\nMOCKPGANALYTICSCAV1\n-----END CERTIFICATE-----"
+    analytics_v2 = "-----BEGIN CERTIFICATE-----\nMOCKPGANALYTICSCAV2\n-----END CERTIFICATE-----"
+
+    def _collect_annotations(
+        pg_main_ca_cert: str, pg_analytics_ca_cert: str
+    ) -> dict[str, dict[str, str]]:
+        mocks = DocumentIAMocks()
+        ctx = _apps_context("staging")
+        cfg = _valid_apps_config("staging")
+        captured: dict[str, dict[str, str]] = {}
+
+        async def _run() -> None:
+            resources = _build_default_stack(
+                ctx,
+                cfg,
+                data_sec=_mock_data_secrets("staging", pg_ca_certificate=pg_main_ca_cert),
+                pg_ana_sec=_mock_pg_analytics_secrets(pg_ca_certificate=pg_analytics_ca_cert),
+            )
+            await _await_apps_resources(resources)
+            for dep in mocks.resources_by_type("kubernetes:apps/v1:Deployment"):
+                name = dep.inputs["metadata"]["name"]
+                captured[name] = dict(dep.inputs["spec"]["template"]["metadata"]["annotations"])
+            for cj in mocks.resources_by_type("kubernetes:batch/v1:CronJob"):
+                name = cj.inputs["metadata"]["name"]
+                captured[name] = dict(
+                    cj.inputs["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]
+                )
+
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+        return captured
+
+    baseline = _collect_annotations(main_v1, analytics_v1)
+    rotated_main = _collect_annotations(main_v2, analytics_v1)
+    rotated_analytics = _collect_annotations(main_v1, analytics_v2)
+
+    all_workloads = (
+        "document-ia-api",
+        "document-ia-worker",
+        "remove-ppi",
+        "replicate-analytics",
+    )
+    main_only_workloads = (
+        "document-ia-api",
+        "document-ia-worker",
+        "remove-ppi",
+    )
+
+    # Rotation PG Main CA : impacte PG_MAIN_CA_CHECKSUM_ANNOTATION sur les 4 workloads,
+    # sans modifier PG_ANALYTICS_CA_CHECKSUM_ANNOTATION sur replicate-analytics.
+    for workload in all_workloads:
+        assert (
+            rotated_main[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+            != baseline[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+        )
+    assert (
+        rotated_main["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+        == baseline["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+    )
+    for workload in main_only_workloads:
+        assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in rotated_main[workload]
+
+    # Rotation PG Analytics CA : impacte uniquement PG_ANALYTICS_CA_CHECKSUM_ANNOTATION sur
+    # replicate-analytics, sans modifier PG_MAIN_CA_CHECKSUM_ANNOTATION sur aucun workload.
+    assert (
+        rotated_analytics["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+        != baseline["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+    )
+    for workload in all_workloads:
+        assert (
+            rotated_analytics[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+            == baseline[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+        )
+    for workload in main_only_workloads:
+        assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in rotated_analytics[workload]
+
+
 # ---------------------------------------------------------------------------
 # 4. Modes `prod`, `ingress_enabled=False` & overrides
 # ---------------------------------------------------------------------------

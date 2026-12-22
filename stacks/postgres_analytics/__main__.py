@@ -12,7 +12,12 @@ import pulumi
 import pulumi_postgresql as postgresql
 import pulumi_random as random
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    export_stack_data,
+    export_stack_secrets,
+    validate_pem_certificate,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -201,27 +206,7 @@ def _resolve_tunnel_port() -> int:
 
 def _validate_pg_ca_cert(raw_cert: object) -> str:
     """Valide que le certificat CA PostgreSQL analytics est un bloc PEM complet non vide."""
-    begin_marker = "-----BEGIN CERTIFICATE-----"
-    end_marker = "-----END CERTIFICATE-----"
-    if not isinstance(raw_cert, str):
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
-            f"(attendu un bloc PEM complet {begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    begin_idx = raw_cert.find(begin_marker)
-    end_idx = raw_cert.find(end_marker)
-    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
-            f"(attendu un bloc PEM complet {begin_marker!r} ... {end_marker!r}, valeur masquée)."
-        )
-    body = raw_cert[begin_idx + len(begin_marker) : end_idx]
-    if not body.strip():
-        raise ValueError(
-            "Certificat CA PostgreSQL analytics absent ou invalide dans AnalyticsStackSecrets "
-            f"(corps PEM vide entre {begin_marker!r} et {end_marker!r}, valeur masquée)."
-        )
-    return raw_cert.strip()
+    return validate_pem_certificate(raw_cert, "PostgreSQL analytics (AnalyticsStackSecrets)")
 
 
 def _validate_base_boundaries(

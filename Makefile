@@ -97,7 +97,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "  Layer 4  (par env, K8s API :6443 / ARC CI)   : stacks/apps (env=staging | sandbox | prod)"
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env), stacks/postgres_analytics (shared),"
 	@echo "           │               stacks/data (env), stacks/cluster (cluster_env), stacks/cluster_addons (cluster_env)"
-	@echo "           ├── 6 Secrets K8s par rôle + pull secret Scaleway, NetworkPolicies Cilium,"
+	@echo "           ├── 8 Secrets K8s (5 par rôle + 3 CA volume seul) + pull secret Scaleway, NetworkPolicies Cilium,"
 	@echo "           │   Deployments API/Worker/Evals, KEDA Redis TLS, 2 CronJobs, Ingress TLS 1.3"
 	@echo "           └── Commandes :"
 	@echo "                 make up stack=apps env=staging"

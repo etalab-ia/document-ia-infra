@@ -11,7 +11,12 @@ from urllib.parse import urlparse
 
 import pulumi
 
-from infra_lib import InfraContext
+from infra_lib import (
+    InfraContext,
+)
+from infra_lib import (
+    validate_pem_certificate as validate_pem_certificate,
+)
 
 DEFAULT_BASE_ENV = "shared"
 DEFAULT_POSTGRES_ANALYTICS_ENV = "shared"
@@ -451,29 +456,6 @@ def validate_document_ia_api_key(value: object, env: str) -> str:
         raise ValueError(
             f"document_ia_api_key invalide : structure 'dia_{env}_<1|2>_<prefix>_<body>_<chk>' "
             "incomplète ou malformée (valeur masquée)."
-        )
-    return stripped
-
-
-def validate_pem_certificate(value: object, field_name: str = "redis_ca_cert") -> str:
-    """Valide un certificat CA PEM sans exposer son contenu."""
-    begin_marker = "-----BEGIN CERTIFICATE-----"
-    end_marker = "-----END CERTIFICATE-----"
-    if not isinstance(value, str):
-        raise ValueError(f"Certificat CA PEM invalide pour {field_name} (valeur masquée).")
-    stripped = value.strip()
-    begin_idx = stripped.find(begin_marker)
-    end_idx = stripped.find(end_marker)
-    if begin_idx == -1 or end_idx == -1 or begin_idx >= end_idx:
-        raise ValueError(
-            f"Certificat CA PEM invalide pour {field_name} : "
-            "délimiteurs BEGIN/END CERTIFICATE requis (valeur masquée)."
-        )
-    body = stripped[begin_idx + len(begin_marker) : end_idx]
-    if not body.strip():
-        raise ValueError(
-            f"Certificat CA PEM invalide pour {field_name} : "
-            "corps PEM vide entre BEGIN/END CERTIFICATE (valeur masquée)."
         )
     return stripped
 

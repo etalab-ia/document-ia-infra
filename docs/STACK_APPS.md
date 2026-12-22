@@ -10,7 +10,7 @@ This document specifies the architecture, security invariants, least-privilege r
 
 It deploys the core Document IA application runtime into the environment's isolated Kubernetes namespace (`docia-<env>`) provisioned by `stacks/cluster_addons` (on top of the Kapsule cluster provisioned by `stacks/cluster`):
 
-1. **5 Role-Scoped Kubernetes Secrets + Dedicated Redis CA Secret + Private Registry Pull Secret** (`stacks/apps/secrets.py`): strictly compartmentalized per workload (`docia-api-secret`, `docia-worker-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-keda-redis-secret`), plus `docia-redis-ca-secret` (mounted **only** as a read-only file at `/etc/ssl/redis/ca.crt`, never injected into `os.environ` via `envFrom`) and `docia-registry-pull-secret` (`kubernetes.io/dockerconfigjson` targeting `BaseStackOutput.registry_endpoint`). Zero monolithic secret, zero plaintext credentials in Pod `env:` specs, and automatic SHA-256 rollout checksum annotations (`docia.beta.gouv.fr/secret-checksum` and `docia.beta.gouv.fr/redis-ca-checksum`) on every `PodTemplateSpec`.
+1. **5 Role-Scoped Kubernetes Secrets + 3 Dedicated CA Secrets (Redis, PG Main, PG Analytics) + Private Registry Pull Secret** (`stacks/apps/secrets.py`): strictly compartmentalized per workload (`docia-api-secret`, `docia-worker-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-keda-redis-secret`), plus 3 dedicated CA Secrets (`docia-redis-ca-secret`, `docia-pg-main-ca-secret`, `docia-pg-analytics-ca-secret` — mounted **only** as read-only files at `/etc/ssl/redis/ca.crt`, `/etc/ssl/postgres/main/ca.crt`, and `/etc/ssl/postgres/analytics/ca.crt`, never injected into `os.environ` via `envFrom`) and `docia-registry-pull-secret` (`kubernetes.io/dockerconfigjson` targeting `BaseStackOutput.registry_endpoint`). Zero monolithic secret, zero plaintext credentials in Pod `env:` specs, and automatic SHA-256 rollout checksum annotations (`docia.beta.gouv.fr/secret-checksum`, `docia.beta.gouv.fr/redis-ca-checksum`, `docia.beta.gouv.fr/pg-main-ca-checksum`, and `docia.beta.gouv.fr/pg-analytics-ca-checksum`) on every applicable `PodTemplateSpec`.
 2. **Cilium / Kubernetes `NetworkPolicy` Defense-in-Depth** (`stacks/apps/network_policies.py`): namespace-wide `default-deny-all` (Ingress + Egress), `allow-coredns-egress` (UDP/TCP `:53` to `kube-system/kube-dns`), `allow-cert-manager-http01-solver` (Ingress TCP `:8089` from Traefik pods to ephemeral `acme.cert-manager.io/http01-solver: "true"` pods when `ingress_enabled=true`), 4 dedicated per-role Kubernetes `NetworkPolicy` objects (`api`, `worker`, `cron-ppi`, `cron-analytics`) with `/32`-pinned private data store egress and explicit private CIDR exclusions (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`) on public `:443` egress, plus a dedicated `CiliumNetworkPolicy` (`cnp-document-ia-worker-2ddoc-crl`, `cilium.io/v2`) allowing TCP `:80` egress on `document-ia-worker` **exclusively** via `toFQDNs` to the 8 ANTS 2D-Doc CRL Distribution Point hosts (keeping arbitrary cleartext `:80` egress blocked at the CNI layer). All `Deployment`, `CronJob`, and `Ingress` resources explicitly `depends_on` their respective `NetworkPolicy` / `CiliumNetworkPolicy` objects so no pod starts unfiltered.
 3. **Hardened Non-Root Workloads** (`stacks/apps/workloads.py`): UID/GID `10001:10001`, `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`:
    - **`document-ia-api`**: FastAPI (`:8000`, `api-system` pool, `1` replica at launch with `RollingUpdate` (`maxSurge=0, maxUnavailable=1`) when `api_replicas == 1` — keeping `RollingUpdate` if `api_replicas > 1` — `WEB_CONCURRENCY=1` and `AUTO_MIGRATE=true`, `terminationGracePeriodSeconds: 75` aligned with `GUNICORN_CMD_ARGS="--graceful-timeout 65 --timeout 70"` and `SYNC_EXECUTION_MAX_WAIT_SECONDS=60`, generous `startupProbe` + `/api/v1/health` probes, zero access to `pg-analytics`).
@@ -34,8 +34,8 @@ flowchart TB
     subgraph UP["Upstream Stacks (Read-Only StackReferences)"]
         BASE["stacks/base (shared)<br/>registry_endpoint, cockpit_loki_url"]
         NET["stacks/network (network_env)<br/>secret: cockpit_loki_token"]
-        PG_ANA["stacks/postgres_analytics (shared)<br/>secret: env_db_passwords[env]"]
-        DATA["stacks/data (ctx.env)<br/>s3_*, pg_main_*, redis_*, analytics_db_*<br/>secrets: s3/pg/redis creds + redis_ca_cert"]
+        PG_ANA["stacks/postgres_analytics (shared)<br/>secrets: env_db_passwords[env], pg_ca_certificate"]
+        DATA["stacks/data (ctx.env)<br/>s3_*, pg_main_*, redis_*, analytics_db_*<br/>secrets: s3/pg/redis creds + redis_ca_cert + pg_ca_certificate"]
         CLU["stacks/cluster (cluster_env)<br/>secret: kubeconfig"]
         CLU_ADD["stacks/cluster_addons (cluster_env)<br/>namespaces[env], ingress_class_name, cert_manager_issuer_name"]
         CFG["stacks/apps/Pulumi.&lt;env&gt;.yaml<br/>Encrypted secrets (pulumi config set --secret)"]
@@ -44,7 +44,7 @@ flowchart TB
     KPROV["k8s.Provider<br/>(secret kubeconfig)"]
 
     subgraph NS["Namespace docia-&lt;env&gt;"]
-        SECS["5 Role-Scoped Secrets + docia-redis-ca-secret + pull secret<br/>(SHA-256 rollout checksum per workload)"]
+        SECS["5 Role-Scoped Secrets + 3 CA Secrets (Redis, PG Main, PG Analytics) + pull secret<br/>(SHA-256 rollout checksum per workload)"]
         NP["Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns · 4 role policies · CNP 2D-Doc CRL"]
         API["Deployment + Service<br/>document-ia-api (:8000 · 75s grace · api-system)"]
         WRK["Deployment<br/>document-ia-worker (180s grace · workers)"]
@@ -71,14 +71,14 @@ Every secret is enforced declaratively at build time via `SECRET_ALLOWED_KEYS` a
 
 | Kubernetes `core.v1.Secret` | Mounted Exclusively By | Allowed Keys (Least Privilege) | Explicitly Excluded (Enforced & Unit-Tested) |
 |---|---|---|---|
-| `docia-api-secret` | `document-ia-api` (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_api`), `REDIS_URL` (`rediss://...`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `LOKI_BEARER_TOKEN` | `redis-ca.crt`, `ANALYTICS_POSTGRESQL_URL`, `OPENAI_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
-| `docia-worker-secret` | `document-ia-worker` (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `REDIS_URL` (`rediss://...`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`, `WEBHOOK_SECRET_ENCRYPTION_KEY` *(see note below)*, `LOKI_BEARER_TOKEN` | `redis-ca.crt`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `DOCUMENT_IA_API_KEY`, `ANALYTICS_POSTGRESQL_URL`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
+| `docia-api-secret` | `document-ia-api` (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_api`), `REDIS_URL` (`rediss://...`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `LOKI_BEARER_TOKEN` | `redis-ca.crt`, `pg-main-ca.crt`, `pg-analytics-ca.crt`, `ANALYTICS_POSTGRESQL_URL`, `OPENAI_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
+| `docia-worker-secret` | `document-ia-worker` (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `REDIS_URL` (`rediss://...`), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`, `WEBHOOK_SECRET_ENCRYPTION_KEY` *(see note below)*, `LOKI_BEARER_TOKEN` | `redis-ca.crt`, `pg-main-ca.crt`, `pg-analytics-ca.crt`, `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `DOCUMENT_IA_API_KEY`, `ANALYTICS_POSTGRESQL_URL`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
 | `docia-redis-ca-secret` | `document-ia-api` & `document-ia-worker` (read-only volume mount `/etc/ssl/redis/ca.crt` only — **never** `envFrom`) | `redis-ca.crt` | All DB, Redis, S3, OpenAI, Pepper, Webhook, API Key, PG CA, and Loki credentials |
 | `docia-pg-main-ca-secret` | `document-ia-api`, `document-ia-worker`, `remove-ppi` & `replicate-analytics` (read-only volume mount `/etc/ssl/postgres/main/ca.crt` only — **never** `envFrom`) | `pg-main-ca.crt` | All DB, Redis, Redis CA, PG Analytics CA, S3, OpenAI, Pepper, Webhook, API Key, and Loki credentials |
 | `docia-pg-analytics-ca-secret` | `replicate-analytics` CronJob only (read-only volume mount `/etc/ssl/postgres/analytics/ca.crt` only — **never** `envFrom`) | `pg-analytics-ca.crt` | All DB, Redis, Redis CA, PG Main CA, S3, OpenAI, Pepper, Webhook, API Key, and Loki credentials |
-| `docia-cron-ppi-secret` | `remove-ppi` CronJob (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `LOKI_BEARER_TOKEN` | `REDIS_URL`, `redis-ca.crt`, `S3_*`, `ANALYTICS_POSTGRESQL_URL`, `OPENAI_API_KEY`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
-| `docia-cron-analytics-secret` | `replicate-analytics` CronJob (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `ANALYTICS_POSTGRESQL_URL` (`docia_<env>_analytics`), `LOKI_BEARER_TOKEN` | `REDIS_URL`, `redis-ca.crt`, `S3_*`, `OPENAI_API_KEY`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
-| `docia-keda-redis-secret` | KEDA `TriggerAuthentication` (`docia-keda-redis-auth`) | `username`, `password`, `ca` (`DataStackSecrets.redis_ca_cert`) | All DBs, S3, OpenAI, Peppers, Webhook, API Key, Loki |
+| `docia-cron-ppi-secret` | `remove-ppi` CronJob (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `LOKI_BEARER_TOKEN` | `REDIS_URL`, `redis-ca.crt`, `pg-main-ca.crt`, `pg-analytics-ca.crt`, `S3_*`, `ANALYTICS_POSTGRESQL_URL`, `OPENAI_API_KEY`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
+| `docia-cron-analytics-secret` | `replicate-analytics` CronJob (`envFrom`) | `POSTGRESQL_URL` (`docia_<env>_worker`), `ANALYTICS_POSTGRESQL_URL` (`docia_<env>_analytics`), `LOKI_BEARER_TOKEN` | `REDIS_URL`, `redis-ca.crt`, `pg-main-ca.crt`, `pg-analytics-ca.crt`, `S3_*`, `OPENAI_API_KEY`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`, `DBT_PASSWORD`, `DBT_PG_PASSWORD` |
+| `docia-keda-redis-secret` | KEDA `TriggerAuthentication` (`docia-keda-redis-auth`) | `username`, `password`, `ca` (`DataStackSecrets.redis_ca_cert`) | All DBs, `pg-main-ca.crt`, `pg-analytics-ca.crt`, S3, OpenAI, Peppers, Webhook, API Key, Loki |
 | `docia-registry-pull-secret` | `imagePullSecrets` on all Pods & CronJobs | `.dockerconfigjson` (`type: kubernetes.io/dockerconfigjson`) | N/A |
 
 > [!NOTE]
@@ -236,7 +236,8 @@ flowchart LR
 | Parameter | `staging` | `sandbox` | `prod` |
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
-| `apps:app_image_version` | `staging-dc61a71` | `v1.1.1` | `v1.1.1` |
+| `apps:app_image_version` | `staging-372ed6e` *(pinned `@sha256:...` digests)* | `sandbox-739120f` | `v1.1.1` |
+| `apps:pg_ssl_mode` | `verify-ca` | `verify-ca` | `verify-ca` |
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
 | `apps:api_replicas` / `web_concurrency` | `1` / `1` | `1` / `1` | **`1`** *(launch constraint §4.6)* / `1` |
