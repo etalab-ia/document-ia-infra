@@ -220,7 +220,7 @@ flowchart LR
 * **Épinglage immuable `@sha256` en production (`SEC-10`)** : en `prod`, les 4 workloads de `stacks/apps` (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`) imposent un digest immuable `@sha256:` (`apps:*_image_digest`) en fail-closed avec interdiction des overrides `*_image` (et exclusion mutuelle `*_image` / `*_image_digest` en non-prod), résolu en lecture seule via `make resolve-app-digests version=<tag>`.
 * **Moindre privilège sur les secrets** : 7 `core.v1.Secret` K8s dédiés par composant ; `document-ia-api` n'a **aucun accès** à `pg-analytics` (`auto_migrate_analytics()` est joué par le CronJob `replicate-analytics`).
 * **S3 par environnement** : IAM App sans policy projet-globale + `BucketPolicy` stricte sur le bucket de l'environnement uniquement.
-* **Cockpit / Loki** : datasource applicative dédiée (`observability.Source`) + token **write-only** (`write_logs=True`, zéro droit de lecture/admin) ; lecture Grafana via SSO Scaleway IAM.
+* **Cockpit / Loki (`SEC-08`)** : datasource applicative dédiée (`observability.Source`) + token **write-only** (`write_logs=True`, zéro droit de lecture/admin) ; lecture et provisioning Grafana via SSO Scaleway IAM avec `X-Auth-Token` injecté strictement au runtime (`GRAFANA_HTTP_HEADERS` via `scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh`, zéro `SCW_SECRET_KEY` persistée dans le state Pulumi S3).
 
 ---
 

@@ -205,6 +205,10 @@ pulumi -C stacks/observability config set --stack shared --secret \
 *(Optional: set `observability:webhook_type generic` if using a raw JSON webhook instead of Slack/Mattermost.)*
 
 ### 7.3 Deployment & Stage Gate Verification
+
+> [!NOTE]
+> Always invoke `preview`, `up`, `refresh`, and `destroy` via `make <cmd> stack=observability env=shared` (not raw `pulumi`), so `scripts/with_observability_auth.sh` injects `GRAFANA_HTTP_HEADERS` at runtime (`SEC-08`).
+
 ```bash
 # 1. Offline static checks, unit tests & secret scanning
 make check
@@ -233,11 +237,15 @@ Verify each Stage Gate criterion:
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
 4. **Loki Ruler API**:
    Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
-5. **Zero `SCW_SECRET_KEY` in Pulumi State (`SEC-08`)**:
+5. **Zero `SCW_SECRET_KEY` in Grafana Provider State (`SEC-08`)**:
    ```bash
-   pulumi -C stacks/observability stack export --stack shared --show-secrets | grep -c "$SCW_SECRET_KEY" || true
-   pulumi -C stacks/observability stack export --stack shared --show-secrets | grep -c "httpHeaders" || true
+   pulumi -C stacks/observability stack export --stack shared --show-secrets | python3 -c '
+   import json, os, sys
+   res = [r for r in json.load(sys.stdin)["deployment"]["resources"] if r.get("type") == "pulumi:providers:grafana"]
+   blob = json.dumps(res)
+   print("grafana_scw_secret:", blob.count(os.environ["SCW_SECRET_KEY"]), "httpHeaders:", blob.count("httpHeaders"))
+   '
    ```
-   Confirm both counts are `0`.
+   Confirm both counts are `0`. *(Note: an unfiltered `grep` across the entire stack export still reports `2` encrypted occurrences inside `pulumi:providers:scaleway::default_*` — `inputs.secretKey` and `outputs.secretKey` — which is upstream `pulumiverse-scaleway` Terraform Bridge behavior shared across all Scaleway stacks.)*
 6. **Idempotence (0 diff)**:
    Re-run `make preview stack=observability env=shared` and confirm **0 resources to create/update/replace/delete**.

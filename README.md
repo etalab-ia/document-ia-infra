@@ -16,7 +16,7 @@ Dépôt d'Infrastructure as Code (**IaC**) pour le projet **Document IA**, dépl
 > * [docs/STACK_NETWORK.md](docs/STACK_NETWORK.md) — Layer 1A (`stacks/network`) : Private Networks, Public Gateways NAT/Bastion, LB IPs & tokens Loki.
 > * [docs/STACK_ANALYTICS.md](docs/STACK_ANALYTICS.md) — Layer 1B (`stacks/analytics` & `stacks/postgres_analytics`) : PG 16 privé, VPC ACLs `/32`, RBAC dbt/Metabase & tunnel SSH.
 > * [docs/STACK_METABASE.md](docs/STACK_METABASE.md) — Layer 4D (`stacks/metabase`) : Metabase BI sur Kapsule derrière `oauth2-proxy` + Traefik `ForwardAuth` (ProConnect) & dashboards publics.
-> * [docs/STACK_OBSERVABILITY.md](docs/STACK_OBSERVABILITY.md) — Layer 1C (`stacks/observability`) : Dashboards Grafana (IAM SSO), AlertManager 100 % Webhook & Loki Ruler.
+> * [docs/STACK_OBSERVABILITY.md](docs/STACK_OBSERVABILITY.md) — Layer 1C (`stacks/observability`) : Dashboards Grafana (IAM SSO runtime `SEC-08`), AlertManager 100 % Webhook & Loki Ruler.
 > * [docs/STACK_DATA.md](docs/STACK_DATA.md) — Layer 2 (`stacks/data`) : S3 documents isolé per-bucket (`SSE-S3 AES256`, RGPD 7j), PG 16 Main privé & Redis 8.6.6 TLS.
 > * [docs/STACK_POSTGRES_MAIN.md](docs/STACK_POSTGRES_MAIN.md) — Layer 2B (`stacks/postgres_main`) : RBAC déclaratif PG 16 Main (`docia_<env>_worker` sur objets `docia_<env>_api`) & tunnel SSH ControlSocket.
 
@@ -148,7 +148,7 @@ flowchart TD
     L1A["Layer 1A : stacks/network (staging / sandbox / prod)<br/>PrivateNetwork, Public Gateway NAT/Bastion, LB IP"]
     L1B1["Layer 1B-1 : stacks/analytics (shared — 0 SSH)<br/>pn-analytics, PG 16 privé, VPC ACLs IPv4 /32 + IPv6 drop"]
     L1B2["Layer 1B-2 : stacks/postgres_analytics (shared — via Bastion staging)<br/>Schémas SQL &amp; RBAC PG 16 (app/dbt/metabase)"]
-    L1C["Layer 1C : stacks/observability (shared — 0 SSH)<br/>Dashboards Grafana (IAM SSO), AlertManager (100 % Webhook), Loki Ruler"]
+    L1C["Layer 1C : stacks/observability (shared — 0 SSH)<br/>Dashboards Grafana (IAM SSO runtime SEC-08), AlertManager (100 % Webhook), Loki Ruler"]
     L2["Layer 2 : stacks/data (staging / sandbox / prod — 0 SSH)<br/>S3 documents isolé (SSE-S3, RGPD 7j), PG 16 Main privé, Redis 8.6.6 TLS"]
     L2B["Layer 2B : stacks/postgres_main (staging / sandbox / prod — via Bastion)<br/>RBAC déclaratif PG 16 Main (docia_&lt;env&gt;_worker sur objets docia_&lt;env&gt;_api)"]
     L3A["Layer 3A : stacks/cluster (staging / sandbox / prod — Scaleway API :443)<br/>Kapsule Cilium, Node Pools privés, ACL API :6443 (SEC-04)"]
@@ -180,7 +180,7 @@ flowchart TD
 | **3. Layer 1B-1** | `stacks/analytics` (`shared`) | `base (shared)` | `make up stack=analytics env=shared` |
 | **4. Layer 1B-2** | `stacks/postgres_analytics` (`shared`) | `base (shared)`, `network (staging)`, `analytics (shared)` | `make up stack=postgres_analytics env=shared` |
 | **5. Miroirs BI** | Images OCI `metabase` & `oauth2-proxy` → Registry privé | `base (shared)` | `make mirror-metabase version=v0.65.7` & `make mirror-oauth2-proxy version=v7.15.5` |
-| **6. Layer 1C** | `stacks/observability` (`shared`) | `base (shared)` | `make up stack=observability env=shared` |
+| **6. Layer 1C** | `stacks/observability` (`shared`) | `base (shared)` | `make up stack=observability env=shared` *(injecte `GRAFANA_HTTP_HEADERS` au runtime via `scripts/with_observability_auth.sh`, `SEC-08`)* |
 | **7. Layer 2** | `stacks/data` (`staging`, `sandbox`, `prod`) | `network (network_env)`, `postgres_analytics (shared)` | `make up stack=data env=staging` *(puis `sandbox`, `prod`)* |
 | **8. Layer 2B** | `stacks/postgres_main` (`staging`, `sandbox`, `prod`) | `data (<env>)`, `network (network_boundary)` | `make up stack=postgres_main env=staging` *(puis `sandbox`, `prod`)* |
 | **9. Layer 3A** | `stacks/cluster` (`staging`, `sandbox`, `prod`) | `network (network_env)` *(+ VPC ACLs `analytics`)* | `make up stack=cluster env=staging` *(puis `sandbox`, `prod`)* |

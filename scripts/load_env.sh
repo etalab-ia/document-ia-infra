@@ -89,6 +89,10 @@ _docia_load_env() {
   # Réinitialiser les variables Pulumi sensibles avant rechargement
   unset PULUMI_BACKEND_URL PULUMI_STATE_BUCKET PULUMI_CONFIG_PASSPHRASE PULUMI_CONFIG_PASSPHRASE_FILE
 
+  # Nettoyer les éventuelles variables Grafana héritées du shell hôte (SEC-08 :
+  # GRAFANA_HTTP_HEADERS est injecté uniquement au runtime par with_observability_auth.sh / ci_pulumi_deploy.sh)
+  unset GRAFANA_HTTP_HEADERS GRAFANA_AUTH GRAFANA_URL
+
   # ---------------------------------------------------------------------------
   # 2. Chargement de la configuration publique générique (infra.env)
   # ---------------------------------------------------------------------------
