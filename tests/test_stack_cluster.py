@@ -116,7 +116,7 @@ def test_load_cluster_config_defaults_non_prod_and_prod() -> None:
         cast(pulumi.Config, _FakeConfig({})), env="staging", is_prod=False
     )
     assert cfg_stg.network_env == "staging"
-    assert cfg_stg.kapsule_version == "1.37.2"
+    assert cfg_stg.kapsule_version == "1.37"
     assert cfg_stg.pool_zone == "fr-par-1"
     assert cfg_stg.api_system_node_type == "DEV1-M"
     assert cfg_stg.api_system_size == 1
@@ -128,7 +128,7 @@ def test_load_cluster_config_defaults_non_prod_and_prod() -> None:
 
     cfg_prod = load_cluster_config(cast(pulumi.Config, _FakeConfig({})), env="prod", is_prod=True)
     assert cfg_prod.network_env == "prod"
-    assert cfg_prod.kapsule_version == "1.37.2"
+    assert cfg_prod.kapsule_version == "1.37"
     assert cfg_prod.pool_zone == "fr-par-2"
     assert cfg_prod.api_system_node_type == "PRO2-XXS"
     assert cfg_prod.api_system_size == 2
@@ -167,9 +167,10 @@ def test_load_cluster_config_loads_k8s_api_allowed_cidrs() -> None:
         ("Prod_Bad", ClusterStackConfig(), "Nom d'environnement invalide"),
         ("staging", ClusterStackConfig(network_env="BAD_ENV"), "network_env invalide"),
         ("staging", ClusterStackConfig(network_env="shared"), "network_env invalide"),
-        ("staging", ClusterStackConfig(kapsule_version="latest"), "Version Kubernetes"),
-        ("staging", ClusterStackConfig(kapsule_version="v1.37.2"), "Version Kubernetes"),
-        ("staging", ClusterStackConfig(kapsule_version="1.29.4"), "Version Kubernetes"),
+        ("staging", ClusterStackConfig(kapsule_version="latest"), "auto_upgrade=True"),
+        ("staging", ClusterStackConfig(kapsule_version="v1.37"), "auto_upgrade=True"),
+        ("staging", ClusterStackConfig(kapsule_version="1.37.2"), "auto_upgrade=True"),
+        ("staging", ClusterStackConfig(kapsule_version="1.29"), "auto_upgrade=True"),
         ("staging", ClusterStackConfig(pool_zone="nl-ams-1"), "Zone de node pool"),
         ("staging", ClusterStackConfig(pool_zone="invalid-zone"), "Zone de node pool"),
         ("staging", ClusterStackConfig(api_system_node_type="bad_node"), "api-system invalide"),
@@ -325,35 +326,43 @@ def test_build_cluster_stack_creates_acl_protected_on_all_envs(env: str) -> None
         assert res["api_system_pool"]._protect is is_prod  # type: ignore[attr-defined]
         assert res["workers_pool"]._protect is is_prod  # type: ignore[attr-defined]
 
-        # ignore_changes=["size"] sur workers_pool (autoscaling sans drift)
-        assert "size" in recorded_ignore_changes.get(f"pool-workers-documentia-{env}", [])
+        # ignore_changes=["version"] sur api-system et ["size", "version"] sur workers (SEC-11)
+        assert recorded_ignore_changes.get(f"pool-api-system-documentia-{env}", []) == ["version"]
+        assert recorded_ignore_changes.get(f"pool-workers-documentia-{env}", []) == [
+            "size",
+            "version",
+        ]
 
         # Aucune ressource Kubernetes dans Layer 3A
         k8s_resources = [r for r in mocks.resources if r.type_token.startswith("kubernetes:")]
         assert k8s_resources == []
 
-        # Cluster Kapsule
+        # Cluster Kapsule (SEC-11 : format mineur X.Y, upgrade_pools=True, auto_upgrade décalé)
         clusters = mocks.resources_by_type("scaleway:kubernetes/cluster:Cluster")
         assert len(clusters) == 1
         cluster_inputs = clusters[0].inputs
         assert cluster_inputs["name"] == f"k8s-documentia-{env}"
-        assert cluster_inputs["version"] == "1.37.2"
+        assert cluster_inputs["version"] == "1.37"
         assert cluster_inputs["cni"] == "cilium"
         assert cluster_inputs["privateNetworkId"] == f"fr-par/pn-documentia-{env}-id"
         assert cluster_inputs["deleteAdditionalResources"] is False
-        assert cluster_inputs["upgradePools"] is False
-        assert cluster_inputs["autoUpgrade"]["enable"] is False
+        assert cluster_inputs["upgradePools"] is True
+        assert cluster_inputs["autoUpgrade"] == {
+            "enable": True,
+            "maintenanceWindowDay": "sunday" if is_prod else "saturday",
+            "maintenanceWindowStartHour": 3,
+        }
         assert cluster_inputs["region"] == "fr-par"
         assert cluster_inputs["projectId"] == _PROJECT_ID
         assert cluster_inputs["tags"] == ctx.default_tags()
 
-        # Node Pools 100 % privés
+        # Node Pools 100 % privés (héritent la version du cluster — zéro champ `version`)
         pools = mocks.resources_by_type("scaleway:kubernetes/pool:Pool")
         assert len(pools) == 2
         pools_by_name = {p.inputs["name"]: p.inputs for p in pools}
 
         api_pool = pools_by_name["api-system"]
-        assert api_pool["version"] == "1.37.2"
+        assert "version" not in api_pool
         assert api_pool["nodeType"] == ("PRO2-XXS" if is_prod else "DEV1-M")
         assert api_pool["size"] == (2 if is_prod else 1)
         assert api_pool["zone"] == ("fr-par-2" if is_prod else "fr-par-1")
@@ -364,7 +373,7 @@ def test_build_cluster_stack_creates_acl_protected_on_all_envs(env: str) -> None
         assert api_pool["labels"] == {"workload": "api-system"}
 
         workers_pool = pools_by_name["workers"]
-        assert workers_pool["version"] == "1.37.2"
+        assert "version" not in workers_pool
         assert workers_pool["nodeType"] == ("PRO2-XXS" if is_prod else "DEV1-M")
         assert workers_pool["size"] == 1
         assert workers_pool["minSize"] == 1
@@ -442,7 +451,7 @@ def test_get_cluster_stack_output_and_secrets_helpers() -> None:
     expected_data: ClusterStackOutput = {
         "boundary": "staging",
         "kapsule_cluster_id": "fr-par/k8s-documentia-staging-id",
-        "kapsule_version": "1.37.2",
+        "kapsule_version": "1.37",
         "apiserver_url": "https://k8s-documentia-staging.api.k8s.fr-par.scw.cloud:6443",
         "api_system_pool_id": "fr-par/pool-api-system-staging-id",
         "workers_pool_id": "fr-par/pool-workers-staging-id",
@@ -482,6 +491,7 @@ def test_cluster_pulumi_yaml_has_no_personal_ips_and_is_valid(env: str) -> None:
     cfg = load_cluster_config(
         cast(pulumi.Config, _FakeConfig(stripped)), env=env, is_prod=(env == "prod")
     )
+    assert cfg.kapsule_version == "1.37"
     assert validate_cluster_config(_cluster_context(env), cfg) == ()
 
 

@@ -29,9 +29,12 @@ from network import NetworkStackOutput, get_network_stack_output  # noqa: E402
 _FIXED_CNI = "cilium"
 _FIXED_DELETE_ADDITIONAL_RESOURCES = False
 
-_DEFAULT_KAPSULE_VERSION = "1.37.2"
+_DEFAULT_KAPSULE_VERSION = "1.37"
 _MIN_KAPSULE_MAJOR = 1
 _MIN_KAPSULE_MINOR = 30
+_AUTO_UPGRADE_DAY_NON_PROD = "saturday"
+_AUTO_UPGRADE_DAY_PROD = "sunday"
+_AUTO_UPGRADE_START_HOUR = 3
 
 _DEFAULT_POOL_ZONE_NON_PROD = "fr-par-1"
 _DEFAULT_POOL_ZONE_PROD = "fr-par-2"
@@ -45,7 +48,7 @@ _DEFAULT_WORKERS_MAX_SIZE_NON_PROD = 3
 _DEFAULT_WORKERS_MAX_SIZE_PROD = 5
 
 _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
-_KAPSULE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_KAPSULE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 _SCW_ZONE_RE = re.compile(r"^[a-z]{2}-[a-z]{3}-\d+$")
 _SCW_NODE_TYPE_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")
 
@@ -186,8 +189,8 @@ def validate_cluster_config(ctx: InfraContext, cfg: ClusterStackConfig) -> tuple
     ):
         raise ValueError(
             f"Version Kubernetes Kapsule invalide : {cfg.kapsule_version!r} "
-            f"(attendu : SemVer X.Y.Z pinnée >= {_MIN_KAPSULE_MAJOR}.{_MIN_KAPSULE_MINOR}.0, "
-            "'latest' interdit)."
+            f"(attendu : format mineur X.Y >= {_MIN_KAPSULE_MAJOR}.{_MIN_KAPSULE_MINOR} "
+            "requis avec auto_upgrade=True ; patch X.Y.Z, préfixe 'v' et 'latest' interdits)."
         )
 
     if not _SCW_ZONE_RE.fullmatch(cfg.pool_zone) or not cfg.pool_zone.startswith(f"{ctx.region}-"):
@@ -278,7 +281,7 @@ def build_cluster_stack(
         lambda out: _resolve_required_str(out, "private_network_id", "NetworkStackOutput")
     )
 
-    # 2. Cluster Kapsule (CNI Cilium figé, 100 % Private Network, auto_upgrade désactivé)
+    # 2. Cluster Kapsule (CNI Cilium figé, 100 % Private Network, auto_upgrade activé — SEC-11)
     cluster_name = ctx.resource_name("k8s")
     kapsule_cluster = scaleway.kubernetes.Cluster(
         cluster_name,
@@ -287,11 +290,13 @@ def build_cluster_stack(
         cni=_FIXED_CNI,
         private_network_id=private_network_id,
         delete_additional_resources=_FIXED_DELETE_ADDITIONAL_RESOURCES,
-        upgrade_pools=False,
+        upgrade_pools=True,
         auto_upgrade=scaleway.kubernetes.ClusterAutoUpgradeArgs(
-            enable=False,
-            maintenance_window_day="any",
-            maintenance_window_start_hour=0,
+            enable=True,
+            maintenance_window_day=(
+                _AUTO_UPGRADE_DAY_PROD if ctx.is_prod else _AUTO_UPGRADE_DAY_NON_PROD
+            ),
+            maintenance_window_start_hour=_AUTO_UPGRADE_START_HOUR,
         ),
         project_id=project_id,
         region=ctx.region,
@@ -300,11 +305,12 @@ def build_cluster_stack(
     )
 
     # 3. Node Pools 100 % privés (`public_ip_disabled=True`)
+    # La version des pools est héritée du cluster (`upgrade_pools=True`) et ignorée côté Pulumi
+    # pour éviter tout drift lors des montées de patch automatiques (`1.37.x -> 1.37.y`).
     api_system_pool = scaleway.kubernetes.Pool(
         ctx.resource_name("pool-api-system"),
         name="api-system",
         cluster_id=kapsule_cluster.id,
-        version=cfg.kapsule_version,
         node_type=cfg.api_system_node_type,
         size=cfg.api_system_size,
         autoscaling=False,
@@ -315,14 +321,13 @@ def build_cluster_stack(
         region=ctx.region,
         tags=ctx.default_tags(),
         labels={"workload": "api-system"},
-        opts=ctx.protect_options(),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(ignore_changes=["version"])),
     )
 
     workers_pool = scaleway.kubernetes.Pool(
         ctx.resource_name("pool-workers"),
         name="workers",
         cluster_id=kapsule_cluster.id,
-        version=cfg.kapsule_version,
         node_type=cfg.workers_node_type,
         size=cfg.workers_size,
         min_size=cfg.workers_min_size,
@@ -342,7 +347,7 @@ def build_cluster_stack(
                 effect="NoSchedule",
             )
         ],
-        opts=ctx.protect_options(opts=pulumi.ResourceOptions(ignore_changes=["size"])),
+        opts=ctx.protect_options(opts=pulumi.ResourceOptions(ignore_changes=["size", "version"])),
     )
 
     # 4. ACL API Server Kapsule (SEC-04) — protégée sur tous les environnements (`protect=True`)

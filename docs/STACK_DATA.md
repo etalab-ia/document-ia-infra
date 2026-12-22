@@ -27,9 +27,9 @@ flowchart LR
 
     subgraph S3["1. S3 Documents (Zero scaleway.iam.* · SSE-S3 · RGPD 7d)"]
         BKT["scaleway.object.Bucket<br/>documents-documentia-&lt;env&gt;<br/>expiration=7d, multipart=1d, protect=prod"]
-        ACL["scaleway.object.BucketAcl<br/>acl='private', project_id=DocumentIA"]
-        SSE["S3BucketServerSideEncryption (lib/infra_lib/s3_sse.py)<br/>SigV4 PutBucketEncryption · SSE-ONE / SSE-S3 (AES256)"]
-        POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · bare resources · 0 Deny"]
+        ACL["scaleway.object.BucketAcl<br/>acl='private', protect=True (ALL envs)"]
+        SSE["S3BucketServerSideEncryption (lib/infra_lib/s3_sse.py)<br/>SSE-ONE / SSE-S3 (AES256), protect=True (ALL envs)"]
+        POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · protect=True (ALL envs)"]
         BKT --> ACL & SSE
         ACL & SSE --> POL
         CFG --> POL
@@ -38,7 +38,7 @@ flowchart LR
     subgraph PG["2. Main PostgreSQL 16 (100% Private · RGPD 7d)"]
         PG_PWD["4x RandomPassword (32c URL-safe)<br/>admin (state only), api, worker, evals"]
         PG_INST["scaleway.databases.Instance<br/>pg-main-documentia-&lt;env&gt; (enable_ipam=True, sbs_5k)<br/>encryption_at_rest=True, retention=7d, HA+protect=prod"]
-        PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP)"]
+        PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP, protect=True ALL envs)"]
         PG_DB["2x scaleway.databases.Database<br/>document_ia · document_ia_evals (protect=prod)"]
         PG_USRS["3x databases.User (is_admin=False) + 3x databases.Privilege<br/>api: all (document_ia) · worker: readwrite · evals: all (document_ia_evals)"]
         REF_NET & PG_PWD --> PG_INST
@@ -123,7 +123,7 @@ sequenceDiagram
 
 ### 2.2 Main PostgreSQL 16 (100% Private, GDPR 7-Day Retention & User Separation)
 
-- **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
+- **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`, protected with `protect=True` on **all** environments — `SEC-11`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
 - **GDPR-aligned backups (`EVENT_STORE_PPI_RETENTION_DAYS=7`)**: `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_retention=7` (any value `> 7` or `< 1` is rejected at plan-time), and `backup_schedule_frequency=6` hours in `prod` (`<= 12` enforced in `prod`) / `24` hours in non-prod.
 - **Storage, Encryption & TLS CA Export (`SEC-06`)**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time). *(Platform note verified live against `GET /rdb/v1/regions/fr-par/database-engines` for `PostgreSQL-16`: Scaleway Managed RDB does not expose `log_connections` or `log_disconnections` in `available_settings`, so `settings` is intentionally left at Scaleway defaults; if DDL/role audit logging is needed later, evaluate `rdb.enable_pgaudit` + `pgaudit.log`, noting `hot_configurable=false` requires an instance restart.)* The per-instance Scaleway RDB CA certificate (`pg_instance.certificate`, validated as a non-empty PEM `-----BEGIN CERTIFICATE-----` block) is exported strictly inside encrypted `DataStackSecrets.pg_ca_certificate` and consumed by `stacks/apps` (`docia-pg-main-ca-secret`, mounted read-only at `/etc/ssl/postgres/main/ca.crt`) for `POSTGRES_SSL_MODE=verify-ca` enforcement ([#53](https://github.com/etalab-ia/document-ia-infra/issues/53), [#71](https://github.com/etalab-ia/document-ia-infra/issues/71)).
 - **Distinct `admin`, `api`, `worker`, and `evals` accounts (Option 5B — Zero SSH Tunnel)**:
@@ -150,7 +150,8 @@ sequenceDiagram
 | **PG Main Backups (RGPD)** | `fr-par`, `24h`, **`7d`** | `fr-par`, `24h`, **`7d`** | `fr-par`, **`6h`**, **`7d`** |
 | **Redis `version` / `node_type`** | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / **`RED1-2XS` (4 Go)** |
 | **Redis `cluster_size` / TLS** | `1` (Standalone) / `TLS=True` | `1` (Standalone) / `TLS=True` | **`2` (HA)** / `TLS=True` |
-| **Pulumi `protect=True`** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `PG Users`, `RandomPassword`, `Redis Cluster`) |
+| **Pulumi `protect=True` (Security Guardrails — `SEC-11`)** | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) |
+| **Pulumi `protect=True` (Stateful Resources)** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `PG Users`, `RandomPassword`, `Redis Cluster`) |
 
 ---
 

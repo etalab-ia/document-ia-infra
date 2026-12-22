@@ -79,7 +79,7 @@ def _mock_cluster_output(env: str = "staging") -> ClusterStackOutput:
     return {
         "boundary": env,
         "kapsule_cluster_id": f"fr-par/k8s-documentia-{env}-id",
-        "kapsule_version": "1.37.2",
+        "kapsule_version": "1.37",
         "apiserver_url": f"https://k8s-documentia-{env}.api.k8s.fr-par.scw.cloud:6443",
         "api_system_pool_id": f"fr-par/pool-api-system-{env}-id",
         "workers_pool_id": f"fr-par/pool-workers-{env}-id",

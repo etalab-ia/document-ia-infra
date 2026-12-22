@@ -327,6 +327,7 @@ def test_build_analytics_stack_nominal() -> None:
             "private_network",
             "admin_password",
             "pg_instance",
+            "pg_acl",
             "vpc_acl_ipv4",
             "vpc_acl_ipv6",
         ):
