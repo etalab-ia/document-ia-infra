@@ -119,6 +119,7 @@ flowchart TD
 | `.github/workflows/deploy-staging.yml` | Staging (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `evals` (`shared`) deployment triggered on `push` to `develop`. |
 | `.github/workflows/deploy-sandbox.yml` | Sandbox deployment triggered on `release` (`published`) with `-sandbox` tag verification. |
 | `.github/workflows/deploy-prod.yml` | Shared (`base`, `analytics`, `observability`, `postgres_analytics`) → Production (`network`, `data`, `cluster`, `postgres_main`, `apps`) → `dbt` ∥ `metabase` (`shared`) deployment triggered on `release` (`published`) with strict SemVer tag verification on `main`. |
+| `.github/workflows/robin.yml` | Manual LLM PR review workflow (`antongulin/robin`, triggered exclusively via `/robin` comment from maintainers) hardened with the `SEC-12` fail-closed `pr_origin` anti-fork guard (`head.repo.full_name == github.repository`, zero `actions/checkout`, zero `${{ ... }}` shell interpolation). |
 
 ---
 

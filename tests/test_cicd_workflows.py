@@ -1637,3 +1637,16 @@ def test_robin_pr_origin_fails_closed_on_invalid_pr_number(
     assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
     assert "::error::" in result.stdout
     assert not gh_args_log.exists()
+
+
+def test_robin_pr_origin_fails_closed_on_empty_repository(tmp_path: Path) -> None:
+    """`REPOSITORY` vide -> exit non-zéro, `is_internal=false`, `::error::`, `gh` non appelé."""
+    result, github_output, gh_args_log = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='printf "etalab-ia/document-ia-infra\\n"',
+        repository="",
+    )
+    assert result.returncode != 0
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
+    assert "::error::" in result.stdout
+    assert not gh_args_log.exists()
