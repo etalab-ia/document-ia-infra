@@ -1474,3 +1474,166 @@ def test_ci_pulumi_deploy_does_not_export_grafana_headers_for_other_stacks(
     assert result.returncode == 0, result.stderr
     assert headers_capture.read_text(encoding="utf-8") == "__UNSET__"
     assert "X-Auth-Token" not in result.stdout
+
+
+# =============================================================================
+# 7. Tests structurels et fonctionnels SEC-12 : robin.yml (garde-fou anti-fork)
+# =============================================================================
+
+ROBIN_WORKFLOW_PATH = WORKFLOWS_DIR / "robin.yml"
+
+
+def _get_robin_steps() -> list[dict[str, Any]]:
+    data = _load_yaml(ROBIN_WORKFLOW_PATH)
+    steps = data["jobs"]["review"]["steps"]
+    assert isinstance(steps, list)
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def _extract_robin_pr_origin_run_block() -> str:
+    for step in _get_robin_steps():
+        if step.get("id") == "pr_origin":
+            run_block = step.get("run")
+            assert isinstance(run_block, str) and run_block.strip()
+            return run_block
+    raise AssertionError("Step `id: pr_origin` introuvable dans robin.yml")
+
+
+def _run_robin_pr_origin_step(
+    tmp_path: Path,
+    gh_script: str,
+    repository: str = "etalab-ia/document-ia-infra",
+    pr_number: str = "42",
+    gh_token: str = "ghs_dummy_token",
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh_args_log = tmp_path / "gh_args.log"
+    _make_executable(
+        bin_dir / "gh",
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{gh_args_log}"\n{gh_script}\n',
+    )
+    github_output = tmp_path / "github_output.txt"
+    github_output.touch()
+
+    run_block = _extract_robin_pr_origin_run_block()
+    env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "GITHUB_OUTPUT": str(github_output),
+        "GH_TOKEN": gh_token,
+        "REPOSITORY": repository,
+        "PR_NUMBER": pr_number,
+    }
+    proc = subprocess.run(
+        ["bash", "-c", run_block],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc, github_output, gh_args_log
+
+
+def test_robin_workflow_verifies_pr_origin_before_running_robin() -> None:
+    """SEC-12 : `robin.yml` vérifie l'origine interne de la PR avant d'exécuter Robin."""
+    steps = _get_robin_steps()
+
+    for step in steps:
+        uses = step.get("uses")
+        if isinstance(uses, str):
+            assert not uses.startswith("actions/checkout@"), (
+                "robin.yml ne doit pas utiliser actions/checkout"
+            )
+        run_block = step.get("run")
+        if isinstance(run_block, str):
+            assert not EXPR_RE.search(run_block), (
+                "robin.yml ne doit contenir aucune interpolation ${{ ... }} dans run:"
+            )
+
+    pr_origin_idx = next(
+        (idx for idx, step in enumerate(steps) if step.get("id") == "pr_origin"),
+        None,
+    )
+    robin_idx = next(
+        (idx for idx, step in enumerate(steps) if step.get("name") == "Robin"),
+        None,
+    )
+    assert pr_origin_idx is not None, "Le step `id: pr_origin` est manquant dans robin.yml"
+    assert robin_idx is not None, "Le step `Robin` est manquant dans robin.yml"
+    assert pr_origin_idx < robin_idx, "Le step `pr_origin` doit précéder le step `Robin`"
+
+    pr_origin_step = steps[pr_origin_idx]
+    env_cfg = pr_origin_step.get("env")
+    assert isinstance(env_cfg, dict)
+    assert env_cfg.get("GH_TOKEN") == "${{ github.token }}"
+    assert env_cfg.get("REPOSITORY") == "${{ github.repository }}"
+    assert env_cfg.get("PR_NUMBER") == "${{ github.event.issue.number }}"
+
+    robin_step = steps[robin_idx]
+    assert robin_step.get("if") == "steps.pr_origin.outputs.is_internal == 'true'"
+
+
+def test_robin_pr_origin_allows_internal_pr(tmp_path: Path) -> None:
+    """PR interne (`head.repo.full_name == REPOSITORY`) -> exit 0, `is_internal=true`."""
+    result, github_output, gh_args_log = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='printf "etalab-ia/document-ia-infra\\n"',
+    )
+    assert result.returncode == 0, result.stderr
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=true"
+    assert (
+        gh_args_log.read_text(encoding="utf-8").strip()
+        == 'api repos/etalab-ia/document-ia-infra/pulls/42 --jq .head.repo.full_name // ""'
+    )
+
+
+def test_robin_pr_origin_skips_fork_pr(tmp_path: Path) -> None:
+    """PR issue d'un fork -> exit 0, `is_internal=false`, `::notice::` émise."""
+    result, github_output, _ = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='printf "attacker/document-ia-infra\\n"',
+    )
+    assert result.returncode == 0, result.stderr
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
+    assert "::notice::" in result.stdout
+
+
+def test_robin_pr_origin_skips_deleted_fork_pr(tmp_path: Path) -> None:
+    """PR avec fork supprimé (`head.repo == null`, sortie vide) -> exit 0, `is_internal=false`."""
+    result, github_output, _ = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='printf ""',
+    )
+    assert result.returncode == 0, result.stderr
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
+    assert "::notice::" in result.stdout
+
+
+def test_robin_pr_origin_fails_closed_on_github_api_error(tmp_path: Path) -> None:
+    """Erreur API GitHub (`gh` exit 1) -> exit non-zéro, `is_internal=false`, `::error::`."""
+    result, github_output, _ = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='echo "HTTP 502 Bad Gateway" >&2\nexit 1',
+    )
+    assert result.returncode != 0
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
+    assert "::error::" in result.stdout
+
+
+@pytest.mark.parametrize("invalid_pr_number", ["", "123;id", "abc", "../12"])
+def test_robin_pr_origin_fails_closed_on_invalid_pr_number(
+    tmp_path: Path,
+    invalid_pr_number: str,
+) -> None:
+    """`PR_NUMBER` invalide ou vide -> exit non-zéro, `is_internal=false`, `::error::`."""
+    result, github_output, gh_args_log = _run_robin_pr_origin_step(
+        tmp_path,
+        gh_script='printf "etalab-ia/document-ia-infra\\n"',
+        pr_number=invalid_pr_number,
+    )
+    assert result.returncode != 0
+    assert github_output.read_text(encoding="utf-8").strip() == "is_internal=false"
+    assert "::error::" in result.stdout
+    assert not gh_args_log.exists()
