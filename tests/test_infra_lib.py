@@ -82,7 +82,7 @@ def test_public_exports() -> None:
 
 
 def test_psa_restricted_labels() -> None:
-    """Vérifie les labels PodSecurityAdmission `restricted` partagés."""
+    """Vérifie les labels PodSecurityAdmission `restricted` partagés et leur immutabilité."""
     from infra_lib.k8s import PSA_RESTRICTED_LABELS as K8S_PSA_LABELS
 
     assert PSA_RESTRICTED_LABELS == K8S_PSA_LABELS
@@ -91,6 +91,8 @@ def test_psa_restricted_labels() -> None:
         "pod-security.kubernetes.io/audit": "restricted",
         "pod-security.kubernetes.io/warn": "restricted",
     }
+    with pytest.raises(TypeError):
+        cast(Any, PSA_RESTRICTED_LABELS)["pod-security.kubernetes.io/enforce"] = "privileged"
 
 
 def test_infra_context_from_pulumi_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

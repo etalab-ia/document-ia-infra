@@ -31,7 +31,7 @@ flowchart TB
 
     KPROV["k8s.Provider<br/>(secret kubeconfig from prod Kapsule)"]
 
-    subgraph NS["Dedicated Namespace: docia-metabase (Pod Security Admission: restricted)"]
+    subgraph NS["Dedicated Namespace: docia-metabase (PSA: restricted via PSA_RESTRICTED_LABELS — SEC-09)"]
         SECS["3 Least-Privilege Secrets<br/>docia-metabase-registry-pull (.dockerconfigjson)<br/>docia-metabase-secret (MB_DB_PASS, MB_ENCRYPTION_SECRET_KEY, MB_SESSION_SECRET_KEY)<br/>docia-oauth2-proxy-secret (ProConnect & cookie secret)"]
         NP["5 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>allow-cert-manager-http01-solver<br/>netpol-metabase (Traefik :3000 / PG Analytics /32:5432)<br/>netpol-oauth2-proxy (Traefik :4180 / Public HTTPS :443)"]
         MB["Deployment + Service: metabase (:3000)<br/>1 replica (Recreate) · UID 2000 · RO rootfs · /tmp emptyDir<br/>1-2 GiB RAM (-XX:MaxRAMPercentage=65.0) · Probes: /api/health"]
@@ -130,7 +130,9 @@ pulumi -C stacks/metabase config set metabase:registry_pull_password "<SCW_REGIS
 
 ---
 
-## 4. Network Isolation (`stacks/metabase/network_policies.py`)
+## 4. PodSecurityAdmission (`SEC-09`) & Network Isolation (`stacks/metabase/network_policies.py`)
+
+- **Namespace PodSecurityAdmission (`SEC-09`)**: `docia-metabase` enforces `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` via shared `PSA_RESTRICTED_LABELS` (`lib/infra_lib/k8s.py`).
 
 | Policy Name | Target Pods | Ingress | Egress |
 |---|---|---|---|

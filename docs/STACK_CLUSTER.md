@@ -36,7 +36,7 @@ To eliminate public `0.0.0.0/0` exposure on Kapsule Kubernetes API servers (`:64
 3. **Automated TLS (`cert-manager`)**: pinned Helm chart **`cert-manager` `v1.21.3`** (`crds.enabled=true`, `crds.keep=true`, `global.nodeSelector: {"workload": "api-system"}`) plus ACME **HTTP-01** `ClusterIssuer` **`letsencrypt-prod`** (`depends_on=[cert_manager_release]`, `ingressClassName: traefik`). An optional `letsencrypt-staging` `ClusterIssuer` can be toggled via config (`cluster_addons:cert_manager_enable_staging_issuer`, `false` by default).
 4. **KEDA Operator**: pinned Helm chart **`keda` `2.21.1`** in namespace `keda` (`nodeSelector: {"workload": "api-system"}`), installing `ScaledObject` and `TriggerAuthentication` CRDs before Layer 4 (`stacks/apps`).
 5. **Kubernetes Metrics Collection (`grafana/k8s-monitoring` `4.6.2`)**: Alloy metrics-only collector in namespace `monitoring` pushing to Scaleway Cockpit Metrics (zero token in Helm values, zero DaemonSet on `workers`).
-6. **GitHub Actions Runner Controller (ARC `0.15.1`)**: scale-to-zero ephemeral CI/CD runners (`docia-arc-<env>`) with 3 Kubernetes `NetworkPolicy` resources and a 4th `CiliumNetworkPolicy` (`cnp-arc-runners-k8s-apiserver`) confining `TCP/6443` egress exclusively to the current cluster's `apiserver_url` FQDN.
+6. **GitHub Actions Runner Controller (ARC `0.15.1`)**: scale-to-zero ephemeral CI/CD runners (`docia-arc-<env>`) enforcing **PodSecurityAdmission (`restricted`, `SEC-09`)** on both `arc-systems` and `arc-runners`, with 4 confinement policies in `arc-systems` (`default-deny-all`, `allow-coredns-egress`, `netpol-arc-systems`, `cnp-arc-systems-kube-apiserver`) and 4 policies in `arc-runners` (3 Kubernetes `NetworkPolicy` resources + `CiliumNetworkPolicy` `cnp-arc-runners-k8s-apiserver` confining `TCP/6443` egress exclusively to the current cluster's `apiserver_url` FQDN).
 
 - **Upstream dependencies**:
   - `stacks/cluster` (`cluster_env`, defaults to `ctx.env`) $\rightarrow$ `apiserver_url`, `stack_secrets.kubeconfig`.
@@ -59,12 +59,12 @@ flowchart TB
 
     subgraph L3B["Layer 3B — stacks/cluster_addons (docia-arc-&lt;env&gt;, K8s API :6443)"]
         K_PROV["pulumi_kubernetes.Provider<br/>(secret kubeconfig from stacks/cluster)"]
-        NS["core.v1.Namespace<br/>docia-&lt;env&gt; (protect=prod)"]
-        TRAEFIK["helm.v3.Release ('traefik' 43.0.0)<br/>Scaleway CCM LB IP + PPv2 + use-hostname<br/>trustedIPs=[private_subnet_cidr] · redirect priority=1"]
-        CERTMGR["helm.v3.Release ('cert-manager' v1.21.3)<br/>+ ClusterIssuer 'letsencrypt-prod'"]
-        KEDA["helm.v3.Release ('keda' 2.21.1)"]
-        MON["grafana/k8s-monitoring 4.6.2 (ns: monitoring)<br/>+ Secret cockpit-metrics-push-secret"]
-        ARC["ARC 0.15.1 (arc-systems / arc-runners)<br/>3 K8s NetPols + CiliumNetworkPolicy FQDN :6443"]
+        NS["core.v1.Namespace<br/>docia-&lt;env&gt; · PSA: restricted (SEC-09) · protect=prod"]
+        TRAEFIK["helm.v3.Release ('traefik' 43.0.0)<br/>Scaleway CCM LB IP + PPv2 + use-hostname<br/>trustedIPs=[private_subnet_cidr] · redirect priority=1<br/>+ 4 System NetPols/CNP (SEC-09)"]
+        CERTMGR["helm.v3.Release ('cert-manager' v1.21.3)<br/>+ ClusterIssuer 'letsencrypt-prod'<br/>+ 4 System NetPols/CNP (SEC-09)"]
+        KEDA["helm.v3.Release ('keda' 2.21.1)<br/>+ 4 System NetPols/CNP (SEC-09)"]
+        MON["grafana/k8s-monitoring 4.6.2 (ns: monitoring)<br/>+ Secret cockpit-metrics-push-secret<br/>+ 4 System NetPols/CNP (SEC-09)"]
+        ARC["ARC 0.15.1 (arc-systems / arc-runners · PSA: restricted)<br/>4 NetPols/CNP in arc-systems (SEC-09)<br/>+ 4 NetPols/CNP FQDN :6443 in arc-runners"]
 
         K_PROV --> NS & TRAEFIK & CERTMGR & KEDA & MON & ARC
     end
@@ -138,7 +138,7 @@ sequenceDiagram
 
 To enforce defense-in-depth at both the Kubernetes API admission boundary and the Cilium dataplane, Layer 3B (`stacks/cluster_addons/network_policies.py`, `stacks/cluster_addons/arc.py`, and shared `PSA_RESTRICTED_LABELS` in `lib/infra_lib/k8s.py`) applies two hardening layers:
 
-1. **PodSecurityAdmission (`restricted`)**: `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` is enforced on `docia-<env>`, `arc-runners`, and `arc-systems` (as well as `docia-evals`, `docia-dbt`, and `docia-metabase` in Layer 4). The Kubernetes API server rejects any non-compliant pod (`privileged`, `hostNetwork`, `hostPath`, root user, missing `seccompProfile: RuntimeDefault`, or missing `capabilities.drop: ["ALL"]`).
+1. **PodSecurityAdmission (`restricted`)**: `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` is enforced on `docia-<env>`, `arc-runners`, and `arc-systems` (as well as `docia-evals`, `docia-dbt`, and `docia-metabase` in Layer 4). The Kubernetes API server rejects any non-compliant pod (`privileged`, `hostNetwork`, `hostPath`, root user, missing `seccompProfile: RuntimeDefault`, or missing `capabilities.drop: ["ALL"]`). *(Note: `monitoring` intentionally omits PSA `restricted` because the third-party `grafana/k8s-monitoring` / `alloy-operator` chart is not guaranteed to satisfy every `restricted` pod security requirement across upgrades; it remains confined by its 4 `default-deny` NetworkPolicies/CNP below.)*
 2. **Default-Deny + Least-Privilege Policies on All 5 System Namespaces** (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`):
    - **Zero Helm namespace recreation**: `traefik`, `cert-manager`, and `keda` namespaces remain created by Helm (`create_namespace=True`), with NetworkPolicies attached via `depends_on=[<helm_release>]`. `monitoring` and `arc-systems` namespaces are managed by Pulumi, and their NetworkPolicies are placed in `depends_on` of `k8s_monitoring_release` and `controller_release` so no pod starts unfiltered.
    - **Cilium entity-based control-plane rules (`cilium.io/v2`)**: Outbound Kubernetes API server access uses `toEntities: ["kube-apiserver"]` (`TCP/443`, `TCP/6443`) instead of `0.0.0.0/0:6443`; inbound webhook/metrics traffic from the managed Kapsule control plane (`cert-manager:10250`, `keda:6443,9443`) uses `fromEntities: ["kube-apiserver", "host", "remote-node"]` to remain compatible with `konnectivity-agent` across nodes.
@@ -230,7 +230,7 @@ flowchart LR
 | `arc_controller_chart_version` / `arc_scale_set_chart_version` | `"0.15.1"` | `"0.15.1"` | `"0.15.1"` |
 | `arc_min_runners` / `arc_max_runners` | `0` / `2` | `0` / `2` | `0` / `2` |
 | `arc_analytics_subnet_cidr` | `None` *(prod only)* | `None` *(prod only)* | `"172.16.0.0/24"` |
-| Pulumi `protect` (Namespaces, Operators, ARC, `letsencrypt-prod`) | `false` | `false` | **`true`** *(Secrets: `false`)* |
+| Pulumi `protect` (Namespaces, Operators, System NetPols/CNPs, ARC, `letsencrypt-prod`) | `false` | `false` | **`true`** *(Secrets: `false`)* |
 
 ---
 
@@ -274,12 +274,13 @@ When `cluster_addons:arc_enabled` is `true` (enabled across `staging`, `sandbox`
 ```mermaid
 flowchart TB
     subgraph KAPSULE["Cluster Kapsule (staging | sandbox | prod)"]
-        subgraph NS_SYS["Namespace: arc-systems (nodeSelector: workload=api-system)"]
+        subgraph NS_SYS["Namespace: arc-systems (PSA: restricted · nodeSelector: workload=api-system)"]
             CTRL["gha-runner-scale-set-controller 0.15.1<br/>SA: arc-controller · watchSingleNamespace=arc-runners<br/>zero ClusterRole · non-root + readOnlyRootFilesystem"]
             LIST["AutoscalingListener pod<br/>nodeSelector: workload=api-system<br/>25m/32Mi..100m/128Mi"]
+            NP_SYS["Cilium NetworkPolicies (4 policies — SEC-09)<br/>1. default-deny-all (Ingress+Egress)<br/>2. allow-coredns-egress (:53)<br/>3. netpol-arc-systems (:443 public anti-SSRF)<br/>4. cnp-arc-systems-kube-apiserver (toEntities: kube-apiserver)"]
         end
 
-        subgraph NS_RUN["Namespace: arc-runners (nodeSelector: workload=worker + toleration)"]
+        subgraph NS_RUN["Namespace: arc-runners (PSA: restricted · nodeSelector: workload=worker + toleration)"]
             SEC["Secret: arc-github-app-secret<br/>(github_app_id, installation_id, private_key)<br/>pulumi.Output.secret · protect=False"]
             POD["Ephemeral Runner Pod (min=0, max=2)<br/>actions-runner:2.338.2@sha256:6d0b...<br/>automountServiceAccountToken: false"]
             NP["Cilium NetworkPolicies (4 policies)<br/>1. default-deny-all (Ingress+Egress)<br/>2. allow-coredns-egress (:53)<br/>3. netpol-arc-runners (:443 public, :5432 private)<br/>4. cnp-arc-runners-k8s-apiserver (exact FQDN :6443)"]
@@ -311,6 +312,12 @@ flowchart TB
   - Scheduled strictly on the tainted `workers` pool (`nodeSelector: {"workload": "worker"}` + toleration `workload=worker:NoSchedule`).
   - Controller and `AutoscalingListener` are pinned to `api-system` (`nodeSelector: {"workload": "api-system"}`) with bounded CPU/RAM and hardened `securityContext`.
 - **Supply-chain pinning**: OCI charts (`oci://ghcr.io/actions/actions-runner-controller-charts/*`) are pinned to SemVer `0.15.1` (never `latest`), and the official runner image is strictly pinned by SHA-256 digest (`ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300`).
+- **PodSecurityAdmission (`restricted`, `SEC-09`) on `arc-systems` and `arc-runners`**: both namespaces carry `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` via shared `PSA_RESTRICTED_LABELS` (`lib/infra_lib/k8s.py`).
+- **4-policy Cilium network confinement in `arc-systems` (`controller_release` depends on all 4, `SEC-09`)**:
+  1. `default-deny-all`: blocks all Ingress and Egress by default.
+  2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
+  3. `netpol-arc-systems`: `ingress: []`; egress limited to public `TCP/443` (`0.0.0.0/0` excluding RFC 1918, CGNAT `100.64.0.0/10`, and Link-Local/Metadata `169.254.0.0/16`) for GitHub API / Pipelines.
+  4. `cnp-arc-systems-kube-apiserver` (`CiliumNetworkPolicy`, `cilium.io/v2`): allows `TCP/443` and `TCP/6443` egress exclusively via `toEntities: ["kube-apiserver"]`.
 - **4-policy Cilium network confinement in `arc-runners` (`scale_set_release` depends on all 4)**:
   1. `default-deny-all`: blocks all Ingress and Egress by default.
   2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
@@ -419,6 +426,12 @@ kubectl get pods -A -o wide
 kubectl -n arc-systems get pods -o wide
 kubectl -n arc-runners get pods,networkpolicy,ciliumnetworkpolicy
 
+# 2bis. PSA restricted labels & system namespace NetworkPolicies / CiliumNetworkPolicies (SEC-09)
+kubectl get ns docia-staging arc-systems arc-runners --show-labels
+for ns in traefik cert-manager keda monitoring arc-systems; do
+  kubectl -n "$ns" get networkpolicy,ciliumnetworkpolicy
+done
+
 # 3. Single Scaleway Load Balancer attached to lb_public_ip (zero extra IP created)
 kubectl -n traefik get svc traefik
 scw lb ip list zone=fr-par-1
@@ -427,11 +440,13 @@ scw lb ip list zone=fr-par-1
 kubectl get clusterissuer letsencrypt-prod
 kubectl get crd | grep -E 'keda|cert-manager'
 
-# 5. Ephemeral pod network check inside docia-staging:
+# 5. Ephemeral pod network check inside docia-staging (PSA restricted compliant):
 #    - Outbound NAT egress == pgw_public_ip
 #    - Private TCP reachability to pg-main:5432, redis:6379, <analytics_db_private_host>:5432
 kubectl -n docia-staging run netcheck --rm -it --restart=Never \
-  --image=curlimages/curl:8.12.1 -- sh -c '
+  --image=curlimages/curl:8.12.1 \
+  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"netcheck","image":"curlimages/curl:8.12.1","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
+  -- sh -c '
     echo "NAT IP: $(curl -s https://ifconfig.me)"
     nc -zv -w 3 <pg_main_private_host> 5432
     nc -zv -w 3 <redis_private_host> 6379

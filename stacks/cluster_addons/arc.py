@@ -9,6 +9,12 @@ import pulumi
 import pulumi_kubernetes as k8s
 
 from cluster_addons.network_policies import (
+    CILIUM_API_VERSION as CILIUM_API_VERSION,
+)
+from cluster_addons.network_policies import (
+    PRIVATE_EGRESS_EXCEPT_CIDRS as PRIVATE_EGRESS_EXCEPT_CIDRS,
+)
+from cluster_addons.network_policies import (
     SystemNamespaceNetPolBundle,
     create_arc_systems_network_policies,
 )
@@ -40,20 +46,9 @@ _ARC_CONTROLLER_SA_NAME = "arc-controller"
 _ARC_GITHUB_APP_SECRET_NAME = "arc-github-app-secret"
 _HELM_TIMEOUT_SECONDS = 600
 
-CILIUM_API_VERSION = "cilium.io/v2"
 ARC_K8S_APISERVER_CNP_NAME = "cnp-arc-runners-k8s-apiserver"
 
 _PLACEHOLDER_DIGEST = "0" * 64
-
-# Plages réseau privées / réservées systématiquement exclues de l'egress public `:443`
-# (RFC 1918, CGNAT RFC 6598, Link-Local / Cloud Metadata 169.254.0.0/16).
-PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
-)
 
 _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("10.0.0.0/8"),
