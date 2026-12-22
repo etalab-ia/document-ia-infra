@@ -1145,3 +1145,332 @@ def test_with_k8s_access_fails_fast_with_break_glass_help_when_blocked(tmp_path:
     assert "cluster:k8s_api_allowed_cidrs[0]" in result.stderr
     assert "make up stack=cluster env=staging" in result.stderr
     assert "config rm --stack staging cluster:k8s_api_allowed_cidrs" in result.stderr
+
+
+# =============================================================================
+# 6. Tests fonctionnels SEC-08 : with_observability_auth.sh & ci_pulumi_deploy.sh
+# =============================================================================
+
+WITH_OBSERVABILITY_SCRIPT = REPO_ROOT / "scripts" / "with_observability_auth.sh"
+
+
+def _run_with_observability(
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+    }
+    if extra_env:
+        clean_env.update(extra_env)
+    return subprocess.run(
+        ["bash", str(WITH_OBSERVABILITY_SCRIPT), *args],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["preview"],
+        ["preview", "shared", "extra"],
+        ["invalid", "shared"],
+        ["preview", "INVALID_ENV"],
+        ["preview", "../shared"],
+        ["preview", "shared;id"],
+        ["preview", "-shared"],
+    ],
+)
+def test_with_observability_auth_rejects_invalid_args(args: list[str]) -> None:
+    """Rejette les commandes ou noms d'environnement invalides."""
+    result = _run_with_observability(args)
+    assert result.returncode != 0
+    assert result.stderr.strip()
+
+
+@pytest.mark.parametrize(
+    "bad_secret",
+    [
+        None,
+        "",
+        "   ",
+        "sentinel-secret\nX-Injected: 1",
+        "sentinel-secret\r\nX-Injected: 1",
+        "sentinel-secret\tvalue",
+    ],
+)
+def test_with_observability_auth_fails_closed_on_missing_or_invalid_scw_secret(
+    tmp_path: Path,
+    bad_secret: str | None,
+) -> None:
+    """Échoue fail-closed si SCW_SECRET_KEY est absent, vide ou invalide (CRLF/contrôle)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_executable(bin_dir / "pulumi", "#!/usr/bin/env bash\nexit 0\n")
+
+    extra_env: dict[str, str] = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+    }
+    if bad_secret is not None:
+        extra_env["SCW_SECRET_KEY"] = bad_secret
+
+    result = _run_with_observability(["preview", "shared"], extra_env=extra_env)
+    assert result.returncode != 0
+    assert "SCW_SECRET_KEY" in result.stderr
+    assert "sentinel-secret" not in result.stdout
+    assert "sentinel-secret" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_invocations"),
+    [
+        (
+            "preview",
+            [
+                "-C {stack_dir} stack select shared --create",
+                "-C {stack_dir} preview --stack shared --diff",
+            ],
+        ),
+        (
+            "up",
+            [
+                "-C {stack_dir} stack select shared --create",
+                "-C {stack_dir} up --stack shared",
+            ],
+        ),
+        (
+            "refresh",
+            [
+                "-C {stack_dir} stack select shared",
+                "-C {stack_dir} refresh --stack shared --diff",
+            ],
+        ),
+        (
+            "destroy",
+            [
+                "-C {stack_dir} stack select shared",
+                "-C {stack_dir} destroy --stack shared",
+            ],
+        ),
+    ],
+)
+def test_with_observability_auth_exports_safe_json_and_invokes_pulumi(
+    tmp_path: Path,
+    cmd: str,
+    expected_invocations: list[str],
+) -> None:
+    """Sérialise GRAFANA_HTTP_HEADERS en JSON sûr (quotes/backslashes), sans fuite stdout/stderr."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    args_log = tmp_path / "pulumi_args.log"
+    headers_capture = tmp_path / "grafana_headers.json"
+    special_secret = 'scw-secret-with-"quotes"-and-\\backslash\\'
+
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{args_log}"\n'
+        f'printf "%s" "${{GRAFANA_HTTP_HEADERS:-}}" > "{headers_capture}"\n'
+        "exit 0\n",
+    )
+
+    result = _run_with_observability(
+        [cmd, "shared"],
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SCW_SECRET_KEY": f"  {special_secret}  ",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert special_secret not in result.stdout
+    assert special_secret not in result.stderr
+    assert "X-Auth-Token" not in result.stdout
+    assert "X-Auth-Token" not in result.stderr
+
+    captured_headers = json.loads(headers_capture.read_text(encoding="utf-8"))
+    assert captured_headers == {"X-Auth-Token": special_secret}
+
+    stack_dir = REPO_ROOT / "stacks" / "observability"
+    assert args_log.read_text(encoding="utf-8").splitlines() == [
+        line.format(stack_dir=stack_dir) for line in expected_invocations
+    ]
+
+
+def test_ci_pulumi_deploy_exports_and_masks_grafana_headers_for_observability(
+    tmp_path: Path,
+) -> None:
+    """Exporte GRAFANA_HTTP_HEADERS en JSON sûr et émet ::add-mask:: pour STACK=observability."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(
+        tmp_path, stacks=("base", "observability")
+    )
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+
+    headers_capture = tmp_path / "ci_grafana_headers.json"
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "version" ]; then echo "v3.280.0"; exit 0; fi\n'
+        f'printf "%s" "${{GRAFANA_HTTP_HEADERS:-}}" > "{headers_capture}"\n'
+        "exit 0\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+    special_secret = 'ci-scw-secret-"quoted"-\\slash'
+
+    result = _run_ci_deploy(
+        ["observability", "shared"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "GITHUB_ACTIONS": "true",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": special_secret,
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    expected_json = json.dumps({"X-Auth-Token": special_secret})
+    assert headers_capture.read_text(encoding="utf-8") == expected_json
+    assert json.loads(headers_capture.read_text(encoding="utf-8")) == {
+        "X-Auth-Token": special_secret
+    }
+    assert f"::add-mask::{expected_json}" in result.stdout
+
+
+@pytest.mark.parametrize("bad_secret", ["   ", "ci-secret\r\nX-Injected: 1", "ci-secret\nnext"])
+def test_ci_pulumi_deploy_observability_rejects_invalid_scw_secret_without_leaking(
+    tmp_path: Path,
+    bad_secret: str,
+) -> None:
+    """Échoue fail-closed en CI si SCW_SECRET_KEY est vide après trim ou contient CRLF."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(
+        tmp_path, stacks=("observability",)
+    )
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "version" ]; then echo "v3.280.0"; exit 0; fi\n'
+        "exit 0\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        ["observability", "shared"],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "GITHUB_ACTIONS": "true",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": bad_secret,
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode != 0
+    assert "::error::SCW_SECRET_KEY" in result.stderr
+    assert "ci-secret" not in result.stdout
+    assert "ci-secret" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("stack", "env_name"),
+    [
+        ("base", "shared"),
+        ("network", "staging"),
+        ("postgres_main", "staging"),
+    ],
+)
+def test_ci_pulumi_deploy_does_not_export_grafana_headers_for_other_stacks(
+    tmp_path: Path,
+    stack: str,
+    env_name: str,
+) -> None:
+    """N'exporte jamais GRAFANA_HTTP_HEADERS pour les stacks autres que observability."""
+    ws, script_path, bin_dir = _prepare_isolated_deploy_workspace(
+        tmp_path, stacks=("base", "network", "postgres_main")
+    )
+    vault_payload = json.dumps(
+        {
+            "PULUMI_STATE_BUCKET": "docia-internal-state-bucket-xyz",
+            "PULUMI_CONFIG_PASSPHRASE": "dummy-test-passphrase",
+        }
+    )
+    encoded = base64.b64encode(vault_payload.encode("utf-8")).decode("ascii")
+    _make_executable(
+        bin_dir / "scw",
+        f'#!/usr/bin/env bash\nprintf \'{{"data":"{encoded}"}}\'\n',
+    )
+
+    headers_capture = tmp_path / "other_grafana_headers.txt"
+    _make_executable(
+        bin_dir / "pulumi",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "version" ]; then echo "v3.280.0"; exit 0; fi\n'
+        f'printf "%s" "${{GRAFANA_HTTP_HEADERS:-__UNSET__}}" > "{headers_capture}"\n'
+        "exit 0\n",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_xdg = tmp_path / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+
+    result = _run_ci_deploy(
+        [stack, env_name],
+        script_path=script_path,
+        cwd=ws,
+        extra_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_xdg),
+            "USER": "ciuser",
+            "GITHUB_ACTIONS": "true",
+            "SCW_ACCESS_KEY": "SCW-TEST-KEY",
+            "SCW_SECRET_KEY": "secret-sentinel-value",
+            "SCW_DEFAULT_PROJECT_ID": "00000000-0000-0000-0000-000000000000",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert headers_capture.read_text(encoding="utf-8") == "__UNSET__"
+    assert "X-Auth-Token" not in result.stdout

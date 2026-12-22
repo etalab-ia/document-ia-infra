@@ -12,6 +12,7 @@
 #   - Masquage GitHub Actions (::add-mask::) de PULUMI_STATE_BUCKET et PULUMI_BACKEND_URL
 #   - Nettoyage garanti de DOCIA_INFRA_RUNTIME_DIR via trap EXIT / INT / TERM
 #   - Connexion directe VPC activée pour postgres_main et postgres_analytics (runners ARC)
+#   - Injection runtime GRAFANA_HTTP_HEADERS (+ ::add-mask::) uniquement pour observability (SEC-08)
 # =============================================================================
 set -euo pipefail
 
@@ -100,6 +101,30 @@ if [ "${STACK}" = "postgres_main" ]; then
   export MAIN_DB_DIRECT_CONNECT=1
 elif [ "${STACK}" = "postgres_analytics" ]; then
   export ANALYTICS_DIRECT_CONNECT=1
+elif [ "${STACK}" = "observability" ]; then
+  # SEC-08 : sérialisation JSON sûre via environnement (jamais en argument CLI)
+  if ! GRAFANA_HTTP_HEADERS="$(python3 -c '
+import json, os, sys
+raw = os.environ.get("SCW_SECRET_KEY", "")
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    sys.stderr.write(
+        "::error::SCW_SECRET_KEY contient des caractères de contrôle ou retours à la ligne interdits.\n"
+    )
+    sys.exit(1)
+token = raw.strip()
+if not token:
+    sys.stderr.write(
+        "::error::SCW_SECRET_KEY vide après trim — impossible de construire GRAFANA_HTTP_HEADERS.\n"
+    )
+    sys.exit(1)
+sys.stdout.write(json.dumps({"X-Auth-Token": token}))
+')"; then
+    exit 1
+  fi
+  export GRAFANA_HTTP_HEADERS
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    printf '::add-mask::%s\n' "${GRAFANA_HTTP_HEADERS}"
+  fi
 fi
 
 STACK_DIR="${PROJECT_ROOT}/stacks/${STACK}"

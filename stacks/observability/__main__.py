@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -282,16 +283,53 @@ def validate_observability_config(ctx: InfraContext, cfg: ObservabilityStackConf
         )
 
 
-def resolve_scw_secret_key(secret_key: str | None = None) -> str:
-    """Résout la clé secrète IAM Scaleway (`SCW_SECRET_KEY`) requise pour Grafana IAM SSO."""
-    resolved = (os.environ.get("SCW_SECRET_KEY", "") if secret_key is None else secret_key).strip()
-    if not resolved:
+def validate_grafana_runtime_auth(raw_headers: str | None = None) -> None:
+    """Valide `GRAFANA_HTTP_HEADERS` au plan-time sans jamais retourner ni logger le secret.
+
+    Le plugin Go `pulumi-resource-grafana` lit `GRAFANA_HTTP_HEADERS` directement depuis
+    l'environnement runtime du CLI `pulumi` (injecté par `scripts/with_observability_auth.sh`
+    en local ou `scripts/ci_pulumi_deploy.sh` en CI), évitant ainsi toute persistance de
+    `SCW_SECRET_KEY` dans le state Pulumi S3 (SEC-08).
+    """
+    effective_raw = (
+        os.environ.get("GRAFANA_HTTP_HEADERS", "") if raw_headers is None else raw_headers
+    )
+    if not isinstance(effective_raw, str) or not effective_raw.strip():
         raise ValueError(
-            "SCW_SECRET_KEY est requis pour authentifier le provider Grafana Cockpit "
-            "(Scaleway IAM SSO via X-Auth-Token). Renseignez-le dans .env.local puis exécutez "
-            "'infra-reload'."
+            "GRAFANA_HTTP_HEADERS est requis pour authentifier le provider Grafana Cockpit "
+            "(Scaleway IAM SSO via X-Auth-Token). Exécutez la stack via "
+            "`make preview stack=observability env=shared` ou "
+            "`make up stack=observability env=shared` "
+            "(qui injecte GRAFANA_HTTP_HEADERS au runtime)."
         )
-    return resolved
+
+    try:
+        parsed: Any = json.loads(effective_raw)
+    except json.JSONDecodeError:
+        raise ValueError(
+            "GRAFANA_HTTP_HEADERS doit être un objet JSON valide contenant la clé "
+            "'X-Auth-Token' (ne jamais passer une valeur brute non-JSON)."
+        ) from None
+
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "GRAFANA_HTTP_HEADERS doit être un objet JSON (dict) contenant la clé 'X-Auth-Token'."
+        )
+
+    token = parsed.get("X-Auth-Token")
+    if not isinstance(token, str):
+        raise ValueError(
+            "GRAFANA_HTTP_HEADERS doit contenir une clé 'X-Auth-Token' de type chaîne non vide."
+        )
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise ValueError(
+            "GRAFANA_HTTP_HEADERS['X-Auth-Token'] contient des caractères de contrôle "
+            "interdits (anti-injection d'en-tête HTTP)."
+        )
+
+    if not token.strip():
+        raise ValueError("GRAFANA_HTTP_HEADERS['X-Auth-Token'] ne peut pas être vide.")
 
 
 def _resolve_base_cockpit_url(
@@ -491,14 +529,14 @@ def build_observability_stack(
     cfg: ObservabilityStackConfig,
     base_output: pulumi.Output[BaseStackOutput],
     *,
-    scw_secret_key: str | None = None,
+    grafana_http_headers: str | None = None,
     dashboards_dir: Path | None = None,
     alerts_dir: Path | None = None,
 ) -> ObservabilityStackResources:
     """Construit la stack Layer 1C `observability` (`env=shared`) et exporte `stack_data`."""
     validate_observability_config(ctx, cfg)
     project_id = ctx.require_project_id()
-    resolved_scw_secret_key = resolve_scw_secret_key(scw_secret_key)
+    validate_grafana_runtime_auth(grafana_http_headers)
 
     effective_dashboards_dir = _DEFAULT_DASHBOARDS_DIR if dashboards_dir is None else dashboards_dir
     effective_alerts_dir = _DEFAULT_ALERTS_DIR if alerts_dir is None else alerts_dir
@@ -533,12 +571,12 @@ def build_observability_stack(
     )
     loki_ruler_url = resolved_loki_source.apply(lambda pair: pair[1])
 
-    # 2. Provider Grafana (Scaleway IAM SSO — zéro user/password, en-tête X-Auth-Token secret)
+    # 2. Provider Grafana (Scaleway IAM SSO — X-Auth-Token injecté au runtime via
+    # GRAFANA_HTTP_HEADERS, jamais persisté dans le state Pulumi — SEC-08)
     grafana_provider = grafana.Provider(
         ctx.resource_name("grafana-provider"),
         url=cockpit_grafana_url,
         auth="anonymous",
-        http_headers=pulumi.Output.secret({"X-Auth-Token": resolved_scw_secret_key}),
         store_dashboard_sha256=True,
         retries=3,
         retry_wait=2,
