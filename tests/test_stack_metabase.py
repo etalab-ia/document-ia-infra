@@ -179,7 +179,7 @@ def _mock_cluster_output(**overrides: Any) -> ClusterAddonsStackOutput:
         "env": "prod",
         "cluster_id": "fr-par/k8s-documentia-prod-id",
         "cluster_name": "k8s-documentia-prod",
-        "kubernetes_version": "1.37.2",
+        "kubernetes_version": "1.37",
         "namespaces": ["docia-prod"],
         "api_system_pool_id": "fr-par/pool-api-system-prod-id",
         "workers_pool_id": "fr-par/pool-workers-prod-id",

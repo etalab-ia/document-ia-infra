@@ -19,7 +19,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
    * Non-sensitive network and resource coordinates are exported under `STACK_DATA_KEY` (`"stack_data"`) via `infra_lib.export_stack_data(...)` and consumed via `infra_lib.get_stack_data(project_name, env)`.
    * Infra-generated credentials (database/Redis passwords, S3 IAM keys, Cockpit tokens, kubeconfig) are strictly exported under `STACK_SECRETS_KEY` (`"stack_secrets"`) via `infra_lib.export_stack_secrets(...)`, which unconditionally wraps the payload in `pulumi.Output.secret(...)` so values are encrypted in the S3 state backend and masked as `[secret]` in `pulumi preview` / `pulumi stack output`.
    * As defense-in-depth, `infra_lib.get_stack_secrets(project_name, env)` re-wraps the referenced output in `pulumi.Output.secret(...)` on the consumer side.
-   * Critical stateful production resources use `InfraContext.protect_options()` (`protect=True` by default in `prod`, explicitly overridable for shared resources such as `pg-analytics`) to guard against accidental deletion.
+   * Critical stateful production resources use `InfraContext.protect_options()` (`protect=True` by default in `prod`, explicitly overridable for shared resources such as `pg-analytics`), while security guardrails (`SEC-01` S3 state bucket ACL/SSE/Policy, `SEC-04` Kapsule API Server ACL, `SEC-11` S3 documents ACL/SSE/Policy and PostgreSQL empty ACLs) enforce `protect=True` universally across **all** environments (`staging`, `sandbox`, `prod`, `shared`) to guard against accidental deletion.
 
 ---
 

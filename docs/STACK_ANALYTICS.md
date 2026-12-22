@@ -11,7 +11,7 @@ Layer 1B is intentionally split into **two singleton stacks** (`env="shared"` st
 1. **`stacks/analytics` (`env=shared`, 100% Scaleway cloud-native, zero SSH)**:
    - Private Network `pn-analytics-documentia-shared` (`172.16.0.0/24`) inside `vpc-documentia-shared`.
    - Managed PostgreSQL 16 `pg-analytics-documentia-shared` (`enable_ipam=True`, zero public IP / zero Load Balancer endpoint, Scaleway Block Storage `sbs_5k` with `encryption_at_rest=True`, 30-day same-region backups in `fr-par`, `protect=True`).
-   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`).
+   - Authoritative empty public ACL (`scaleway.databases.Acl(acl_rules=[])`, `protect=True` — `SEC-11`).
    - Dual-stack **VPC Network ACLs** (`scaleway.network.Acl`, `default_policy="drop"`, `protect=True`) on `vpc-documentia-shared`:
      - **IPv4** (`vpc-acl-documentia-shared`): dynamically pinned to the IPAM-allocated `/32` private IP of `pg-analytics-documentia-shared`, with 6 stateless rules (forward `:5432` + return Linux ephemeral ports `32768–65535`) for `staging`, `sandbox`, and `prod` (each boundary CIDR validated as RFC 1918).
      - **IPv6** (`vpc-acl-ipv6-documentia-shared`): `default_policy="drop"`, `rules=[]`.
@@ -33,7 +33,7 @@ flowchart TD
     subgraph S1["Stack 1: stacks/analytics (env=shared — 0 SSH)"]
         PN["PrivateNetwork<br/>pn-analytics-documentia-shared<br/>172.16.0.0/24"]
         PG["PostgreSQL 16 (RDB)<br/>pg-analytics-documentia-shared<br/>enable_ipam=True, sbs_5k, encryption_at_rest=True<br/>backup 30d fr-par, protect=True"]
-        PG_ACL["databases.Acl<br/>acl_rules=[]"]
+        PG_ACL["databases.Acl<br/>acl_rules=[], protect=True"]
         VPC4["network.Acl IPv4 (drop, protect=True)<br/>6 rules pinned to &lt;db_ip&gt;/32<br/>fwd :5432 / ret 32768-65535"]
         VPC6["network.Acl IPv6 (drop, rules=[], protect=True)"]
         PN --> PG
@@ -66,7 +66,7 @@ flowchart TD
 | `analytics` | `scaleway.network.PrivateNetwork` | `pn-analytics-documentia-shared` | `True` |
 | `analytics` | `random.RandomPassword` | `pg-analytics-admin-pwd-documentia-shared` | `True` |
 | `analytics` | `scaleway.databases.Instance` | `pg-analytics-documentia-shared` | `True` |
-| `analytics` | `scaleway.databases.Acl` | `pg-analytics-acl-documentia-shared` | `False` |
+| `analytics` | `scaleway.databases.Acl` | `pg-analytics-acl-documentia-shared` | `True` |
 | `analytics` | `scaleway.network.Acl` (IPv4) | `vpc-acl-documentia-shared` | `True` |
 | `analytics` | `scaleway.network.Acl` (IPv6) | `vpc-acl-ipv6-documentia-shared` | `True` |
 | `postgres_analytics` | `postgresql.Database` | `pg-analytics-db-documentia-shared` (`docia_analytics`) | `True` |
@@ -79,7 +79,7 @@ flowchart TD
 
 ### 2.1 100% Private PostgreSQL 16 (`enable_ipam=True`)
 - **Zero public endpoint**: `scaleway.databases.Instance` is configured exclusively with `private_network=InstancePrivateNetworkArgs(pn_id=..., enable_ipam=True)` and **no `load_balancer` block** (and never a static `ip_net`). Scaleway IPAM allocates a private IP in `172.16.0.0/24`, registers VPC cross-PN routing, and publishes `.internal` DNS.
-- **Defense-in-depth empty ACL**: `scaleway.databases.Acl(acl_rules=[])` ensures zero public IP allowlist entries exist on the instance.
+- **Defense-in-depth empty ACL (`SEC-11`)**: `scaleway.databases.Acl(acl_rules=[])` is protected with `protect=True` so accidental deletion cannot reset the instance ACL.
 - **Data protection & TLS CA Export (`SEC-06`)**: `volume_type="sbs_5k"` (recommended default; `bssd`, `lssd`, `sbs_15k` also supported), `encryption_at_rest=True` (LUKS volume encryption enabled at creation time), `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_frequency=24`, `backup_schedule_retention=30` (minimum 30 days enforced at plan-time), and `protect=True`. *(Platform note verified live against `GET /rdb/v1/regions/fr-par/database-engines` for `PostgreSQL-16`: Scaleway Managed RDB does not expose `log_connections` or `log_disconnections` in `available_settings`, so `settings` is intentionally left at Scaleway defaults; `rdb.enable_pgaudit` + `pgaudit.log` can be evaluated later if DDL/role auditing is required.)* The per-instance Scaleway RDB CA certificate (`pg_instance.certificate`, validated as a non-empty PEM block) is exported in encrypted `AnalyticsStackSecrets.pg_ca_certificate` and forwarded by `stacks/postgres_analytics` (`PostgresAnalyticsStackSecrets.pg_ca_certificate`) to `stacks/apps` (`replicate-analytics`) for `ANALYTICS_POSTGRES_SSL_MODE=verify-ca` enforcement ([#53](https://github.com/etalab-ia/document-ia-infra/issues/53), [#71](https://github.com/etalab-ia/document-ia-infra/issues/71)).
 
 ### 2.2 Dual-Stack VPC Network ACLs (`default_policy="drop"`, `/32` Pinning)
@@ -136,7 +136,7 @@ Metabase BI is no longer hosted as a Scaleway Serverless Container in `stacks/po
 |---|---|---|
 | `base_env` | `"shared"` | Valid slug |
 | `node_type` | `"DB-DEV-M"` | `^DB-(DEV\|PRO2\|GP\|PLAY2)-[A-Z0-9]+$` |
-| `is_ha_cluster` | `"false"` | Boolean |
+| `is_ha_cluster` | `"false"` | Boolean *(intentionally single-node `DB-DEV-M`: analytics downtime is acceptable and non-blocking for production API/worker traffic)* |
 | `volume_type` | `"sbs_5k"` | `sbs_5k` (recommended default), `sbs_15k`, `lssd`, `bssd` (legacy compat) |
 | `volume_size_in_gb` | `"20"` | Integer `5..10000` |
 | `encryption_at_rest` | `"true"` | Boolean (immutable after creation without migration) |

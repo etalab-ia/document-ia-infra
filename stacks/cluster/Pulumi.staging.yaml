@@ -1,6 +1,6 @@
 config:
   cluster:network_env: "staging"
-  cluster:kapsule_version: "1.37.2"
+  cluster:kapsule_version: "1.37"
   cluster:pool_zone: "fr-par-1"
   cluster:api_system_node_type: "DEV1-M"
   cluster:api_system_size: "1"

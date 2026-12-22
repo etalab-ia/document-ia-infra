@@ -589,7 +589,8 @@ def test_build_data_stack_staging_topology_a() -> None:
         assert "publicNetwork" not in redis.inputs
         assert "acls" not in redis.inputs
 
-        # 4. protect=False en staging
+        # 4. protect=False en staging sur les ressources de données, mais protect=True
+        # universel (SEC-11) sur les garde-fous sécurité (ACL/SSE/Policy S3 et ACL PG)
         for res_key in (
             "s3_bucket",
             "pg_instance",
@@ -599,6 +600,15 @@ def test_build_data_stack_staging_topology_a() -> None:
             "redis_cluster",
         ):
             assert getattr(resources[res_key], "_protect", False) is False, res_key
+        for protected_guardrail in (
+            "s3_bucket_acl",
+            "s3_bucket_sse",
+            "s3_bucket_policy",
+            "pg_acl",
+        ):
+            assert getattr(resources[protected_guardrail], "_protect", None) is True, (
+                protected_guardrail
+            )
 
         # 5. Contrats d'outputs `stack_data` (22 clés non sensibles) & `stack_secrets` (10 clés)
         assert set(data_out.keys()) == set(DataStackOutput.__annotations__)
@@ -688,11 +698,15 @@ def test_build_data_stack_prod_ha_and_protect() -> None:
 
         for protected_key in (
             "s3_bucket",
+            "s3_bucket_acl",
+            "s3_bucket_sse",
+            "s3_bucket_policy",
             "pg_admin_password",
             "pg_api_password",
             "pg_worker_password",
             "pg_evals_password",
             "pg_instance",
+            "pg_acl",
             "pg_database",
             "pg_database_evals",
             "pg_user_api",
@@ -757,6 +771,20 @@ def test_build_data_stack_topology_b_shared_non_prod_network() -> None:
         redis = mocks.find_resource("redis-documentia-sandbox")
         assert redis is not None
         assert redis.inputs["privateNetworks"] == [{"id": "fr-par/pn-documentia-non-prod-id"}]
+
+        # SEC-11 : protect=True universel en sandbox sur les garde-fous sécurité,
+        # protect=False sur les ressources de données hors prod
+        for res_key in ("s3_bucket", "pg_instance", "redis_cluster"):
+            assert getattr(resources[res_key], "_protect", False) is False, res_key
+        for protected_guardrail in (
+            "s3_bucket_acl",
+            "s3_bucket_sse",
+            "s3_bucket_policy",
+            "pg_acl",
+        ):
+            assert getattr(resources[protected_guardrail], "_protect", None) is True, (
+                protected_guardrail
+            )
 
         assert data_out["env"] == "sandbox"
         assert data_out["network_boundary"] == "non-prod"

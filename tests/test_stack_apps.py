@@ -234,7 +234,7 @@ def _mock_cluster_output(env: str = "staging", **overrides: Any) -> ClusterAddon
     base: dict[str, Any] = {
         "boundary": env,
         "kapsule_cluster_id": f"fr-par/k8s-documentia-{env}-id",
-        "kapsule_version": "1.37.2",
+        "kapsule_version": "1.37",
         "api_system_pool_id": f"fr-par/pool-api-system-{env}-id",
         "workers_pool_id": f"fr-par/pool-workers-{env}-id",
         "ingress_class_name": "traefik",

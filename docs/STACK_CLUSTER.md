@@ -15,10 +15,10 @@ To eliminate public `0.0.0.0/0` exposure on Kapsule Kubernetes API servers (`:64
 
 ### Layer 3A — `stacks/cluster` (Scaleway Control Plane & ACL `SEC-04`)
 
-1. **Managed Kapsule Control Plane** (`k8s-documentia-<env>`): `scaleway.kubernetes.Cluster` pinned to Kubernetes **`1.37.2`** with **`cni="cilium"`**, attached to the boundary's `PrivateNetwork`, **`delete_additional_resources=False`**, **`upgrade_pools=False`** (decoupled IaC upgrades via explicit `Pool.version`), and **`auto_upgrade` disabled** (100% IaC-driven upgrades via Pulumi, `protect=True` in `prod`).
+1. **Managed Kapsule Control Plane** (`k8s-documentia-<env>`): `scaleway.kubernetes.Cluster` pinned to Kubernetes minor branch **`1.37`** with **`cni="cilium"`**, attached to the boundary's `PrivateNetwork`, **`delete_additional_resources=False`**, **`upgrade_pools=True`**, and **`auto_upgrade` enabled (`SEC-11`)** with staggered maintenance windows (**`saturday` `03:00` UTC** in `staging`/`sandbox` and **`sunday` `03:00` UTC** in `prod`, `protect=True` in `prod`). Using the minor branch (`X.Y`) lets Scaleway apply security patch releases (`1.37.x -> 1.37.y`) to both control plane and node pools with zero Pulumi drift while keeping minor upgrades (`1.37 -> 1.38`) explicitly Git-driven.
 2. **Two 100% Private Node Pools** (`public_ip_disabled=True`, `autohealing=True`, zero public IPv4/IPv6):
    - **`api-system`**: fixed-size pool (`autoscaling=False`, label `workload=api-system`) hosting platform operators (`traefik`, `cert-manager`, `keda`, `k8s-monitoring`, ARC controller/listener) as well as `document-ia-api`, `document-ia-evals`, `metabase`, and `CronJob`s (`DEV1-M` ×1 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` ×2 in `fr-par-2` for `prod` for HA/zero-downtime upgrades).
-   - **`workers`**: autoscaled pool (`autoscaling=True`, `ignore_changes=["size"]` to avoid perpetual drift with the Cluster Autoscaler, label `workload=worker`, taint `workload=worker:NoSchedule`) dedicated exclusively to `document-ia-worker` and ephemeral ARC runner pods (`DEV1-M` 1..3 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` 1..5 in `fr-par-2` for `prod`). Both pools pin `version=kapsule_version` explicitly.
+   - **`workers`**: autoscaled pool (`autoscaling=True`, `ignore_changes=["size"]` to avoid perpetual drift with the Cluster Autoscaler, label `workload=worker`, taint `workload=worker:NoSchedule`) dedicated exclusively to `document-ia-worker` and ephemeral ARC runner pods (`DEV1-M` 1..3 in `fr-par-1` for `staging`/`sandbox`; `PRO2-XXS` 1..5 in `fr-par-2` for `prod`). Neither pool hardcodes `version`: they inherit the cluster version via `upgrade_pools=True` and carry `ignore_changes=["version"]` (combined with `"size"` on `workers`) to guarantee zero drift after automated Scaleway patch upgrades.
 3. **Kapsule API Server ACL (`scaleway.kubernetes.Acl`, `SEC-04`)**:
    - Always attaches **`scaleway_ranges=True`** (Scaleway managed services + in-VPC Public Gateway NAT traffic for ARC runners).
    - Optionally appends temporary break-glass operator CIDRs from `cluster:k8s_api_allowed_cidrs` (validated fail-closed via `lib/infra_lib/cidr.py`: strict public routable IPv4 `>= /16`, rejecting `0.0.0.0/0`, RFC 1918, CGNAT, loopback, link-local, multicast/reserved, and IPv6; **never committed in Git**).
@@ -48,7 +48,7 @@ flowchart TB
     REF_NET[["StackReference: stacks/network (network_env)<br/>private_network_id, private_subnet_cidr, lb_reserved_ip_id,<br/>lb_public_ip, cockpit_metrics_url, cockpit_metrics_token"]]
 
     subgraph L3A["Layer 3A — stacks/cluster (ubuntu-latest, Scaleway API :443, 0 k8s.Provider)"]
-        K8S["scaleway.kubernetes.Cluster<br/>k8s-documentia-&lt;env&gt; · K8s 1.37.2 · cni='cilium'<br/>delete_additional_resources=False · auto_upgrade=disabled"]
+        K8S["scaleway.kubernetes.Cluster<br/>k8s-documentia-&lt;env&gt; · K8s 1.37 · cni='cilium'<br/>delete_additional_resources=False · auto_upgrade=enabled (Sat/Sun 03:00 UTC)"]
         POOL_SYS["scaleway.kubernetes.Pool ('api-system')<br/>public_ip_disabled=True · autohealing=True<br/>label: workload=api-system"]
         POOL_WRK["scaleway.kubernetes.Pool ('workers')<br/>public_ip_disabled=True · autoscaling=True · autohealing=True<br/>label: workload=worker · taint: workload=worker:NoSchedule"]
         ACL["scaleway.kubernetes.Acl (SEC-04)<br/>scaleway_ranges=True + optional k8s_api_allowed_cidrs<br/>protect=True on ALL envs"]
@@ -183,7 +183,7 @@ flowchart LR
 
 - **Layer 3A (`validate_cluster_config` in `stacks/cluster/__main__.py`)**:
   - Rejects `env == "shared"` and invalid boundary slugs.
-  - Enforces pinned SemVer `kapsule_version` (`X.Y.Z`, `>= 1.30`, never `latest`).
+  - Enforces pinned Kubernetes minor version `kapsule_version` (`X.Y`, `>= 1.30`, never `latest` and never patch-pinned `X.Y.Z`, required for drift-free `auto_upgrade=True` on Scaleway Kapsule).
   - Enforces `pool_zone` syntax (`<cc>-<city>-<n>`) and regional prefix match against `ctx.region`.
   - Enforces `api_system_size >= 2` in `prod` and `1 <= workers_min_size <= workers_size <= workers_max_size`.
   - Validates `k8s_api_allowed_cidrs` via `validate_public_ipv4_cidrs` (strict public IPv4 `>= /16`).
@@ -204,8 +204,8 @@ flowchart LR
 | Parameter (`cluster:*`) | `staging` | `sandbox` | `prod` |
 |---|---|---|---|
 | `network_env` | `"staging"` | `"sandbox"` | `"prod"` |
-| `kapsule_version` | `"1.37.2"` | `"1.37.2"` | `"1.37.2"` |
-| `auto_upgrade` | Disabled (`enable=False`) | Disabled (`enable=False`) | Disabled (`enable=False`) |
+| `kapsule_version` | `"1.37"` *(minor branch)* | `"1.37"` *(minor branch)* | `"1.37"` *(minor branch)* |
+| `auto_upgrade` / `upgrade_pools` | Enabled (`saturday` `03:00` UTC) / `True` | Enabled (`saturday` `03:00` UTC) / `True` | Enabled (**`sunday` `03:00` UTC**) / `True` |
 | `pool_zone` | `"fr-par-1"` | `"fr-par-1"` | **`"fr-par-2"`** |
 | `api_system_node_type` / `size` | `DEV1-M` / `1` | `DEV1-M` / `1` | **`PRO2-XXS` / `2`** |
 | `workers_node_type` / `min..max` | `DEV1-M` / `1..3` | `DEV1-M` / `1..3` | **`PRO2-XXS` / `1..5`** |
@@ -453,7 +453,8 @@ kubectl -n docia-staging run netcheck --rm -it --restart=Never \
     nc -zv -w 3 <analytics_db_private_host> 5432
   '
 
-# 6. Idempotency check (must show 0 diff)
+# 6. Kapsule auto_upgrade & idempotency check (SEC-11: enabled=true, Sat non-prod / Sun prod 03:00 UTC, 0 diff)
+scw k8s cluster get <kapsule_cluster_id> region=fr-par
 make preview stack=cluster env=staging
 make preview stack=cluster_addons env=staging
 ```

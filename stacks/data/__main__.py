@@ -713,6 +713,7 @@ def build_data_stack(
         acl="private",
         project_id=project_id,
         region=ctx.region,
+        opts=ctx.protect_options(protect=True),
     )
 
     s3_bucket_sse = S3BucketServerSideEncryption(
@@ -720,7 +721,10 @@ def build_data_stack(
         bucket_name=s3_bucket.name,
         region=ctx.region,
         sse_algorithm="AES256",
-        opts=pulumi.ResourceOptions(depends_on=[s3_bucket]),
+        opts=ctx.protect_options(
+            protect=True,
+            opts=pulumi.ResourceOptions(depends_on=[s3_bucket]),
+        ),
     )
 
     bucket_policy_json = pulumi.Output.all(s3_bucket.name, s3_iam_app_id_out).apply(
@@ -734,7 +738,10 @@ def build_data_stack(
         policy=bucket_policy_json,
         project_id=project_id,
         region=ctx.region,
-        opts=pulumi.ResourceOptions(depends_on=[s3_bucket_acl, s3_bucket_sse]),
+        opts=ctx.protect_options(
+            protect=True,
+            opts=pulumi.ResourceOptions(depends_on=[s3_bucket_acl, s3_bucket_sse]),
+        ),
     )
 
     # 2. Main PostgreSQL 16 (100% privé, IPAM, RGPD 7j, Option 5B : admin + api + worker + evals)
@@ -783,6 +790,7 @@ def build_data_stack(
         instance_id=pg_instance.id,
         acl_rules=[],
         region=ctx.region,
+        opts=ctx.protect_options(protect=True),
     )
 
     pg_database = scaleway.databases.Database(

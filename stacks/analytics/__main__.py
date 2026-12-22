@@ -369,6 +369,7 @@ def build_analytics_stack(
         instance_id=pg_instance.id,
         acl_rules=[],
         region=ctx.region,
+        opts=ctx.protect_options(protect=True),
     )
 
     analytics_db_ip = pg_instance.private_network.apply(_extract_private_network_ip)

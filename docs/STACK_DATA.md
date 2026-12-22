@@ -27,9 +27,9 @@ flowchart LR
 
     subgraph S3["1. S3 Documents (Zero scaleway.iam.* · SSE-S3 · RGPD 7d)"]
         BKT["scaleway.object.Bucket<br/>documents-documentia-&lt;env&gt;<br/>expiration=7d, multipart=1d, protect=prod"]
-        ACL["scaleway.object.BucketAcl<br/>acl='private', project_id=DocumentIA"]
-        SSE["S3BucketServerSideEncryption (lib/infra_lib/s3_sse.py)<br/>SigV4 PutBucketEncryption · SSE-ONE / SSE-S3 (AES256)"]
-        POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · bare resources · 0 Deny"]
+        ACL["scaleway.object.BucketAcl<br/>acl='private', protect=True (ALL envs)"]
+        SSE["S3BucketServerSideEncryption (lib/infra_lib/s3_sse.py)<br/>SSE-ONE / SSE-S3 (AES256), protect=True (ALL envs)"]
+        POL["scaleway.object.BucketPolicy<br/>Version 2023-04-17 · Principal SCW application_id<br/>5 S3 actions · protect=True (ALL envs)"]
         BKT --> ACL & SSE
         ACL & SSE --> POL
         CFG --> POL
@@ -38,7 +38,7 @@ flowchart LR
     subgraph PG["2. Main PostgreSQL 16 (100% Private · RGPD 7d)"]
         PG_PWD["4x RandomPassword (32c URL-safe)<br/>admin (state only), api, worker, evals"]
         PG_INST["scaleway.databases.Instance<br/>pg-main-documentia-&lt;env&gt; (enable_ipam=True, sbs_5k)<br/>encryption_at_rest=True, retention=7d, HA+protect=prod"]
-        PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP)"]
+        PG_ACL["scaleway.databases.Acl<br/>acl_rules=[] (Zero Public IP, protect=True ALL envs)"]
         PG_DB["2x scaleway.databases.Database<br/>document_ia · document_ia_evals (protect=prod)"]
         PG_USRS["3x databases.User (is_admin=False) + 3x databases.Privilege<br/>api: all (document_ia) · worker: readwrite · evals: all (document_ia_evals)"]
         REF_NET & PG_PWD --> PG_INST
@@ -76,7 +76,7 @@ All environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket c
    - **Cross-environment isolation (`staging` / `sandbox` / `prod`)**: Because every `documents-documentia-<env>` bucket attaches its own `BucketPolicy` matching exclusively its environment's `application_id:<uuid>`, Scaleway's `IAM Policy ∩ BucketPolicy` evaluation strictly blocks any cross-environment access (`403 AccessDenied`).
    - **Deliberate operator read-lock (PII protection)**: Under Scaleway Object Storage's native policy model (`Version: "2023-04-17"`), attaching a single `Allow` statement targeting `application_id:<uuid>` (with no second human/operator statement) **deliberately locks out bucket content reads even for human operators in the Scaleway Console** — protecting uploaded citizen documents (PII) — while operators retain only break-glass administrative capability to manage the policy itself (`DeleteBucketPolicy` / `PutBucketPolicy`).
    - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
-   - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, autonomous Python stdlib dynamic provider using AWS SigV4 `PutBucketEncryption` without CRC32 checksum headers to work around the `aws-sdk-go-v2` `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) enforces default server-side encryption at rest (**`SSE-ONE` / `SSE-S3` `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`.
+   - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, autonomous Python stdlib dynamic provider using AWS SigV4 `PutBucketEncryption` without CRC32 checksum headers to work around the `aws-sdk-go-v2` `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) enforces default server-side encryption at rest (**`SSE-ONE` / `SSE-S3` `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`. All three S3 security guardrails (`BucketAcl`, `S3BucketServerSideEncryption`, and `BucketPolicy`) enforce **`protect=True` on all environments (`SEC-11`)** so an accidental destroy or refactor cannot strip bucket isolation or encryption.
 3. **Pulumi State Bucket Isolation (`$PULUMI_STATE_BUCKET` — Closed via Issue #48 / `SEC-01`)**:
    - Because each `s3-app-documentia-<env>` identity carries object-level IAM permissions on project `DocumentIA`, `$PULUMI_STATE_BUCKET` is explicitly hardened in **`stacks/base` (`env=shared`)** (see [docs/STACK_BASE.md](STACK_BASE.md#35-pulumi-s3-state-bucket-hardening-sec-01)) with:
      - `scaleway.object.BucketAcl(acl="private", protect=True)`,
@@ -117,13 +117,13 @@ sequenceDiagram
       `make refresh stack=data env=<env>`
    3. Re-apply SSE and immediately restore `s3_bucket_policy`:
       - **First-time migration** (`s3_bucket_sse` not yet in state): `make up stack=data env=<env>` (or `pulumi -C stacks/data up --stack <env> --refresh` to combine steps 2 and 3).
-      - **Re-applying an existing `s3_bucket_sse` already in state**: retrieve its URN via `pulumi -C stacks/data stack --stack <env> --show-urns | grep documents-sse` and run `pulumi -C stacks/data up --stack <env> --refresh --replace "<s3_bucket_sse_urn>"`.
+      - **Re-applying an existing `s3_bucket_sse` already in state**: because `s3_bucket_sse` carries `protect=True` on all environments (`SEC-11`), retrieve its URN via `pulumi -C stacks/data stack --stack <env> --show-urns | grep documents-sse`, temporarily unprotect it with `pulumi -C stacks/data state unprotect --stack <env> "<s3_bucket_sse_urn>"`, and then run `pulumi -C stacks/data up --stack <env> --refresh --replace "<s3_bucket_sse_urn>"` (Pulumi automatically re-applies `protect=True` during the `up`).
    4. **Mandatory post-recovery verification** before closing the break-glass window: confirm that `BucketPolicy` is restored (`aws s3api get-bucket-policy --bucket documents-documentia-<env> --endpoint-url https://s3.fr-par.scw.cloud` returns the expected `Principal.SCW` policy, or cross-environment access returns `403 AccessDenied`).
 4. **Criterion for returning to the native resource**: As soon as a future release of `pulumiverse-scaleway` fixes `PutBucketEncryption` request signing against Scaleway Object Storage, `S3BucketServerSideEncryption` can be replaced cleanly by `scaleway.object.BucketServerSideEncryptionConfiguration`.
 
 ### 2.2 Main PostgreSQL 16 (100% Private, GDPR 7-Day Retention & User Separation)
 
-- **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
+- **Zero public IP exposure**: Attached exclusively to `private_network_id` (`enable_ipam=True`) with an empty public `scaleway.databases.Acl` (`acl_rules=[]`, protected with `protect=True` on **all** environments — `SEC-11`). The IPAM-assigned IPv4 address is validated to be strictly RFC 1918.
 - **GDPR-aligned backups (`EVENT_STORE_PPI_RETENTION_DAYS=7`)**: `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_retention=7` (any value `> 7` or `< 1` is rejected at plan-time), and `backup_schedule_frequency=6` hours in `prod` (`<= 12` enforced in `prod`) / `24` hours in non-prod.
 - **Storage, Encryption & TLS CA Export (`SEC-06`)**: `volume_type="sbs_5k"` and `encryption_at_rest=True` (enforced at plan-time). *(Platform note verified live against `GET /rdb/v1/regions/fr-par/database-engines` for `PostgreSQL-16`: Scaleway Managed RDB does not expose `log_connections` or `log_disconnections` in `available_settings`, so `settings` is intentionally left at Scaleway defaults; if DDL/role audit logging is needed later, evaluate `rdb.enable_pgaudit` + `pgaudit.log`, noting `hot_configurable=false` requires an instance restart.)* The per-instance Scaleway RDB CA certificate (`pg_instance.certificate`, validated as a non-empty PEM `-----BEGIN CERTIFICATE-----` block) is exported strictly inside encrypted `DataStackSecrets.pg_ca_certificate` and consumed by `stacks/apps` (`docia-pg-main-ca-secret`, mounted read-only at `/etc/ssl/postgres/main/ca.crt`) for `POSTGRES_SSL_MODE=verify-ca` enforcement ([#53](https://github.com/etalab-ia/document-ia-infra/issues/53), [#71](https://github.com/etalab-ia/document-ia-infra/issues/71)).
 - **Distinct `admin`, `api`, `worker`, and `evals` accounts (Option 5B — Zero SSH Tunnel)**:
@@ -150,7 +150,11 @@ sequenceDiagram
 | **PG Main Backups (RGPD)** | `fr-par`, `24h`, **`7d`** | `fr-par`, `24h`, **`7d`** | `fr-par`, **`6h`**, **`7d`** |
 | **Redis `version` / `node_type`** | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / `RED1-micro` (2 Go) | `8.6.6` / **`RED1-2XS` (4 Go)** |
 | **Redis `cluster_size` / TLS** | `1` (Standalone) / `TLS=True` | `1` (Standalone) / `TLS=True` | **`2` (HA)** / `TLS=True` |
-| **Pulumi `protect=True`** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `PG Users`, `RandomPassword`, `Redis Cluster`) |
+| **Pulumi `protect=True` (Security Guardrails — `SEC-11`)** | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) | **`True`** (`BucketAcl`, `BucketSSE`, `BucketPolicy`, `PG Acl`) |
+| **Pulumi `protect=True` (Stateful Resources)** | `False` | `False` | **`True`** (`Bucket`, `PG Instance`, `Database`, `PG Users`, `RandomPassword`, `Redis Cluster`) |
+
+> [!NOTE]
+> **Non-prod teardown (`SEC-11`)**: Because `s3_bucket_acl`, `s3_bucket_sse`, `s3_bucket_policy`, and `pg_acl` enforce `protect=True` on **all** environments, an intentional `make destroy stack=data env=<staging|sandbox>` requires explicitly unprotecting those 4 URNs first via `pulumi -C stacks/data state unprotect --stack <env> '<urn>'`.
 
 ---
 

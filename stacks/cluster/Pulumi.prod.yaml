@@ -1,6 +1,6 @@
 config:
   cluster:network_env: "prod"
-  cluster:kapsule_version: "1.37.2"
+  cluster:kapsule_version: "1.37"
   cluster:pool_zone: "fr-par-2"
   cluster:api_system_node_type: "PRO2-XXS"
   cluster:api_system_size: "2"
