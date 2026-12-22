@@ -11,7 +11,12 @@ from urllib.parse import urlparse
 
 import pulumi
 
-from infra_lib import InfraContext
+from infra_lib import (
+    InfraContext,
+)
+from infra_lib import (
+    validate_pem_certificate as validate_pem_certificate,
+)
 
 DEFAULT_BASE_ENV = "shared"
 DEFAULT_POSTGRES_ANALYTICS_ENV = "shared"
@@ -52,13 +57,10 @@ MAX_PPI_RETENTION_DAYS = 7
 FERNET_KEY_LENGTH = 44
 FERNET_KEY_RAW_BYTES = 32
 
-# "disable" est intentionnellement exclu : laisser None pour la négociation TLS par défaut
-# d'asyncpg, ou choisir un mode SSL explicite ci-dessous.
-# "verify-ca" et "verify-full" sont rejetés en fail-closed tant que la vérification CA PG
-# n'est pas implémentée côté `document-ia` (`DatabaseSettings.get_ssl_context()` renvoie None
-# silencieusement) et que la CA RDB n'est pas exportée/montée depuis `stacks/data`.
-ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset({"allow", "prefer", "require"})
-_UNSUPPORTED_PG_SSL_MODES: frozenset[str] = frozenset({"verify-ca", "verify-full"})
+# SEC-06 : vérification CA PostgreSQL obligatoire en fail-closed (CA privée Scaleway RDB
+# montée en lecture seule sous `/etc/ssl/postgres/{main,analytics}/ca.crt`).
+DEFAULT_PG_SSL_MODE = "verify-ca"
+ALLOWED_PG_SSL_MODES: frozenset[str] = frozenset({"verify-ca", "verify-full"})
 
 # `document-ia` ne bundle que `qrdet-s.pt` et lève `ModelArtifactIntegrityError` au démarrage
 # pour toute autre taille de modèle.
@@ -122,7 +124,7 @@ class AppsStackConfig:
 
     # Redis Streams & PostgreSQL SSL
     event_consumer_group: str = DEFAULT_EVENT_CONSUMER_GROUP
-    pg_ssl_mode: str | None = None
+    pg_ssl_mode: str = DEFAULT_PG_SSL_MODE
 
     # Dimensionnement API
     api_replicas: int = DEFAULT_API_REPLICAS_NON_PROD
@@ -212,9 +214,7 @@ def load_apps_config(
     )
 
     raw_pg_ssl_mode = config.get("pg_ssl_mode")
-    pg_ssl_mode = (
-        None if raw_pg_ssl_mode is None or not raw_pg_ssl_mode.strip() else raw_pg_ssl_mode.strip()
-    )
+    pg_ssl_mode = DEFAULT_PG_SSL_MODE if raw_pg_ssl_mode is None else raw_pg_ssl_mode.strip()
 
     default_api_replicas = DEFAULT_API_REPLICAS_PROD if is_prod else DEFAULT_API_REPLICAS_NON_PROD
     raw_api_replicas = config.get_int("api_replicas")
@@ -456,19 +456,6 @@ def validate_document_ia_api_key(value: object, env: str) -> str:
         raise ValueError(
             f"document_ia_api_key invalide : structure 'dia_{env}_<1|2>_<prefix>_<body>_<chk>' "
             "incomplète ou malformée (valeur masquée)."
-        )
-    return stripped
-
-
-def validate_pem_certificate(value: object, field_name: str = "redis_ca_cert") -> str:
-    """Valide un certificat CA PEM sans exposer son contenu."""
-    if not isinstance(value, str):
-        raise ValueError(f"Certificat CA PEM invalide pour {field_name} (valeur masquée).")
-    stripped = value.strip()
-    if "-----BEGIN CERTIFICATE-----" not in stripped or "-----END CERTIFICATE-----" not in stripped:
-        raise ValueError(
-            f"Certificat CA PEM invalide pour {field_name} : "
-            "délimiteurs BEGIN/END CERTIFICATE requis (valeur masquée)."
         )
     return stripped
 
@@ -726,20 +713,12 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
             "(attendu : identifiant alphanumérique [A-Za-z0-9._-])."
         )
 
-    if cfg.pg_ssl_mode is not None:
-        if cfg.pg_ssl_mode in _UNSUPPORTED_PG_SSL_MODES:
-            raise ValueError(
-                f"pg_ssl_mode non supporté : {cfg.pg_ssl_mode!r} — "
-                "`verify-ca` et `verify-full` ne sont pas encore supportés par `document-ia` "
-                "(`DatabaseSettings.get_ssl_context()` renvoie None silencieusement et la CA "
-                "RDB n'est pas encore exportée/montée depuis `stacks/data`). "
-                f"Utilisez un mode parmi {sorted(ALLOWED_PG_SSL_MODES)} ou None."
-            )
-        if cfg.pg_ssl_mode not in ALLOWED_PG_SSL_MODES:
-            raise ValueError(
-                f"pg_ssl_mode invalide : {cfg.pg_ssl_mode!r} "
-                f"(attendu parmi {sorted(ALLOWED_PG_SSL_MODES)} ou None)."
-            )
+    if not isinstance(cfg.pg_ssl_mode, str) or cfg.pg_ssl_mode not in ALLOWED_PG_SSL_MODES:
+        raise ValueError(
+            f"pg_ssl_mode invalide : {cfg.pg_ssl_mode!r} "
+            f"(attendu parmi {sorted(ALLOWED_PG_SSL_MODES)} ; les modes sans vérification CA "
+            "tels que 'disable', 'allow', 'prefer', 'require', None ou vide sont interdits)."
+        )
 
     # Sizing API (1 réplica autorisé en prod tant que AUTO_MIGRATE=true sans advisory lock, §4.6)
     if not _is_strict_int(cfg.api_replicas) or cfg.api_replicas < 1:

@@ -28,6 +28,7 @@ from postgres_main.__main__ import (
     validate_postgres_main_config,
 )
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
     is_output_secret,
@@ -106,6 +107,7 @@ def _mock_data_secrets(*, api_password: Any = "mock-pg-main-api-secret") -> Data
             "pg_main_api_password": api_password,
             "pg_main_worker_password": "mock-pg-main-worker-secret",
             "pg_main_evals_password": "mock-pg-main-evals-secret",
+            "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
             "redis_username": "default",
             "redis_password": "mock-redis-password",
             "redis_ca_cert": "mock-ca-cert",

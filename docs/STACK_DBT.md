@@ -76,7 +76,7 @@ pulumi -C stacks/dbt config set --stack shared --secret dbt:registry_pull_passwo
 | `dbt:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`); takes precedence over `image_version` and `image_digest` |
 | `dbt:registry_pull_username` | No | `"nologin"` | Non-empty, no whitespace, no `:` |
 | `dbt:registry_pull_password` | **Yes** | *(required)* | Non-empty secret (never echoed in errors) |
-| `dbt:dbt_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden, and `verify-ca`/`verify-full` rejected fail-closed until the Scaleway RDB CA is exported/mounted via `PGSSLROOTCERT`) |
+| `dbt:dbt_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden; although `PostgresAnalyticsStackSecrets.pg_ca_certificate` is now exported, `verify-ca`/`verify-full` remain rejected fail-closed until the RDB CA is mounted in the `stacks/dbt` CronJob via `PGSSLROOTCERT`) |
 | `dbt:dbt_threads` | No | `4` | Strict integer `1..16` |
 | `dbt:freshness_check_enabled` | No | `true` | Strict boolean |
 | `dbt:freshness_max_age_hours` | No | `24` | Strict integer `1..168` |
@@ -96,7 +96,7 @@ All non-sensitive connection and execution parameters strictly match `etalab-ia/
 | `DBT_PORT` | `str(PostgresAnalyticsStackOutput.analytics_db_port)` (`"5432"`) | Private PostgreSQL TCP port |
 | `DBT_DBNAME` | `PostgresAnalyticsStackOutput.analytics_db_name` (`"docia_analytics"`) | Shared analytics database name |
 | `DBT_USER` | `PostgresAnalyticsStackOutput.dbt_db_user` (`"dbt"`) | Least-privilege SQL role (`RW` on `dbt_prod`, `RO` on `data_*`, zero `public`) |
-| `DBT_SSLMODE` | `dbt:dbt_ssl_mode` (default `"require"`) | `libpq`/`psycopg2` mandatory TLS encryption in-VPC (only `"require"` allowed until the Scaleway RDB CA is exported/mounted via `PGSSLROOTCERT`) |
+| `DBT_SSLMODE` | `dbt:dbt_ssl_mode` (default `"require"`) | `libpq`/`psycopg2` mandatory TLS encryption in-VPC (only `"require"` allowed until the Scaleway RDB CA is mounted via `PGSSLROOTCERT`) |
 | `DBT_THREADS` | `str(dbt:dbt_threads)` (default `"4"`) | dbt model concurrency |
 | `DBT_TARGET_PATH` | `"/tmp/dbt-target"` | Writable compiled artifacts path under `readOnlyRootFilesystem: true` |
 | `DBT_LOG_PATH` | `"/tmp/dbt-logs"` | Writable dbt log directory under `readOnlyRootFilesystem: true` |

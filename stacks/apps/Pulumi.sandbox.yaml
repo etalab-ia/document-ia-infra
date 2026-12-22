@@ -9,6 +9,7 @@ config:
   apps:base_url: "https://api.sandbox.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
   apps:event_consumer_group: "document-ia-worker-workflow"
+  apps:pg_ssl_mode: "verify-ca"
   apps:api_replicas: "1"
   apps:web_concurrency: "1"
   apps:api_key_allow_v1: "false"

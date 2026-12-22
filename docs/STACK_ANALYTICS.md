@@ -80,7 +80,7 @@ flowchart TD
 ### 2.1 100% Private PostgreSQL 16 (`enable_ipam=True`)
 - **Zero public endpoint**: `scaleway.databases.Instance` is configured exclusively with `private_network=InstancePrivateNetworkArgs(pn_id=..., enable_ipam=True)` and **no `load_balancer` block** (and never a static `ip_net`). Scaleway IPAM allocates a private IP in `172.16.0.0/24`, registers VPC cross-PN routing, and publishes `.internal` DNS.
 - **Defense-in-depth empty ACL**: `scaleway.databases.Acl(acl_rules=[])` ensures zero public IP allowlist entries exist on the instance.
-- **Data protection**: `volume_type="sbs_5k"` (recommended default; `bssd`, `lssd`, `sbs_15k` also supported), `encryption_at_rest=True` (LUKS volume encryption enabled at creation time), `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_frequency=24`, `backup_schedule_retention=30` (minimum 30 days enforced at plan-time), and `protect=True`.
+- **Data protection & TLS CA Export (`SEC-06`)**: `volume_type="sbs_5k"` (recommended default; `bssd`, `lssd`, `sbs_15k` also supported), `encryption_at_rest=True` (LUKS volume encryption enabled at creation time), `disable_backup=False`, `backup_same_region=True` (`fr-par`), `backup_schedule_frequency=24`, `backup_schedule_retention=30` (minimum 30 days enforced at plan-time), and `protect=True`. *(Platform note verified live against `GET /rdb/v1/regions/fr-par/database-engines` for `PostgreSQL-16`: Scaleway Managed RDB does not expose `log_connections` or `log_disconnections` in `available_settings`, so `settings` is intentionally left at Scaleway defaults; `rdb.enable_pgaudit` + `pgaudit.log` can be evaluated later if DDL/role auditing is required.)* The per-instance Scaleway RDB CA certificate (`pg_instance.certificate`, validated as a non-empty PEM block) is exported in encrypted `AnalyticsStackSecrets.pg_ca_certificate` and forwarded by `stacks/postgres_analytics` (`PostgresAnalyticsStackSecrets.pg_ca_certificate`) to `stacks/apps` (`replicate-analytics`) for `ANALYTICS_POSTGRES_SSL_MODE=verify-ca` enforcement ([#53](https://github.com/etalab-ia/document-ia-infra/issues/53), [#71](https://github.com/etalab-ia/document-ia-infra/issues/71)).
 
 ### 2.2 Dual-Stack VPC Network ACLs (`default_policy="drop"`, `/32` Pinning)
 - **IPv4 ACL (`vpc-acl-documentia-shared`, `is_ipv6=False`, `default_policy="drop"`)**:
@@ -157,10 +157,10 @@ Metabase BI is no longer hosted as a Scaleway Serverless Container in `stacks/po
 
 - **`stacks/analytics/outputs.py`**:
   - `get_analytics_stack_output(env="shared") -> pulumi.Output[AnalyticsStackOutput]` (`analytics_private_network_id`, `analytics_subnet_cidr`, `analytics_instance_id`, `analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `analytics_db_admin_user`).
-  - `get_analytics_stack_secrets(env="shared") -> pulumi.Output[AnalyticsStackSecrets]` (`analytics_db_admin_password`).
+  - `get_analytics_stack_secrets(env="shared") -> pulumi.Output[AnalyticsStackSecrets]` (`analytics_db_admin_password`, `pg_ca_certificate`).
 - **`stacks/postgres_analytics/outputs.py`**:
   - `get_postgres_analytics_stack_output(env="shared") -> pulumi.Output[PostgresAnalyticsStackOutput]` (`analytics_db_private_host`, `analytics_db_port`, `analytics_db_name`, `metabase_db_user`, `dbt_db_user`, `dbt_schemas`, `env_schemas`).
-  - `get_postgres_analytics_stack_secrets(env="shared") -> pulumi.Output[PostgresAnalyticsStackSecrets]` (`metabase_db_password`, `dbt_db_password`, `env_db_passwords`).
+  - `get_postgres_analytics_stack_secrets(env="shared") -> pulumi.Output[PostgresAnalyticsStackSecrets]` (`metabase_db_password`, `dbt_db_password`, `env_db_passwords`, `pg_ca_certificate`).
 
 ---
 

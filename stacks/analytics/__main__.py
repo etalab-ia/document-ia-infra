@@ -12,7 +12,12 @@ import pulumi
 import pulumi_random as random
 import pulumiverse_scaleway as scaleway
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    export_stack_data,
+    export_stack_secrets,
+    validate_pem_certificate,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -250,6 +255,11 @@ def _extract_private_network_port(
     return port
 
 
+def _validate_pg_ca_cert(raw_cert: object) -> str:
+    """Valide que le certificat CA PostgreSQL analytics est un bloc PEM complet non vide."""
+    return validate_pem_certificate(raw_cert, "PostgreSQL analytics")
+
+
 def _build_vpc_ipv4_acl_rules(
     analytics_db_ip: str,
     analytics_db_port: int,
@@ -345,6 +355,9 @@ def build_analytics_stack(
         backup_same_region=True,
         backup_schedule_frequency=_DEFAULT_BACKUP_FREQUENCY_HOURS,
         backup_schedule_retention=cfg.backup_schedule_retention,
+        # Note SEC-06 : Scaleway Managed RDB PostgreSQL-16 n'expose ni `log_connections` ni
+        # `log_disconnections` dans `available_settings` (vérifié live sur
+        # `GET /rdb/v1/regions/fr-par/database-engines`).
         project_id=project_id,
         region=ctx.region,
         tags=ctx.default_tags(),
@@ -360,6 +373,7 @@ def build_analytics_stack(
 
     analytics_db_ip = pg_instance.private_network.apply(_extract_private_network_ip)
     analytics_db_port = pg_instance.private_network.apply(_extract_private_network_port)
+    pg_ca_certificate = pulumi.Output.secret(pg_instance.certificate.apply(_validate_pg_ca_cert))
 
     ipv4_rules = pulumi.Output.all(analytics_db_ip, analytics_db_port, boundary_subnet_cidrs).apply(
         lambda values: _build_vpc_ipv4_acl_rules(values[0], values[1], values[2])
@@ -402,6 +416,7 @@ def build_analytics_stack(
 
     stack_secrets: dict[str, Any] = {
         "analytics_db_admin_password": admin_password.result,
+        "pg_ca_certificate": pg_ca_certificate,
     }
     if frozenset(stack_secrets) != _EXPECTED_SECRET_KEYS:
         raise RuntimeError(

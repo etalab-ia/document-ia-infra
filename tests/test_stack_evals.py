@@ -66,6 +66,7 @@ from evals.workloads import (
 from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackSecrets
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DEFAULT_MOCK_REDIS_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
@@ -217,6 +218,7 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "pg_main_api_password": _synthetic_secret("mock-pg-api", 2),
         "pg_main_worker_password": _synthetic_secret("mock-pg-worker", 2),
         "pg_main_evals_password": _synthetic_uri_reserved_token(f"evals-{env}"),
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
         "redis_username": f"docia_{env}_redis",
         "redis_password": _synthetic_secret("mock-redis", 2),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
@@ -293,10 +295,10 @@ def test_pulumi_shared_yaml_has_expected_defaults_and_zero_plaintext_secrets() -
     assert stripped["document_ia_base_url"] == "https://scw.staging.api.document-ia.beta.gouv.fr/"
     assert stripped["enable_evals"] == "false"
     assert stripped["ingress_enabled"] == "true"
-    assert stripped["image_version"] == "staging-e822514"
+    assert stripped["image_version"] == "staging-372ed6e"
     assert (
         stripped["image_digest"]
-        == "sha256:463894401bce561ca021f3a4fe3e3c5d47239849d84aaade2265ddfc30ebf943"
+        == "sha256:6a3578aa6a4a87dd37097026ad96858df653b2b2ff75d5a0e360ab4aa9feec5a"
     )
     assert stripped["pg_ssl_mode"] == "require"
     assert (

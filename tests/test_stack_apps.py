@@ -48,6 +48,8 @@ from apps.workloads import (
     API_FORWARDED_ALLOW_IPS,
     API_GUNICORN_CMD_ARGS,
     API_TERMINATION_GRACE_PERIOD_SECONDS,
+    PG_ANALYTICS_CA_CHECKSUM_ANNOTATION,
+    PG_MAIN_CA_CHECKSUM_ANNOTATION,
     REDIS_CA_CHECKSUM_ANNOTATION,
     SECRET_CHECKSUM_ANNOTATION,
 )
@@ -59,6 +61,7 @@ from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from network import NetworkStackSecrets
 from postgres_analytics import PostgresAnalyticsStackSecrets
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DEFAULT_MOCK_REDIS_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
@@ -199,6 +202,7 @@ def _mock_data_secrets(env: str = "staging", **overrides: Any) -> DataStackSecre
         "pg_main_evals_password": _synthetic_special_pwd(
             ("pg-evals-", env, chr(64), chr(58), chr(47), chr(35), "4")
         ),
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
         "redis_username": f"docia_{env}_redis",
         "redis_password": _synthetic_special_pwd(("redis-", "p@ss:", env, "/#3")),
         "redis_ca_cert": DEFAULT_MOCK_REDIS_CA_CERT,
@@ -216,6 +220,7 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
             "sandbox": _synthetic_special_pwd(("analytics-", "p@ss:sandbox", "/#2")),
             "prod": _synthetic_special_pwd(("analytics-", "p@ss:prod", "/#3")),
         },
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
     }
     base.update(overrides)
     return cast(PostgresAnalyticsStackSecrets, base)
@@ -373,7 +378,7 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert staging_cfg.base_domain == "document-ia.beta.gouv.fr"
     assert staging_cfg.base_url is None
     assert staging_cfg.event_consumer_group == "document-ia-worker-workflow"
-    assert staging_cfg.pg_ssl_mode is None
+    assert staging_cfg.pg_ssl_mode == "verify-ca"
     assert staging_cfg.ingress_enabled is True
     assert staging_cfg.api_replicas == 1
     assert staging_cfg.web_concurrency == 1
@@ -492,10 +497,13 @@ def test_apps_config_repr_hides_all_secrets() -> None:
         ("staging", {"openai_api_key": "   "}, "openai_api_key invalide"),
         ("staging", {"registry_pull_password": ""}, "registry_pull_password invalide"),
         ("staging", {"registry_pull_username": "user:bad"}, "registry_pull_username invalide"),
+        ("staging", {"pg_ssl_mode": None}, "pg_ssl_mode invalide"),
+        ("staging", {"pg_ssl_mode": ""}, "pg_ssl_mode invalide"),
         ("staging", {"pg_ssl_mode": "invalid-mode"}, "pg_ssl_mode invalide"),
         ("staging", {"pg_ssl_mode": "disable"}, "pg_ssl_mode invalide"),
-        ("staging", {"pg_ssl_mode": "verify-ca"}, "pg_ssl_mode non supporté"),
-        ("staging", {"pg_ssl_mode": "verify-full"}, "pg_ssl_mode non supporté"),
+        ("staging", {"pg_ssl_mode": "allow"}, "pg_ssl_mode invalide"),
+        ("staging", {"pg_ssl_mode": "prefer"}, "pg_ssl_mode invalide"),
+        ("staging", {"pg_ssl_mode": "require"}, "pg_ssl_mode invalide"),
         ("staging", {"event_consumer_group": "bad group name"}, "event_consumer_group invalide"),
         ("staging", {"base_domain": "example.com"}, "placeholder"),
         ("staging", {"base_domain": "localhost"}, "FQDN"),
@@ -579,9 +587,9 @@ def test_validate_apps_config_rejects_invalid_configs(
         validate_apps_config(_apps_context(env), cfg)
 
 
-@pytest.mark.parametrize("pg_ssl_mode", [None, "allow", "prefer", "require"])
-def test_validate_apps_config_accepts_supported_pg_ssl_modes(pg_ssl_mode: str | None) -> None:
-    """`validate_apps_config` accepte None, allow, prefer et require."""
+@pytest.mark.parametrize("pg_ssl_mode", ["verify-ca", "verify-full"])
+def test_validate_apps_config_accepts_supported_pg_ssl_modes(pg_ssl_mode: str) -> None:
+    """`validate_apps_config` accepte exclusivement verify-ca et verify-full (SEC-06)."""
     cfg = _valid_apps_config("staging", pg_ssl_mode=pg_ssl_mode)
     api_host = validate_apps_config(_apps_context("staging"), cfg)
     assert api_host == "api.staging.document-ia.beta.gouv.fr"
@@ -660,6 +668,8 @@ def test_secret_matrix_disjoint_and_validation_enforces_least_privilege() -> Non
         "api",
         "worker",
         "redis-ca",
+        "pg-main-ca",
+        "pg-analytics-ca",
         "cron-ppi",
         "cron-analytics",
         "keda-redis",
@@ -668,10 +678,14 @@ def test_secret_matrix_disjoint_and_validation_enforces_least_privilege() -> Non
         forbidden = SECRET_FORBIDDEN_KEYS[role]
         assert not (allowed & forbidden), f"Chevauchement ALLOWED/FORBIDDEN sur {role}"
 
-    # redis-ca.crt explicitement interdit dans les secrets envFrom api & worker
-    assert "redis-ca.crt" in SECRET_FORBIDDEN_KEYS["api"]
-    assert "redis-ca.crt" in SECRET_FORBIDDEN_KEYS["worker"]
+    # Certificats CA explicitement interdits dans les secrets envFrom (isolation stricte)
+    for env_role in ("api", "worker", "cron-ppi", "cron-analytics", "keda-redis"):
+        assert "redis-ca.crt" in SECRET_FORBIDDEN_KEYS[env_role]
+        assert "pg-main-ca.crt" in SECRET_FORBIDDEN_KEYS[env_role]
+        assert "pg-analytics-ca.crt" in SECRET_FORBIDDEN_KEYS[env_role]
     assert SECRET_ALLOWED_KEYS["redis-ca"] == frozenset({"redis-ca.crt"})
+    assert SECRET_ALLOWED_KEYS["pg-main-ca"] == frozenset({"pg-main-ca.crt"})
+    assert SECRET_ALLOWED_KEYS["pg-analytics-ca"] == frozenset({"pg-analytics-ca.crt"})
 
     with pytest.raises(ValueError, match="clés interdites"):
         validate_secret_payload(
@@ -832,14 +846,27 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             assert np_bundle.allow_coredns_egress in deps
             assert role_np in deps
 
-        # Worker dépend aussi de la CiliumNetworkPolicy 2D-Doc et de docia-redis-ca-secret
+        # Worker dépend aussi de la CiliumNetworkPolicy 2D-Doc, redis-ca et pg-main-ca
         worker_deps = recorded_depends_on.get("deploy-worker-documentia-staging", [])
         assert np_bundle.worker_2ddoc_crl in worker_deps
         assert resources["secrets"].redis_ca_secret in worker_deps
+        assert resources["secrets"].pg_main_ca_secret in worker_deps
+        assert resources["secrets"].pg_analytics_ca_secret not in worker_deps
 
-        # API dépend de docia-redis-ca-secret
+        # API dépend de docia-redis-ca-secret et docia-pg-main-ca-secret (zéro pg-analytics-ca)
         api_deps = recorded_depends_on.get("deploy-api-documentia-staging", [])
         assert resources["secrets"].redis_ca_secret in api_deps
+        assert resources["secrets"].pg_main_ca_secret in api_deps
+        assert resources["secrets"].pg_analytics_ca_secret not in api_deps
+
+        # CronJobs : remove-ppi dépend de pg-main-ca seul ; replicate-analytics des 2 CA PG
+        ppi_deps = recorded_depends_on.get("cron-remove-ppi-documentia-staging", [])
+        assert resources["secrets"].pg_main_ca_secret in ppi_deps
+        assert resources["secrets"].pg_analytics_ca_secret not in ppi_deps
+
+        ana_deps = recorded_depends_on.get("cron-replicate-analytics-documentia-staging", [])
+        assert resources["secrets"].pg_main_ca_secret in ana_deps
+        assert resources["secrets"].pg_analytics_ca_secret in ana_deps
 
         # Ingress dépend de cert_manager_http01, tls_option et security_headers_middleware
         assert resources["ingress"] is not None
@@ -872,6 +899,8 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "docia-api-secret",
             "docia-worker-secret",
             "docia-redis-ca-secret",
+            "docia-pg-main-ca-secret",
+            "docia-pg-analytics-ca-secret",
             "docia-cron-ppi-secret",
             "docia-cron-analytics-secret",
             "docia-keda-redis-secret",
@@ -883,6 +912,8 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "api": "docia-api-secret",
             "worker": "docia-worker-secret",
             "redis-ca": "docia-redis-ca-secret",
+            "pg-main-ca": "docia-pg-main-ca-secret",
+            "pg-analytics-ca": "docia-pg-analytics-ca-secret",
             "cron-ppi": "docia-cron-ppi-secret",
             "cron-analytics": "docia-cron-analytics-secret",
             "keda-redis": "docia-keda-redis-secret",
@@ -907,6 +938,12 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert "redis-ca.crt" not in unwrapped_secrets["docia-worker-secret"]
         assert unwrapped_secrets["docia-redis-ca-secret"] == {
             "redis-ca.crt": DEFAULT_MOCK_REDIS_CA_CERT
+        }
+        assert unwrapped_secrets["docia-pg-main-ca-secret"] == {
+            "pg-main-ca.crt": DEFAULT_MOCK_PG_CA_CERT
+        }
+        assert unwrapped_secrets["docia-pg-analytics-ca-secret"] == {
+            "pg-analytics-ca.crt": DEFAULT_MOCK_PG_CA_CERT
         }
         assert "WEBHOOK_SECRET_ENCRYPTION_KEY" in unwrapped_secrets["docia-worker-secret"]
         assert unwrapped_secrets["docia-worker-secret"]["POSTGRESQL_URL"].startswith(
@@ -947,6 +984,9 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             assert isinstance(checksum, str) and len(checksum) == 64
             ca_checksum = tpl["metadata"]["annotations"][REDIS_CA_CHECKSUM_ANNOTATION]
             assert isinstance(ca_checksum, str) and len(ca_checksum) == 64
+            pg_ca_checksum = tpl["metadata"]["annotations"][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+            assert isinstance(pg_ca_checksum, str) and len(pg_ca_checksum) == 64
+            assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in tpl["metadata"]["annotations"]
 
             pod_spec = tpl["spec"]
             assert pod_spec["automountServiceAccountToken"] is False
@@ -975,6 +1015,22 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             redis_ca_vols = [v for v in pod_spec["volumes"] if v["name"] == "redis-ca"]
             assert len(redis_ca_vols) == 1
             assert redis_ca_vols[0]["secret"]["secretName"] == "docia-redis-ca-secret"
+
+            # Volume PG Main CA monté en RO (0444) ; zéro PG Analytics CA sur API/Worker
+            pg_main_vols = [v for v in pod_spec["volumes"] if v["name"] == "pg-main-ca"]
+            assert len(pg_main_vols) == 1
+            assert pg_main_vols[0]["secret"]["secretName"] == "docia-pg-main-ca-secret"
+            assert pg_main_vols[0]["secret"]["defaultMode"] == 0o444
+            assert pg_main_vols[0]["secret"]["items"] == [
+                {"key": "pg-main-ca.crt", "path": "ca.crt"}
+            ]
+            assert all(v["name"] != "pg-analytics-ca" for v in pod_spec["volumes"])
+            assert any(
+                m["name"] == "pg-main-ca"
+                and m["mountPath"] == "/etc/ssl/postgres/main"
+                and m["readOnly"] is True
+                for m in container["volumeMounts"]
+            )
 
         # Vérifications spécifiques document-ia-api
         api_dep = deployments["document-ia-api"]
@@ -1006,7 +1062,8 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert api_env["BASE_URL"] == "https://api.staging.document-ia.beta.gouv.fr"
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "100"
         assert api_env["RATE_LIMIT_REQUESTS_PER_DAY"] == "1000"
-        assert "POSTGRES_SSL_MODE" not in api_env
+        assert api_env["POSTGRES_SSL_MODE"] == "verify-ca"
+        assert api_env["POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/main/ca.crt"
         assert "ANALYTICS_POSTGRES_SCHEMA" not in api_env
         assert api_container["startupProbe"]["httpGet"] == {"path": "/api/v1/health", "port": 8000}
         assert api_container["startupProbe"]["failureThreshold"] == 36
@@ -1054,7 +1111,8 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert worker_env["OMP_NUM_THREADS"] == "1"
         assert worker_env["YOLO_OFFLINE"] == "true"
         assert worker_env["YOLO_CONFIG_DIR"] == "/tmp/Ultralytics"
-        assert "POSTGRES_SSL_MODE" not in worker_env
+        assert worker_env["POSTGRES_SSL_MODE"] == "verify-ca"
+        assert worker_env["POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/main/ca.crt"
         assert "FORWARDED_ALLOW_IPS" not in worker_env
 
         # Services ClusterIP
@@ -1124,6 +1182,20 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert ppi_pod["securityContext"]["runAsUser"] == 10001
         assert ppi_pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
         assert ppi_pod["containers"][0]["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+        ppi_annotations = ppi_job["template"]["metadata"]["annotations"]
+        assert len(ppi_annotations[PG_MAIN_CA_CHECKSUM_ANNOTATION]) == 64
+        assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in ppi_annotations
+        ppi_pg_vols = [v for v in ppi_pod["volumes"] if v["name"] == "pg-main-ca"]
+        assert len(ppi_pg_vols) == 1
+        assert ppi_pg_vols[0]["secret"]["secretName"] == "docia-pg-main-ca-secret"
+        assert ppi_pg_vols[0]["secret"]["defaultMode"] == 0o444
+        assert all(v["name"] != "pg-analytics-ca" for v in ppi_pod["volumes"])
+        assert any(
+            m["name"] == "pg-main-ca"
+            and m["mountPath"] == "/etc/ssl/postgres/main"
+            and m["readOnly"] is True
+            for m in ppi_pod["containers"][0]["volumeMounts"]
+        )
         ppi_env = _env_list_to_dict(ppi_pod["containers"][0]["env"])
         assert set(ppi_env.keys()) == {
             "APP_ENV",
@@ -1131,8 +1203,12 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "EVENT_STORE_PPI_BATCH_SIZE",
             "LOKI_URL",
             "LOKI_LOGGING_ENABLED",
+            "POSTGRES_SSL_MODE",
+            "POSTGRES_SSL_ROOT_CERT",
         }
         assert ppi_env["EVENT_STORE_PPI_RETENTION_DAYS"] == "7"
+        assert ppi_env["POSTGRES_SSL_MODE"] == "verify-ca"
+        assert ppi_env["POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/main/ca.crt"
 
         ana_cj = cronjobs["replicate-analytics"]
         assert ana_cj["spec"]["schedule"] == "0 5 * * *"
@@ -1149,6 +1225,29 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-replicate-analytics:v1.1.1"
         )
         assert ana_pod["containers"][0]["image"] == expected_ana_img
+        ana_annotations = ana_job["template"]["metadata"]["annotations"]
+        assert len(ana_annotations[PG_MAIN_CA_CHECKSUM_ANNOTATION]) == 64
+        assert len(ana_annotations[PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]) == 64
+        ana_vols_by_name = {v["name"]: v for v in ana_pod["volumes"]}
+        assert ana_vols_by_name["pg-main-ca"]["secret"]["secretName"] == "docia-pg-main-ca-secret"
+        assert ana_vols_by_name["pg-main-ca"]["secret"]["defaultMode"] == 0o444
+        assert (
+            ana_vols_by_name["pg-analytics-ca"]["secret"]["secretName"]
+            == "docia-pg-analytics-ca-secret"
+        )
+        assert ana_vols_by_name["pg-analytics-ca"]["secret"]["defaultMode"] == 0o444
+        assert any(
+            m["name"] == "pg-main-ca"
+            and m["mountPath"] == "/etc/ssl/postgres/main"
+            and m["readOnly"] is True
+            for m in ana_pod["containers"][0]["volumeMounts"]
+        )
+        assert any(
+            m["name"] == "pg-analytics-ca"
+            and m["mountPath"] == "/etc/ssl/postgres/analytics"
+            and m["readOnly"] is True
+            for m in ana_pod["containers"][0]["volumeMounts"]
+        )
         ana_env = _env_list_to_dict(ana_pod["containers"][0]["env"])
         assert set(ana_env.keys()) == {
             "APP_ENV",
@@ -1156,8 +1255,16 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
             "ANALYTICS_EVENT_BATCH_SIZE",
             "LOKI_URL",
             "LOKI_LOGGING_ENABLED",
+            "POSTGRES_SSL_MODE",
+            "POSTGRES_SSL_ROOT_CERT",
+            "ANALYTICS_POSTGRES_SSL_MODE",
+            "ANALYTICS_POSTGRES_SSL_ROOT_CERT",
         }
         assert ana_env["ANALYTICS_POSTGRES_SCHEMA"] == "data_staging"
+        assert ana_env["POSTGRES_SSL_MODE"] == "verify-ca"
+        assert ana_env["POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/main/ca.crt"
+        assert ana_env["ANALYTICS_POSTGRES_SSL_MODE"] == "verify-ca"
+        assert ana_env["ANALYTICS_POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/analytics/ca.crt"
 
         # 6. NetworkPolicies : Default-Deny + CoreDNS + ACME HTTP-01 + 4 rôles (ZERO dbt)
         netpols = {
@@ -1379,6 +1486,86 @@ def test_secret_rotation_updates_pod_template_checksum() -> None:
     assert checksums[0] != checksums[1]
 
 
+def test_pg_ca_rotation_updates_expected_workload_checksums() -> None:
+    """La rotation des CA PG Main et PG Analytics met à jour uniquement les checksums attendus."""
+    main_v1 = "-----BEGIN CERTIFICATE-----\nMOCKPGMAINCAV1\n-----END CERTIFICATE-----"
+    main_v2 = "-----BEGIN CERTIFICATE-----\nMOCKPGMAINCAV2\n-----END CERTIFICATE-----"
+    analytics_v1 = "-----BEGIN CERTIFICATE-----\nMOCKPGANALYTICSCAV1\n-----END CERTIFICATE-----"
+    analytics_v2 = "-----BEGIN CERTIFICATE-----\nMOCKPGANALYTICSCAV2\n-----END CERTIFICATE-----"
+
+    def _collect_annotations(
+        pg_main_ca_cert: str, pg_analytics_ca_cert: str
+    ) -> dict[str, dict[str, str]]:
+        mocks = DocumentIAMocks()
+        ctx = _apps_context("staging")
+        cfg = _valid_apps_config("staging")
+        captured: dict[str, dict[str, str]] = {}
+
+        async def _run() -> None:
+            resources = _build_default_stack(
+                ctx,
+                cfg,
+                data_sec=_mock_data_secrets("staging", pg_ca_certificate=pg_main_ca_cert),
+                pg_ana_sec=_mock_pg_analytics_secrets(pg_ca_certificate=pg_analytics_ca_cert),
+            )
+            await _await_apps_resources(resources)
+            for dep in mocks.resources_by_type("kubernetes:apps/v1:Deployment"):
+                name = dep.inputs["metadata"]["name"]
+                captured[name] = dict(dep.inputs["spec"]["template"]["metadata"]["annotations"])
+            for cj in mocks.resources_by_type("kubernetes:batch/v1:CronJob"):
+                name = cj.inputs["metadata"]["name"]
+                captured[name] = dict(
+                    cj.inputs["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]
+                )
+
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+        return captured
+
+    baseline = _collect_annotations(main_v1, analytics_v1)
+    rotated_main = _collect_annotations(main_v2, analytics_v1)
+    rotated_analytics = _collect_annotations(main_v1, analytics_v2)
+
+    all_workloads = (
+        "document-ia-api",
+        "document-ia-worker",
+        "remove-ppi",
+        "replicate-analytics",
+    )
+    main_only_workloads = (
+        "document-ia-api",
+        "document-ia-worker",
+        "remove-ppi",
+    )
+
+    # Rotation PG Main CA : impacte PG_MAIN_CA_CHECKSUM_ANNOTATION sur les 4 workloads,
+    # sans modifier PG_ANALYTICS_CA_CHECKSUM_ANNOTATION sur replicate-analytics.
+    for workload in all_workloads:
+        assert (
+            rotated_main[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+            != baseline[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+        )
+    assert (
+        rotated_main["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+        == baseline["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+    )
+    for workload in main_only_workloads:
+        assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in rotated_main[workload]
+
+    # Rotation PG Analytics CA : impacte uniquement PG_ANALYTICS_CA_CHECKSUM_ANNOTATION sur
+    # replicate-analytics, sans modifier PG_MAIN_CA_CHECKSUM_ANNOTATION sur aucun workload.
+    assert (
+        rotated_analytics["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+        != baseline["replicate-analytics"][PG_ANALYTICS_CA_CHECKSUM_ANNOTATION]
+    )
+    for workload in all_workloads:
+        assert (
+            rotated_analytics[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+            == baseline[workload][PG_MAIN_CA_CHECKSUM_ANNOTATION]
+        )
+    for workload in main_only_workloads:
+        assert PG_ANALYTICS_CA_CHECKSUM_ANNOTATION not in rotated_analytics[workload]
+
+
 # ---------------------------------------------------------------------------
 # 4. Modes `prod`, `ingress_enabled=False` & overrides
 # ---------------------------------------------------------------------------
@@ -1440,7 +1627,7 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
     cfg = _valid_apps_config(
         "sandbox",
         ingress_enabled=False,
-        pg_ssl_mode="require",
+        pg_ssl_mode="verify-full",
         base_domain="document-ia.numerique.gouv.fr",
     )
 
@@ -1464,7 +1651,7 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
             if r.inputs["metadata"]["name"] == "document-ia-api"
         )
         api_env = _env_list_to_dict(api_dep["spec"]["template"]["spec"]["containers"][0]["env"])
-        assert api_env["POSTGRES_SSL_MODE"] == "require"
+        assert api_env["POSTGRES_SSL_MODE"] == "verify-full"
         assert api_env["BASE_URL"] == "https://api.sandbox.document-ia.numerique.gouv.fr"
 
         ana_cj = next(
@@ -1475,8 +1662,8 @@ def test_build_apps_stack_ingress_disabled_and_pg_ssl_mode_override() -> None:
         ana_env = _env_list_to_dict(
             ana_cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
         )
-        assert ana_env["POSTGRES_SSL_MODE"] == "require"
-        assert ana_env["ANALYTICS_POSTGRES_SSL_MODE"] == "require"
+        assert ana_env["POSTGRES_SSL_MODE"] == "verify-full"
+        assert ana_env["ANALYTICS_POSTGRES_SSL_MODE"] == "verify-full"
 
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="sandbox")
 
@@ -1707,11 +1894,19 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     }
     assert cfg.app_env == env
     expected_image_versions = {
-        "staging": "staging-a3d999f",
+        "staging": "staging-372ed6e",
         "sandbox": "sandbox-739120f",
         "prod": "v1.1.1",
     }
     assert cfg.app_image_version == expected_image_versions[env]
+    if env == "staging":
+        assert cfg.api_image is not None and "@sha256:" in cfg.api_image
+        assert cfg.worker_image is not None and "@sha256:" in cfg.worker_image
+        assert cfg.remove_ppi_image is not None and "@sha256:" in cfg.remove_ppi_image
+        assert (
+            cfg.replicate_analytics_image is not None
+            and "@sha256:" in cfg.replicate_analytics_image
+        )
     assert cfg.base_url == expected_base_urls[env]
     assert cfg.api_key_allow_v1 is False
     assert cfg.qrdet_model_size == "s"
@@ -1719,7 +1914,7 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     assert cfg.worker_shutdown_timeout_s == 170.0
     assert cfg.event_consumer_group == "document-ia-worker-workflow"
     assert cfg.web_concurrency == 1
-    assert cfg.pg_ssl_mode is None
+    assert cfg.pg_ssl_mode == "verify-ca"
     if ctx.is_prod:
         assert cfg.api_replicas == 1
         assert cfg.keda_min_replicas == 2
@@ -1742,3 +1937,71 @@ def test_apps_stack_output_helper_resolves_contract() -> None:
         assert resolved == expected
 
     run_with_pulumi_mocks(mocks, _check, project="smoke", stack="staging")
+
+
+def test_load_apps_config_empty_pg_ssl_mode_rejected_fail_closed() -> None:
+    """Une chaîne vide explicite pour `pg_ssl_mode` n'est pas remplacée par défaut et échoue."""
+    cfg = load_apps_config(
+        cast(pulumi.Config, _FakeConfig({"pg_ssl_mode": "   "}, _default_fake_secrets("staging"))),
+        env="staging",
+        is_prod=False,
+    )
+    assert cfg.pg_ssl_mode == ""
+    with pytest.raises(ValueError, match="pg_ssl_mode invalide"):
+        validate_apps_config(_apps_context("staging"), cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "not-a-pem-APPS_PG_MAIN_LEAK_MARKER",
+        "-----BEGIN CERTIFICATE-----\n   \n-----END CERTIFICATE-----",
+    ],
+)
+def test_build_apps_stack_rejects_invalid_pg_main_ca_cert_without_leaking(bad_cert: str) -> None:
+    """`build_apps_stack` rejette fail-closed un `pg_ca_certificate` invalide sans fuite."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config("staging")
+
+    def _run() -> None:
+        _build_default_stack(
+            ctx,
+            cfg,
+            data_sec=_mock_data_secrets("staging", pg_ca_certificate=bad_cert),
+        )
+
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour pg_main_ca_cert") as exc:
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+    assert "APPS_PG_MAIN_LEAK_MARKER" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        "",
+        "not-a-pem-APPS_PG_ANA_LEAK_MARKER",
+        "-----BEGIN CERTIFICATE-----\n   \n-----END CERTIFICATE-----",
+    ],
+)
+def test_build_apps_stack_rejects_invalid_pg_analytics_ca_cert_without_leaking(
+    bad_cert: str,
+) -> None:
+    """`build_apps_stack` rejette fail-closed une CA PG Analytics invalide sans fuite."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config("staging")
+
+    def _run() -> None:
+        _build_default_stack(
+            ctx,
+            cfg,
+            pg_ana_sec=_mock_pg_analytics_secrets(pg_ca_certificate=bad_cert),
+        )
+
+    with pytest.raises(
+        ValueError, match="Certificat CA PEM invalide pour pg_analytics_ca_cert"
+    ) as exc:
+        run_with_pulumi_mocks(mocks, _run, project="apps", stack="staging")
+    assert "APPS_PG_ANA_LEAK_MARKER" not in str(exc.value)

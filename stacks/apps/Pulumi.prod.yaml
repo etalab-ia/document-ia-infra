@@ -9,6 +9,7 @@ config:
   apps:base_url: "https://api.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
   apps:event_consumer_group: "document-ia-worker-workflow"
+  apps:pg_ssl_mode: "verify-ca"
   # Conserve a 1 tant que AUTO_MIGRATE=true sans pg_advisory_lock (§4.6) avant passage multi-replica.
   apps:api_replicas: "1"
   apps:web_concurrency: "1"

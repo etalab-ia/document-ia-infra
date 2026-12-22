@@ -93,10 +93,10 @@ pulumi -C stacks/evals config set --stack shared --secret evals:registry_pull_pa
 | `evals:document_ia_base_url` | No | `"https://scw.staging.api.document-ia.beta.gouv.fr/"` | Strict public `https://` URL (no embedded credentials, no private/local IPs) |
 | `evals:enable_evals` | No | `false` | Strict boolean (`false` disables S3 & Label Studio per `document-ia#311`) |
 | `evals:ingress_enabled` | No | `true` | Strict boolean |
-| `evals:image_version` | No | `"staging-e822514"` | Explicit OCI tag (`:latest` strictly forbidden) |
+| `evals:image_version` | No | `"staging-372ed6e"` | Explicit OCI tag (`:latest` strictly forbidden) |
 | `evals:image_digest` | No | *(pinned in `Pulumi.shared.yaml`)* | Optional immutable SHA-256 digest (`^sha256:[0-9a-f]{64}$`); all-zeros placeholder rejected |
 | `evals:image` | No | *(unset)* | Optional full OCI override (pinned tag `!= :latest` or `@sha256:<64 hex>`) |
-| `evals:pg_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden, `verify-ca`/`verify-full` rejected until RDB CA export) |
+| `evals:pg_ssl_mode` | No | `"require"` | Must be `"require"` (TLS mandatory; `disable`/`allow`/`prefer` forbidden; although `DataStackSecrets.pg_ca_certificate` is now exported, `verify-ca`/`verify-full` remain rejected fail-closed until the RDB CA is mounted in the `stacks/evals` pod via `PGSSLROOTCERT` / `POSTGRES_SSL_ROOT_CERT`) |
 | `evals:proconnect_metadata_url` | No | `"https://auth.agentconnect.gouv.fr/api/v2/.well-known/openid-configuration"` | Strict public `https://` URL |
 | `evals:proconnect_scopes` | No | `"openid email profile"` | Non-empty whitespace-delimited OIDC scopes (`openid` mandatory) |
 | `evals:registry_pull_username` | No | `"nologin"` | Non-empty, no whitespace, no `:` |
@@ -186,7 +186,7 @@ class EvalsStackOutput(TypedDict):
     data_env: str            # must equal cluster_boundary
     namespace: str           # "docia-evals"
     console_url: str | None  # "https://scw.console.document-ia.beta.gouv.fr" (or None if ingress_enabled=False)
-    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:staging-e822514@sha256:4638944..."
+    image: str               # e.g. "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-evals:staging-372ed6e@sha256:6a3578a..."
     db_name: str             # "document_ia_evals"
     db_user: str             # "docia_<data_env>_evals"
     enable_evals: bool       # False

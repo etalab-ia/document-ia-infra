@@ -12,7 +12,12 @@ import pulumi
 import pulumi_postgresql as postgresql
 import pulumi_random as random
 
-from infra_lib import InfraContext, export_stack_data, export_stack_secrets
+from infra_lib import (
+    InfraContext,
+    export_stack_data,
+    export_stack_secrets,
+    validate_pem_certificate,
+)
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -199,6 +204,11 @@ def _resolve_tunnel_port() -> int:
     return port
 
 
+def _validate_pg_ca_cert(raw_cert: object) -> str:
+    """Valide que le certificat CA PostgreSQL analytics est un bloc PEM complet non vide."""
+    return validate_pem_certificate(raw_cert, "PostgreSQL analytics (AnalyticsStackSecrets)")
+
+
 def _validate_base_boundaries(
     base_output: Mapping[str, object],
     expected_envs: tuple[str, ...],
@@ -253,6 +263,9 @@ def build_postgres_analytics_stack(
             "AnalyticsStackSecrets",
             redact_value=True,
         )
+    )
+    pg_ca_certificate = pulumi.Output.secret(
+        analytics_secrets.apply(lambda sec: _validate_pg_ca_cert(sec.get("pg_ca_certificate")))
     )
 
     direct_connect = os.environ.get("ANALYTICS_DIRECT_CONNECT") == "1"
@@ -706,6 +719,7 @@ def build_postgres_analytics_stack(
         "metabase_db_password": metabase_password.result,
         "dbt_db_password": dbt_password.result,
         "env_db_passwords": env_db_passwords,
+        "pg_ca_certificate": pg_ca_certificate,
     }
     if frozenset(stack_secrets) != _EXPECTED_SECRET_KEYS:
         raise RuntimeError(

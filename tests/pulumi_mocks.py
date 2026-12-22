@@ -27,6 +27,11 @@ DEFAULT_MOCK_REDIS_CA_CERT = (
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0mockdocumentiaredis\n"
     "-----END CERTIFICATE-----"
 )
+DEFAULT_MOCK_PG_CA_CERT = (
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0mockdocumentiapgrdb\n"
+    "-----END CERTIFICATE-----"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,6 +446,7 @@ class DocumentIAMocks(pulumi.runtime.Mocks):
             private_net.setdefault("name", f"pn-{args.name}")
             private_net.setdefault("zone", f"{region}-1")
             state["privateNetwork"] = private_net
+            state.setdefault("certificate", DEFAULT_MOCK_PG_CA_CERT)
         elif args.typ == "scaleway:databases/database:Database":
             region = str(state.get("region", "fr-par"))
             db_name = str(state.get("name", args.name))

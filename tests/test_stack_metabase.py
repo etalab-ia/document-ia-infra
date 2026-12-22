@@ -84,6 +84,7 @@ from metabase.workloads import (
 )
 from postgres_analytics import PostgresAnalyticsStackOutput, PostgresAnalyticsStackSecrets
 from pulumi_mocks import (
+    DEFAULT_MOCK_PG_CA_CERT,
     DocumentIAMocks,
     get_exported_outputs,
     resolve_output,
@@ -167,6 +168,7 @@ def _mock_pg_analytics_secrets(**overrides: Any) -> PostgresAnalyticsStackSecret
             "sandbox": "mock-analytics-sandbox",
             "prod": "mock-analytics-prod",
         },
+        "pg_ca_certificate": DEFAULT_MOCK_PG_CA_CERT,
     }
     base.update(overrides)
     return cast(PostgresAnalyticsStackSecrets, base)

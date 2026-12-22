@@ -72,6 +72,7 @@ def test_public_exports() -> None:
         "get_stack_secrets",
         "load_cidr_list_config",
         "validate_kapsule_apiserver_url",
+        "validate_pem_certificate",
         "validate_public_ipv4_cidrs",
     }
     assert STACK_DATA_KEY == "stack_data"
@@ -809,3 +810,41 @@ def test_extract_and_validate_kapsule_apiserver_url_rejects_invalid(bad_url: obj
         infra_lib.extract_kapsule_apiserver_hostname(bad_url)
     with pytest.raises(ValueError, match="apiserver_url"):
         infra_lib.validate_kapsule_apiserver_url(bad_url)
+
+
+def test_validate_pem_certificate_accepts_valid_pem_and_strips_whitespace() -> None:
+    """`validate_pem_certificate` accepte un bloc PEM complet et supprime les espaces externes."""
+    pem = "-----BEGIN CERTIFICATE-----\nMOCKCERTBODY123\n-----END CERTIFICATE-----"
+    assert infra_lib.validate_pem_certificate(f"  \n{pem}\n  ") == pem
+    assert infra_lib.validate_pem_certificate(pem, "pg_main_ca_cert") == pem
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [
+        None,
+        12345,
+        b"-----BEGIN CERTIFICATE-----\nRAWBYTES_LEAK_MARKER\n-----END CERTIFICATE-----",
+        "",
+        "   ",
+        "not-a-pem-INFRA_LIB_LEAK_MARKER",
+        "-----BEGIN CERTIFICATE-----\nINFRA_LIB_LEAK_MARKER_TRUNCATED",
+        "-----END CERTIFICATE-----\nINFRA_LIB_LEAK_MARKER\n-----BEGIN CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n   \n\t  \n-----END CERTIFICATE-----",
+    ],
+)
+def test_validate_pem_certificate_rejects_invalid_without_leaking(bad_cert: object) -> None:
+    """`validate_pem_certificate` rejette fail-closed sans exposer la valeur brute."""
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour pg_ca_cert") as exc_info:
+        infra_lib.validate_pem_certificate(bad_cert, "pg_ca_cert")
+    msg = str(exc_info.value)
+    assert "valeur masquée" in msg
+    assert "INFRA_LIB_LEAK_MARKER" not in msg
+    assert "RAWBYTES_LEAK_MARKER" not in msg
+
+
+def test_validate_pem_certificate_uses_default_label() -> None:
+    """Le label par défaut de `validate_pem_certificate` est `redis_ca_cert`."""
+    with pytest.raises(ValueError, match="Certificat CA PEM invalide pour redis_ca_cert"):
+        infra_lib.validate_pem_certificate("")
