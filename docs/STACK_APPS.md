@@ -238,6 +238,7 @@ flowchart LR
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
 | `apps:app_image_version` | `staging-372ed6e` *(pinned `@sha256:...` digests)* | `sandbox-739120f` | `v1.1.1` |
+| `apps:*_image_digest` (4 workloads) | Optional *(used if set)* | Optional *(used if set)* | **Mandatory** (`^sha256:[0-9a-f]{64}$`, `*_image` overrides forbidden — `SEC-10`) |
 | `apps:pg_ssl_mode` | `verify-ca` | `verify-ca` | `verify-ca` |
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
@@ -288,13 +289,28 @@ class AppsStackOutput(TypedDict):
    make up stack=apps env=<env>
    ```
 
-### 7.2 Upgrading Application Images (Single Version Bump)
-Because all 4 core images share `apps:app_image_version`, upgrading an environment is a single configuration update:
+### 7.2 Upgrading Application Images & Immutable Digest Pinning (`SEC-10`)
+All 4 core workloads (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`) share `apps:app_image_version` and support immutable `@sha256:...` digest pinning via:
+- `apps:api_image_digest`
+- `apps:worker_image_digest`
+- `apps:remove_ppi_image_digest`
+- `apps:replicate_analytics_image_digest`
+
+**Security policy (fail-closed, `SEC-10`)**:
+- **`prod` (`ctx.is_prod=True`)**: All 4 `*_image_digest` keys are **mandatory** (`^sha256:[0-9a-f]{64}$`, all-zero placeholder `sha256:000...` rejected). Every workload image resolves to `<registry>/<image>:<app_image_version>@sha256:<64hex>`. Explicit `*_image` overrides (`apps:api_image`, etc.) are **forbidden** in `prod` to guarantee a single auditable source of truth in `registry-documentia-shared`.
+- **`staging` / `sandbox` (`ctx.is_prod=False`)**: `*_image_digest` keys remain optional (validated and appended as `@sha256:...` whenever provided). Explicit `*_image` overrides remain permitted for targeted rollouts (with an explicit tag `!= latest` or `@sha256:...`, non-placeholder). Tag `:latest` is always rejected at plan-time.
+
+**Resolving digests for a release tag** (read-only helper using `skopeo inspect --override-os linux --override-arch amd64` with an ephemeral `chmod 600` authfile inside `nix develop`):
+```bash
+# Print ready-to-paste YAML block and `pulumi config set` commands for the 4 workloads
+make resolve-app-digests version=v1.1.1
+```
+
+In `staging` / `sandbox`, upgrading without digest pinning remains a single version bump:
 ```bash
 pulumi -C stacks/apps config set --stack staging apps:app_image_version "v1.1.1"
 make up stack=apps env=staging
 ```
-For targeted rollouts or immutable digest pinning on a single workload, set an explicit override (`apps:api_image`, `apps:worker_image`, `apps:remove_ppi_image`, `apps:replicate_analytics_image`) with a full OCI reference (`rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api@sha256:...`). Tag `:latest` is rejected at plan-time.
 
 ### 7.3 Zero-Downtime Secret Rotation
 Updating any secret via `pulumi -C stacks/apps config set --stack <env> --secret apps:<key>` automatically updates the SHA-256 annotation `docia.beta.gouv.fr/secret-checksum` (or `docia.beta.gouv.fr/redis-ca-checksum` when the Redis CA rotates) on the affected `PodTemplateSpec`s during `make up stack=apps env=<env>`, triggering a clean Kubernetes rolling update without exposing secret values in annotations.

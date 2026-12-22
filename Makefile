@@ -4,7 +4,7 @@ version ?=
 app ?=
 limit ?= 20
 
-.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase mirror-oauth2-proxy registry-tags lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase mirror-oauth2-proxy resolve-app-digests registry-tags lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -192,6 +192,10 @@ mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry priv
 mirror-oauth2-proxy: ## Miroire l'image oauth2-proxy (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
 	@if [ -z "$(version)" ]; then echo "Usage: make mirror-oauth2-proxy version=v7.15.5" >&2; exit 1; fi
 	@bash scripts/mirror_oauth2_proxy.sh "$(version)"
+
+resolve-app-digests: ## Résout en lecture seule les 4 digests OCI (linux/amd64) de stacks/apps (version=vX.Y.Z)
+	@if [ -z "$(version)" ]; then echo "Usage: make resolve-app-digests version=v1.1.1" >&2; exit 1; fi
+	@bash scripts/resolve_app_digests.sh "$(version)"
 
 registry-tags: ## Liste les tags et digests d'un sous-projet dans le registry (app=api|worker|eval|dbt|remove-ppi|replicate-analytics [limit=20])
 	@if [ -z "$(app)" ]; then echo "Usage: make registry-tags app=<api|worker|eval|dbt|remove-ppi|replicate-analytics> [limit=20]" >&2; exit 1; fi

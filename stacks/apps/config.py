@@ -82,6 +82,7 @@ _BOUNDARY_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _ENV_SLUG_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,19}[a-z0-9])?$")
 _OCI_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _OCI_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PLACEHOLDER_IMAGE_DIGEST = "sha256:" + "0" * 64
 _OCI_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?(?:/[a-z0-9._-]+)*$")
 _CONSUMER_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -115,6 +116,10 @@ class AppsStackConfig:
     worker_image: str | None = None
     remove_ppi_image: str | None = None
     replicate_analytics_image: str | None = None
+    api_image_digest: str | None = None
+    worker_image_digest: str | None = None
+    remove_ppi_image_digest: str | None = None
+    replicate_analytics_image_digest: str | None = None
 
     # DNS, URL publique API & Ingress
     base_domain: str = DEFAULT_BASE_DOMAIN
@@ -324,6 +329,12 @@ def load_apps_config(
         worker_image=_get_optional_stripped(config, "worker_image"),
         remove_ppi_image=_get_optional_stripped(config, "remove_ppi_image"),
         replicate_analytics_image=_get_optional_stripped(config, "replicate_analytics_image"),
+        api_image_digest=_get_optional_stripped(config, "api_image_digest"),
+        worker_image_digest=_get_optional_stripped(config, "worker_image_digest"),
+        remove_ppi_image_digest=_get_optional_stripped(config, "remove_ppi_image_digest"),
+        replicate_analytics_image_digest=_get_optional_stripped(
+            config, "replicate_analytics_image_digest"
+        ),
         base_domain=base_domain,
         api_hostname=_get_optional_stripped(config, "api_hostname"),
         base_url=_get_optional_stripped(config, "base_url"),
@@ -555,6 +566,24 @@ def _validate_app_image_version(version: str) -> str:
     return cleaned
 
 
+def _validate_image_digest(digest: str, field_name: str) -> str:
+    """Valide un digest OCI immuable `sha256:<64 hex>` (rejette le placeholder tout-zéro)."""
+    if not isinstance(digest, str) or not digest.strip():
+        raise ValueError(f"{field_name} invalide : digest OCI au format 'sha256:<64 hex>' requis.")
+    cleaned = digest.strip()
+    if not _OCI_DIGEST_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"{field_name} invalide : digest OCI attendu au format 'sha256:<64 hex>' "
+            f"(reçu : {digest!r})."
+        )
+    if cleaned == _PLACEHOLDER_IMAGE_DIGEST:
+        raise ValueError(
+            f"{field_name} invalide : le digest placeholder tout-zéro est interdit "
+            "(résolvez les digests réels via `make resolve-app-digests version=<tag>`)."
+        )
+    return cleaned
+
+
 def _validate_image_override(image: str, field_name: str) -> str:
     """Valide une référence d'image OCI complète (tag pinné != latest ou @sha256:...)."""
     if not isinstance(image, str) or not image.strip():
@@ -569,6 +598,10 @@ def _validate_image_override(image: str, field_name: str) -> str:
             raise ValueError(
                 f"{field_name} invalide : digest OCI attendu au format '@sha256:<64 hex>' "
                 f"(reçu : {image!r})."
+            )
+        if digest_part == _PLACEHOLDER_IMAGE_DIGEST:
+            raise ValueError(
+                f"{field_name} invalide : le digest placeholder tout-zéro est interdit ({image!r})."
             )
         last_slash = repo_and_opt_tag.rfind("/")
         tail = repo_and_opt_tag[last_slash + 1 :]
@@ -619,14 +652,36 @@ def resolve_workload_image(
     image_name: str,
     app_image_version: str,
     override: str | None,
+    image_digest: str | None = None,
+    *,
+    require_digest: bool = False,
 ) -> str:
-    """Résout la référence OCI finale pour un workload (override ou registry Scaleway + version)."""
+    """Résout la référence OCI finale pour un workload (override ou registry + version + digest)."""
     if override is not None:
+        if require_digest:
+            raise ValueError(
+                f"Override d'image interdit pour {image_name!r} lorsque require_digest=True "
+                "(en production, utilisez app_image_version et *_image_digest)."
+            )
         return _validate_image_override(override, image_name)
     clean_registry = registry_endpoint.strip().rstrip("/")
-    if not clean_registry or any(ch.isspace() for ch in clean_registry):
+    if (
+        not clean_registry
+        or any(ch.isspace() for ch in clean_registry)
+        or "://" in clean_registry
+        or "@" in clean_registry
+        or not _OCI_REPO_RE.fullmatch(clean_registry)
+    ):
         raise ValueError(f"BaseStackOutput.registry_endpoint invalide : {registry_endpoint!r}.")
     clean_version = _validate_app_image_version(app_image_version)
+    if image_digest is not None:
+        clean_digest = _validate_image_digest(image_digest, f"{image_name}_digest")
+        return f"{clean_registry}/{image_name}:{clean_version}@{clean_digest}"
+    if require_digest:
+        raise ValueError(
+            f"Digest OCI '@sha256:...' obligatoire pour {image_name!r} lorsque require_digest=True "
+            "(résolvez les digests via `make resolve-app-digests version=<tag>`)."
+        )
     return f"{clean_registry}/{image_name}:{clean_version}"
 
 
@@ -677,16 +732,39 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
         if not isinstance(bool_val, bool):
             raise ValueError(f"{bool_field} doit être un booléen (reçu : {bool_val!r}).")
 
-    # Images OCI & credentials pull
+    # Images OCI & credentials pull (SEC-10 : digests immuables obligatoires en prod)
     _validate_app_image_version(cfg.app_image_version)
-    for img_field, img_val in (
-        ("api_image", cfg.api_image),
-        ("worker_image", cfg.worker_image),
-        ("remove_ppi_image", cfg.remove_ppi_image),
-        ("replicate_analytics_image", cfg.replicate_analytics_image),
+    for img_field, img_val, digest_field, digest_val in (
+        ("api_image", cfg.api_image, "api_image_digest", cfg.api_image_digest),
+        ("worker_image", cfg.worker_image, "worker_image_digest", cfg.worker_image_digest),
+        (
+            "remove_ppi_image",
+            cfg.remove_ppi_image,
+            "remove_ppi_image_digest",
+            cfg.remove_ppi_image_digest,
+        ),
+        (
+            "replicate_analytics_image",
+            cfg.replicate_analytics_image,
+            "replicate_analytics_image_digest",
+            cfg.replicate_analytics_image_digest,
+        ),
     ):
         if img_val is not None:
+            if ctx.is_prod:
+                raise ValueError(
+                    f"{img_field} invalide : les overrides '*_image' sont interdits en production "
+                    f"(utilisez 'app_image_version' avec '{digest_field}')."
+                )
             _validate_image_override(img_val, img_field)
+        if digest_val is not None:
+            _validate_image_digest(digest_val, digest_field)
+        if ctx.is_prod and digest_val is None:
+            raise ValueError(
+                f"{digest_field} manquant : un digest OCI immuable 'sha256:<64 hex>' est "
+                "obligatoire en production (SEC-10). Résolvez les 4 digests avec "
+                "`make resolve-app-digests version=<tag>` (ou `scripts/resolve_app_digests.sh`)."
+            )
 
     if (
         not isinstance(cfg.registry_pull_username, str)

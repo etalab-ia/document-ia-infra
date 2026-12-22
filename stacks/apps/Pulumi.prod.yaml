@@ -5,6 +5,16 @@ config:
   apps:cluster_env: "prod"
   apps:postgres_analytics_env: "shared"
   apps:app_image_version: "v1.1.1"
+  # ---------------------------------------------------------------------------
+  # Digests OCI immuables obligatoires avant tout `preview`/`up` en `prod` (SEC-10)
+  # (les overrides `apps:*_image` sont interdits en production ; voir docs/STACK_APPS.md) :
+  #   make resolve-app-digests version=v1.1.1
+  # Puis renseigner les 4 cles retournees :
+  #   apps:api_image_digest: "sha256:<64 hex>"
+  #   apps:worker_image_digest: "sha256:<64 hex>"
+  #   apps:remove_ppi_image_digest: "sha256:<64 hex>"
+  #   apps:replicate_analytics_image_digest: "sha256:<64 hex>"
+  # ---------------------------------------------------------------------------
   apps:base_domain: "document-ia.beta.gouv.fr"
   apps:base_url: "https://api.document-ia.beta.gouv.fr"
   apps:ingress_enabled: "true"
