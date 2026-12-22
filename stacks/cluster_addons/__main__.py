@@ -11,7 +11,7 @@ from typing import Any, TypedDict, TypeIs
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext, export_stack_data
+from infra_lib import PSA_RESTRICTED_LABELS, InfraContext, export_stack_data
 from infra_lib.cockpit_api import validate_cockpit_endpoint_url
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -30,6 +30,14 @@ from cluster_addons.arc import (  # noqa: E402
     create_arc_resources,
     load_arc_config,
     validate_arc_config,
+)
+from cluster_addons.network_policies import (  # noqa: E402
+    ClusterAddonsNetworkPoliciesBundle,
+    SystemNamespaceNetPolBundle,
+    create_cert_manager_network_policies,
+    create_keda_network_policies,
+    create_monitoring_network_policies,
+    create_traefik_network_policies,
 )
 from cluster_addons.outputs import ClusterAddonsStackOutput  # noqa: E402
 from network import (  # noqa: E402
@@ -124,6 +132,7 @@ class ClusterAddonsStackResources(TypedDict):
     monitoring_namespace: k8s.core.v1.Namespace | None
     cockpit_metrics_secret: k8s.core.v1.Secret | None
     k8s_monitoring_release: k8s.helm.v3.Release | None
+    network_policies: ClusterAddonsNetworkPoliciesBundle
     arc: ArcResourcesBundle | None
     stack_data: dict[str, Any]
 
@@ -685,8 +694,11 @@ def build_cluster_addons_stack(
     namespace_outputs: dict[str, pulumi.Output[str]] = {}
     for target_env in normalized_target_envs:
         ns_name = f"docia-{target_env}"
-        ns_labels = dict(ctx.k8s_labels("namespace"))
-        ns_labels["docia.beta.gouv.fr/env"] = target_env
+        ns_labels = {
+            **ctx.k8s_labels("namespace"),
+            **PSA_RESTRICTED_LABELS,
+            "docia.beta.gouv.fr/env": target_env,
+        }
         ns_resource = k8s.core.v1.Namespace(
             ctx.resource_name("ns", target_env),
             metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -797,8 +809,29 @@ def build_cluster_addons_stack(
         opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
 
+    # 6bis. NetworkPolicies & CiliumNetworkPolicies des namespaces système Helm
+    traefik_netpols = create_traefik_network_policies(
+        ctx,
+        target_envs=normalized_target_envs,
+        traefik_release=traefik_release,
+        k8s_provider=k8s_provider,
+    )
+    cert_manager_netpols = create_cert_manager_network_policies(
+        ctx,
+        lb_public_ip=load_balancer_ip,
+        cert_manager_release=cert_manager_release,
+        k8s_provider=k8s_provider,
+    )
+    keda_netpols = create_keda_network_policies(
+        ctx,
+        private_subnet_cidr=private_subnet_cidr,
+        keda_release=keda_release,
+        k8s_provider=k8s_provider,
+    )
+
     # 7. Collecte des métriques Kubernetes (Kapsule -> Scaleway Cockpit Metrics via Alloy)
     monitoring_namespace: k8s.core.v1.Namespace | None = None
+    monitoring_netpols: SystemNamespaceNetPolBundle | None = None
     cockpit_metrics_secret: k8s.core.v1.Secret | None = None
     k8s_monitoring_release: k8s.helm.v3.Release | None = None
     if resolved_network_secrets is not None:
@@ -825,6 +858,12 @@ def build_cluster_addons_stack(
                 labels=ctx.k8s_labels("monitoring"),
             ),
             opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
+        )
+
+        monitoring_netpols = create_monitoring_network_policies(
+            ctx,
+            monitoring_namespace=monitoring_namespace,
+            k8s_provider=k8s_provider,
         )
 
         cockpit_metrics_secret = k8s.core.v1.Secret(
@@ -863,10 +902,21 @@ def build_cluster_addons_stack(
             opts=ctx.protect_options(
                 opts=pulumi.ResourceOptions(
                     provider=k8s_provider,
-                    depends_on=[monitoring_namespace, cockpit_metrics_secret],
+                    depends_on=[
+                        monitoring_namespace,
+                        cockpit_metrics_secret,
+                        *monitoring_netpols.all_policies(),
+                    ],
                 )
             ),
         )
+
+    network_policies = ClusterAddonsNetworkPoliciesBundle(
+        traefik=traefik_netpols,
+        cert_manager=cert_manager_netpols,
+        keda=keda_netpols,
+        monitoring=monitoring_netpols,
+    )
 
     # 8. Runners GitHub Actions éphémères (ARC scale-to-zero + CNP FQDN :6443)
     arc_resources: ArcResourcesBundle | None = None
@@ -913,6 +963,7 @@ def build_cluster_addons_stack(
         "monitoring_namespace": monitoring_namespace,
         "cockpit_metrics_secret": cockpit_metrics_secret,
         "k8s_monitoring_release": k8s_monitoring_release,
+        "network_policies": network_policies,
         "arc": arc_resources,
         "stack_data": stack_data,
     }

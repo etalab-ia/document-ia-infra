@@ -142,6 +142,7 @@ flowchart LR
 
 - **Schedule**: `30 5 * * *` (`Etc/UTC`, 30 minutes after `replicate-analytics` at `05:00 UTC`), `startingDeadlineSeconds: 3600`, `concurrencyPolicy: Forbid`, `activeDeadlineSeconds: 1800`, `terminationGracePeriodSeconds: 30`, `backoffLimit: 1`, `restartPolicy: Never`, `successfulJobsHistoryLimit: 3`, `failedJobsHistoryLimit: 3`.
 - **Placement & Resources**: `nodeSelector: {"workload": "api-system"}`, `requests: {cpu: "250m", memory: "512Mi"}`, `limits: {cpu: "1000m", memory: "1Gi"}`.
+- **Namespace PodSecurityAdmission (`SEC-09`)**: `docia-dbt` enforces `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` via shared `PSA_RESTRICTED_LABELS` (`lib/infra_lib/k8s.py`).
 - **SecurityContext**: `runAsNonRoot: true`, UID/GID/fsGroup `10001:10001`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, bounded `emptyDir` on `/tmp` (`sizeLimit: 512Mi`).
 - **Startup Completion / Freshness Guard**: Carried cleanly by the `docia-dbt` container image entrypoint (no fragile inline shell script in the Kubernetes manifest), driven by `DBT_FRESHNESS_CHECK_ENABLED` and `DBT_FRESHNESS_MAX_AGE_HOURS`. When source freshness or replication completion is not yet met, the entrypoint logs a structured warning and exits cleanly for automatic J+1 catch-up.
 

@@ -18,6 +18,7 @@ import pytest
 
 import infra_lib
 from infra_lib import (
+    PSA_RESTRICTED_LABELS,
     STACK_DATA_KEY,
     STACK_SECRETS_KEY,
     InfraContext,
@@ -59,6 +60,7 @@ def test_public_exports() -> None:
         "DEFAULT_MIN_PUBLIC_IPV4_PREFIXLEN",
         "DISALLOWED_PUBLIC_IPV4_NETS",
         "KAPSULE_APISERVER_PORT",
+        "PSA_RESTRICTED_LABELS",
         "InfraContext",
         "S3BucketServerSideEncryption",
         "S3BucketSseProvider",
@@ -77,6 +79,18 @@ def test_public_exports() -> None:
     }
     assert STACK_DATA_KEY == "stack_data"
     assert STACK_SECRETS_KEY == "stack_secrets"
+
+
+def test_psa_restricted_labels() -> None:
+    """Vérifie les labels PodSecurityAdmission `restricted` partagés."""
+    from infra_lib.k8s import PSA_RESTRICTED_LABELS as K8S_PSA_LABELS
+
+    assert PSA_RESTRICTED_LABELS == K8S_PSA_LABELS
+    assert PSA_RESTRICTED_LABELS == {
+        "pod-security.kubernetes.io/enforce": "restricted",
+        "pod-security.kubernetes.io/audit": "restricted",
+        "pod-security.kubernetes.io/warn": "restricted",
+    }
 
 
 def test_infra_context_from_pulumi_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

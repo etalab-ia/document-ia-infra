@@ -8,7 +8,7 @@ from typing import Any, TypedDict
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext, export_stack_data
+from infra_lib import PSA_RESTRICTED_LABELS, InfraContext, export_stack_data
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -176,9 +176,7 @@ def build_metabase_stack(
             name=cfg.namespace_name,
             labels={
                 **ctx.k8s_labels("namespace-metabase"),
-                "pod-security.kubernetes.io/enforce": "restricted",
-                "pod-security.kubernetes.io/audit": "restricted",
-                "pod-security.kubernetes.io/warn": "restricted",
+                **PSA_RESTRICTED_LABELS,
             },
         ),
         opts=pulumi.ResourceOptions(provider=k8s_provider),

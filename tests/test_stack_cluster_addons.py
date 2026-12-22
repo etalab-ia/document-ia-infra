@@ -32,7 +32,15 @@ from cluster_addons.arc import (
     load_arc_config,
     validate_arc_config,
 )
+from cluster_addons.network_policies import (
+    ARC_SYSTEMS_CNP_NAME,
+    CERT_MANAGER_CNP_NAME,
+    KEDA_CNP_NAME,
+    MONITORING_CNP_NAME,
+    TRAEFIK_CNP_NAME,
+)
 from infra_lib import (
+    PSA_RESTRICTED_LABELS,
     STACK_DATA_KEY,
     InfraContext,
     extract_kapsule_apiserver_hostname,
@@ -167,6 +175,8 @@ async def _await_cluster_addons_resources(resources: ClusterAddonsStackResources
         await resolve_output(resources["monitoring_namespace"].id)
     if resources["cockpit_metrics_secret"] is not None:
         await resolve_output(resources["cockpit_metrics_secret"].id)
+    for netpol in resources["network_policies"].all_policies():
+        await resolve_output(netpol.id)
     if resources["k8s_monitoring_release"] is not None:
         await resolve_output(resources["k8s_monitoring_release"].id)
     if resources["arc"] is not None:
@@ -175,6 +185,8 @@ async def _await_cluster_addons_resources(resources: ClusterAddonsStackResources
         await resolve_output(arc.runners_namespace.id)
         await resolve_output(arc.github_app_secret.id)
         for netpol in arc.network_policies.all_policies():
+            await resolve_output(netpol.id)
+        for netpol in arc.systems_network_policies.all_policies():
             await resolve_output(netpol.id)
         await resolve_output(arc.controller_release.id)
         await resolve_output(arc.scale_set_release.id)
@@ -520,7 +532,10 @@ def test_build_cluster_addons_stack_staging_nominal() -> None:
         assert len(ns_resources) == 2
         ns_by_name = {ns.inputs["metadata"]["name"]: ns.inputs["metadata"] for ns in ns_resources}
         assert set(ns_by_name) == {"docia-staging", "monitoring"}
-        assert ns_by_name["docia-staging"]["labels"] == ctx.k8s_labels("namespace")
+        assert ns_by_name["docia-staging"]["labels"] == {
+            **ctx.k8s_labels("namespace"),
+            **PSA_RESTRICTED_LABELS,
+        }
         assert ns_by_name["monitoring"]["labels"] == ctx.k8s_labels("monitoring")
 
         # 2. Helm Releases (Traefik, cert-manager, KEDA, k8s-monitoring)
@@ -817,9 +832,12 @@ def test_build_cluster_addons_stack_metrics_enabled_invariants_and_zero_secret_i
         assert recorded_depends_on.get("cockpit-metrics-secret-documentia-staging") == [
             resources["monitoring_namespace"],
         ]
+        monitoring_netpols = resources["network_policies"].monitoring
+        assert monitoring_netpols is not None
         assert recorded_depends_on.get("k8s-monitoring-documentia-staging") == [
             resources["monitoring_namespace"],
             resources["cockpit_metrics_secret"],
+            *monitoring_netpols.all_policies(),
         ]
 
         # Secret K8s Opaque dans `monitoring` avec `bearerToken`
@@ -1181,14 +1199,17 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
         assert arc.scale_set_release._protect is False  # type: ignore[attr-defined]
         for netpol in arc.network_policies.all_policies():
             assert netpol._protect is False  # type: ignore[attr-defined]
+        for netpol in arc.systems_network_policies.all_policies():
+            assert netpol._protect is False  # type: ignore[attr-defined]
 
-        # Dépendances explicites (incluant la 4e policy k8s_apiserver_fqdn)
+        # Dépendances explicites (incluant NetPols arc-systems et arc-runners)
         assert recorded_depends_on.get("arc-github-app-secret-documentia-staging") == [
             arc.runners_namespace,
         ]
         assert recorded_depends_on.get("arc-controller-documentia-staging") == [
             arc.systems_namespace,
             arc.runners_namespace,
+            *arc.systems_network_policies.all_policies(),
         ]
         assert recorded_depends_on.get("arc-scale-set-documentia-staging") == [
             arc.runners_namespace,
@@ -1206,8 +1227,14 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
             for ns in mocks.resources_by_type("kubernetes:core/v1:Namespace")
         }
         assert {"arc-systems", "arc-runners"}.issubset(ns_by_name.keys())
-        assert ns_by_name["arc-systems"]["labels"] == ctx.k8s_labels("arc-systems")
-        assert ns_by_name["arc-runners"]["labels"] == ctx.k8s_labels("arc-runners")
+        assert ns_by_name["arc-systems"]["labels"] == {
+            **ctx.k8s_labels("arc-systems"),
+            **PSA_RESTRICTED_LABELS,
+        }
+        assert ns_by_name["arc-runners"]["labels"] == {
+            **ctx.k8s_labels("arc-runners"),
+            **PSA_RESTRICTED_LABELS,
+        }
 
         # 2. Secret K8s `arc-github-app-secret` chiffré via Output.secret
         secrets_by_name = {
@@ -1348,6 +1375,7 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
         netpols = {
             np.inputs["metadata"]["name"]: np.inputs
             for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+            if np.inputs["metadata"]["namespace"] == "arc-runners"
         }
         assert set(netpols.keys()) == {
             "default-deny-all",
@@ -1386,6 +1414,7 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
             r
             for r in mocks.resources
             if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
+            and r.inputs["metadata"]["namespace"] == "arc-runners"
         ]
         assert len(cnps) == 1
         cnp = cnps[0]
@@ -1458,6 +1487,8 @@ def test_build_cluster_addons_stack_arc_prod_nominal_and_protect_enabled() -> No
         assert arc.scale_set_release._protect is True  # type: ignore[attr-defined]
         for netpol in arc.network_policies.all_policies():
             assert netpol._protect is True  # type: ignore[attr-defined]
+        for netpol in arc.systems_network_policies.all_policies():
+            assert netpol._protect is True  # type: ignore[attr-defined]
 
         # Egress `:5432` vers `private_subnet_cidr` et `analytics_subnet_cidr` en prod
         netpol_runners = next(
@@ -1481,6 +1512,7 @@ def test_build_cluster_addons_stack_arc_prod_nominal_and_protect_enabled() -> No
             r
             for r in mocks.resources
             if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
+            and r.inputs["metadata"]["namespace"] == "arc-runners"
         ]
         assert len(cnps) == 1
         assert cnps[0].inputs["spec"]["egress"][1]["toFQDNs"] == [
@@ -1987,3 +2019,474 @@ def test_arc_private_key_uses_distinct_salts_and_ciphertexts_per_stack() -> None
 
     assert len(set(salts)) == 3
     assert len(set(ciphertexts)) == 3
+
+
+# =============================================================================
+# 7. SEC-09 : NetworkPolicies & CiliumNetworkPolicies des 5 namespaces système
+# =============================================================================
+
+
+def test_system_network_policies_all_five_namespaces_invariants() -> None:
+    """Vérifie les 3 NetPols K8s + 1 CNP sur les 5 namespaces système et les invariants négatifs."""
+    mocks = DocumentIAMocks()
+    ctx = _addons_context("staging")
+    pem = _synthetic_pem()
+    net_out = _mock_network_output(
+        "staging",
+        zone="fr-par-1",
+        private_subnet_cidr="172.16.4.0/22",
+        lb_public_ip="203.0.113.42",
+    )
+    net_sec = _mock_network_secrets("staging")
+
+    async def _check() -> None:
+        recorded_depends_on: dict[str, list[pulumi.Input[pulumi.Resource]]] = {}
+
+        def _capture_options(
+            args: pulumi.ResourceTransformationArgs,
+        ) -> pulumi.ResourceTransformationResult | None:
+            deps = args.opts.depends_on
+            if isinstance(deps, list):
+                recorded_depends_on[args.name] = list(deps)
+            return None
+
+        pulumi.runtime.register_stack_transformation(_capture_options)
+
+        cfg = ClusterAddonsStackConfig(
+            cluster_env="staging",
+            network_env="staging",
+            metrics_enabled=True,
+            arc=ArcConfig(
+                enabled=True,
+                github_app_id="123456",
+                github_app_installation_id="98765432",
+                github_app_private_key=pulumi.Output.secret(pem),
+            ),
+        )
+        resources = build_cluster_addons_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_cluster_output("staging")),
+            pulumi.Output.secret(_mock_cluster_secrets()),
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.secret(net_sec),
+        )
+        await _await_cluster_addons_resources(resources)
+
+        # 0. Aucune ressource Namespace Pulumi pour les namespaces Helm (traefik/cert-manager/keda)
+        managed_ns_names = {
+            ns.inputs["metadata"]["name"]
+            for ns in mocks.resources_by_type("kubernetes:core/v1:Namespace")
+        }
+        assert managed_ns_names.isdisjoint({"traefik", "cert-manager", "keda"})
+
+        # Indexation par (namespace, name)
+        netpols_by_key = {
+            (np.inputs["metadata"]["namespace"], np.inputs["metadata"]["name"]): np.inputs
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+        }
+        cnps_by_key = {
+            (r.inputs["metadata"]["namespace"], r.inputs["metadata"]["name"]): r.inputs
+            for r in mocks.resources
+            if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
+        }
+
+        # 1. Présence de default-deny-all + allow-coredns-egress dans les 5 namespaces système
+        for sys_ns in ("traefik", "cert-manager", "keda", "monitoring", "arc-systems"):
+            dd = netpols_by_key[(sys_ns, "default-deny-all")]
+            assert dd["spec"]["podSelector"] == {}
+            assert dd["spec"]["policyTypes"] == ["Ingress", "Egress"]
+
+            dns = netpols_by_key[(sys_ns, "allow-coredns-egress")]
+            assert dns["spec"]["podSelector"] == {}
+            assert dns["spec"]["policyTypes"] == ["Egress"]
+            assert dns["spec"]["egress"] == [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                            },
+                            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                        }
+                    ],
+                    "ports": [
+                        {"protocol": "UDP", "port": 53},
+                        {"protocol": "TCP", "port": 53},
+                    ],
+                }
+            ]
+
+        # 2. `traefik`
+        np_traefik = netpols_by_key[("traefik", "netpol-traefik")]["spec"]
+        assert np_traefik["policyTypes"] == ["Ingress", "Egress"]
+        assert np_traefik["ingress"] == [
+            {"ports": [{"protocol": "TCP", "port": 8000}, {"protocol": "TCP", "port": 8443}]}
+        ]
+        assert np_traefik["egress"] == [
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {"kubernetes.io/metadata.name": "docia-staging"}
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 8000}, {"protocol": "TCP", "port": 8089}],
+            },
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {"kubernetes.io/metadata.name": "docia-evals"}
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 8501}, {"protocol": "TCP", "port": 8089}],
+            },
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {"kubernetes.io/metadata.name": "docia-metabase"}
+                        }
+                    }
+                ],
+                "ports": [
+                    {"protocol": "TCP", "port": 3000},
+                    {"protocol": "TCP", "port": 4180},
+                    {"protocol": "TCP", "port": 8089},
+                ],
+            },
+        ]
+        cnp_traefik = cnps_by_key[("traefik", TRAEFIK_CNP_NAME)]
+        assert cnp_traefik["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_traefik["spec"] == {
+            "endpointSelector": {},
+            "egress": [
+                {
+                    "toEntities": ["kube-apiserver"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "443", "protocol": "TCP"},
+                                {"port": "6443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+        assert recorded_depends_on["netpol-traefik-documentia-staging"] == [
+            resources["traefik_release"]
+        ]
+        assert recorded_depends_on["cnp-traefik-apiserver-documentia-staging"] == [
+            resources["traefik_release"]
+        ]
+
+        # 3. `cert-manager`
+        np_cm = netpols_by_key[("cert-manager", "netpol-cert-manager")]["spec"]
+        assert np_cm["policyTypes"] == ["Ingress", "Egress"]
+        assert np_cm["ingress"] == [
+            {
+                "from": [{"podSelector": {}}],
+                "ports": [{"protocol": "TCP", "port": 10250}],
+            }
+        ]
+        assert np_cm["egress"] == [
+            {
+                "to": [{"podSelector": {}}],
+                "ports": [{"protocol": "TCP", "port": 10250}],
+            },
+            {
+                "to": [
+                    {
+                        "ipBlock": {
+                            "cidr": "0.0.0.0/0",
+                            "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 443}],
+            },
+            {
+                "to": [{"ipBlock": {"cidr": "203.0.113.42/32"}}],
+                "ports": [{"protocol": "TCP", "port": 80}],
+            },
+        ]
+        cnp_cm = cnps_by_key[("cert-manager", CERT_MANAGER_CNP_NAME)]
+        assert cnp_cm["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_cm["spec"] == {
+            "endpointSelector": {},
+            "ingress": [
+                {
+                    "fromEntities": ["kube-apiserver", "host", "remote-node"],
+                    "toPorts": [{"ports": [{"port": "10250", "protocol": "TCP"}]}],
+                }
+            ],
+            "egress": [
+                {
+                    "toEntities": ["kube-apiserver"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "443", "protocol": "TCP"},
+                                {"port": "6443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+        assert recorded_depends_on["netpol-cert-manager-documentia-staging"] == [
+            resources["cert_manager_release"]
+        ]
+
+        # 4. `keda`
+        np_keda = netpols_by_key[("keda", "netpol-keda")]["spec"]
+        assert np_keda["policyTypes"] == ["Ingress", "Egress"]
+        assert np_keda["ingress"] == [{"from": [{"podSelector": {}}]}]
+        assert np_keda["egress"] == [
+            {"to": [{"podSelector": {}}]},
+            {
+                "to": [{"ipBlock": {"cidr": "172.16.4.0/22"}}],
+                "ports": [{"protocol": "TCP", "port": 6379}],
+            },
+        ]
+        cnp_keda = cnps_by_key[("keda", KEDA_CNP_NAME)]
+        assert cnp_keda["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_keda["spec"] == {
+            "endpointSelector": {},
+            "ingress": [
+                {
+                    "fromEntities": ["kube-apiserver", "host", "remote-node"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "6443", "protocol": "TCP"},
+                                {"port": "9443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+            "egress": [
+                {
+                    "toEntities": ["kube-apiserver"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "443", "protocol": "TCP"},
+                                {"port": "6443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+        assert recorded_depends_on["netpol-keda-documentia-staging"] == [resources["keda_release"]]
+
+        # 5. `monitoring`
+        np_mon = netpols_by_key[("monitoring", "netpol-monitoring")]["spec"]
+        assert np_mon["policyTypes"] == ["Ingress", "Egress"]
+        assert np_mon["ingress"] == [{"from": [{"podSelector": {}}]}]
+        assert np_mon["egress"] == [
+            {"to": [{"podSelector": {}}]},
+            {
+                "to": [
+                    {
+                        "ipBlock": {
+                            "cidr": "0.0.0.0/0",
+                            "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 443}],
+            },
+        ]
+        cnp_mon = cnps_by_key[("monitoring", MONITORING_CNP_NAME)]
+        assert cnp_mon["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_mon["spec"] == {
+            "endpointSelector": {},
+            "egress": [
+                {
+                    "toEntities": ["kube-apiserver"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "443", "protocol": "TCP"},
+                                {"port": "6443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                },
+                {
+                    "toEntities": ["host", "remote-node"],
+                    "toPorts": [{"ports": [{"port": "10250", "protocol": "TCP"}]}],
+                },
+            ],
+        }
+        assert recorded_depends_on["netpol-monitoring-documentia-staging"] == [
+            resources["monitoring_namespace"]
+        ]
+
+        # 6. `arc-systems`
+        np_arc_sys = netpols_by_key[("arc-systems", "netpol-arc-systems")]["spec"]
+        assert np_arc_sys["policyTypes"] == ["Ingress", "Egress"]
+        assert np_arc_sys["ingress"] == []
+        assert np_arc_sys["egress"] == [
+            {
+                "to": [
+                    {
+                        "ipBlock": {
+                            "cidr": "0.0.0.0/0",
+                            "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 443}],
+            }
+        ]
+        cnp_arc_sys = cnps_by_key[("arc-systems", ARC_SYSTEMS_CNP_NAME)]
+        assert cnp_arc_sys["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_arc_sys["spec"] == {
+            "endpointSelector": {},
+            "egress": [
+                {
+                    "toEntities": ["kube-apiserver"],
+                    "toPorts": [
+                        {
+                            "ports": [
+                                {"port": "443", "protocol": "TCP"},
+                                {"port": "6443", "protocol": "TCP"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+        assert resources["arc"] is not None
+        assert recorded_depends_on["netpol-arc-systems-documentia-staging"] == [
+            resources["arc"].systems_namespace
+        ]
+
+        # 7. Invariants négatifs de sécurité (zéro PG :5432, zéro Redis hors KEDA, zéro fuite)
+        for sys_ns in ("traefik", "cert-manager", "keda", "monitoring", "arc-systems"):
+            serialized = json.dumps(
+                [np for (ns, _), np in netpols_by_key.items() if ns == sys_ns]
+                + [cnp for (ns, _), cnp in cnps_by_key.items() if ns == sys_ns]
+            )
+            assert "5432" not in serialized, f"Port PG :5432 interdit dans {sys_ns}"
+            if sys_ns != "keda":
+                assert "6379" not in serialized, f"Port Redis :6379 interdit dans {sys_ns}"
+
+        traefik_serialized = json.dumps(np_traefik)
+        assert "0.0.0.0/0" not in traefik_serialized
+        assert "docia-dbt" not in traefik_serialized
+        assert "arc-runners" not in traefik_serialized
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster_addons", stack="staging")
+
+
+def test_system_network_policies_multi_target_envs_and_conditional_activation() -> None:
+    """Vérifie egress Traefik multi-envs + absence de NetPols monitoring/arc lorsque désactivés."""
+    mocks = DocumentIAMocks()
+    ctx = _addons_context("staging")
+    cfg = ClusterAddonsStackConfig(
+        cluster_env="staging",
+        network_env="staging",
+        metrics_enabled=False,
+        target_envs=("staging", "sandbox"),
+        arc=ArcConfig(enabled=False),
+    )
+
+    async def _check() -> None:
+        resources = build_cluster_addons_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_cluster_output("staging")),
+            pulumi.Output.secret(_mock_cluster_secrets()),
+            pulumi.Output.from_input(_mock_network_output("staging")),
+            network_secrets=None,
+        )
+        await _await_cluster_addons_resources(resources)
+
+        assert resources["network_policies"].monitoring is None
+        assert resources["arc"] is None
+
+        # PSA `restricted` appliqué sur tous les namespaces applicatifs multi-envs
+        ns_by_name = {
+            ns.inputs["metadata"]["name"]: ns.inputs["metadata"]["labels"]
+            for ns in mocks.resources_by_type("kubernetes:core/v1:Namespace")
+        }
+        assert set(ns_by_name.keys()) == {"docia-staging", "docia-sandbox"}
+        for ns_name in ("docia-staging", "docia-sandbox"):
+            for psa_key, psa_val in PSA_RESTRICTED_LABELS.items():
+                assert ns_by_name[ns_name][psa_key] == psa_val
+
+        # Aucune NetPol ni CNP créée dans `monitoring` ou `arc-systems`
+        netpol_namespaces = {
+            np.inputs["metadata"]["namespace"]
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+        }
+        assert netpol_namespaces == {"traefik", "cert-manager", "keda"}
+
+        cnp_namespaces = {
+            r.inputs["metadata"]["namespace"]
+            for r in mocks.resources
+            if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
+        }
+        assert cnp_namespaces == {"traefik", "cert-manager", "keda"}
+
+        # `netpol-traefik` autorise egress vers staging, sandbox, evals et metabase
+        np_traefik = next(
+            np.inputs["spec"]
+            for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
+            if np.inputs["metadata"]["name"] == "netpol-traefik"
+        )
+        target_ns_list = [
+            rule["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+            for rule in np_traefik["egress"]
+        ]
+        assert target_ns_list == [
+            "docia-staging",
+            "docia-sandbox",
+            "docia-evals",
+            "docia-metabase",
+        ]
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster_addons", stack="staging")
+
+
+def test_system_network_policies_protect_flag_prod_vs_non_prod() -> None:
+    """Vérifie `protect=True` en `prod` et `protect=False` en `staging` sur toutes les NetPols."""
+    for env, expected_protect in (("staging", False), ("prod", True)):
+        mocks = DocumentIAMocks()
+        ctx = _addons_context(env)
+        cfg = ClusterAddonsStackConfig(
+            cluster_env=env,
+            network_env=env,
+            lb_type="LB-GP-M" if env == "prod" else "LB-S",
+            traefik_replicas=2 if env == "prod" else 1,
+            metrics_enabled=True,
+        )
+
+        async def _check(
+            _ctx: InfraContext = ctx,
+            _cfg: ClusterAddonsStackConfig = cfg,
+            _env: str = env,
+            _expected_protect: bool = expected_protect,
+        ) -> None:
+            resources = build_cluster_addons_stack(
+                _ctx,
+                _cfg,
+                pulumi.Output.from_input(_mock_cluster_output(_env)),
+                pulumi.Output.secret(_mock_cluster_secrets()),
+                pulumi.Output.from_input(_mock_network_output(_env)),
+                network_secrets=pulumi.Output.secret(_mock_network_secrets(_env)),
+            )
+            await _await_cluster_addons_resources(resources)
+            for policy in resources["network_policies"].all_policies():
+                assert policy._protect is _expected_protect  # type: ignore[attr-defined]
+
+        run_with_pulumi_mocks(mocks, _check, project="cluster_addons", stack=env)

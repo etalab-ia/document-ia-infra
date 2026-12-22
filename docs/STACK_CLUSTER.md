@@ -31,7 +31,7 @@ To eliminate public `0.0.0.0/0` exposure on Kapsule Kubernetes API servers (`:64
 
 ### Layer 3B — `stacks/cluster_addons` (Kubernetes Platform Operators & ARC)
 
-1. **Kubernetes Provider & Application Namespace(s)**: `pulumi_kubernetes.Provider` fed by `stacks/cluster` secret `kubeconfig`, creating `docia-<env>` (`docia-staging`, `docia-sandbox`, `docia-prod`) with standard Document IA Kubernetes labels (`protect=True` in `prod`).
+1. **Kubernetes Provider & Application Namespace(s)**: `pulumi_kubernetes.Provider` fed by `stacks/cluster` secret `kubeconfig`, creating `docia-<env>` (`docia-staging`, `docia-sandbox`, `docia-prod`) with standard Document IA Kubernetes labels and **PodSecurityAdmission (`restricted`)** labels (`pod-security.kubernetes.io/{enforce,audit,warn}: restricted`, `SEC-09`, `protect=True` in `prod`).
 2. **Traefik Gateway + Single Scaleway Load Balancer (CCM)**: pinned Helm chart **`traefik` `43.0.0`** (App `v3.8.0`) in namespace `traefik`, scheduled on `api-system`, binding its `LoadBalancer` Service (`externalTrafficPolicy: Local`) directly to the static IP reserved in `stacks/network` via Scaleway CCM in **TCP L4 + Proxy Protocol v2** mode (`scw-loadbalancer-use-hostname: "true"`), with HTTP → HTTPS permanent redirection (`priority: 1`), `core.strictTLSOptions: true`, `api.dashboard: false`, and HA scheduling (`replicas=2`, `podDisruptionBudget.minAvailable=1`, `topologySpreadConstraints` per hostname) in `prod`.
 3. **Automated TLS (`cert-manager`)**: pinned Helm chart **`cert-manager` `v1.21.3`** (`crds.enabled=true`, `crds.keep=true`, `global.nodeSelector: {"workload": "api-system"}`) plus ACME **HTTP-01** `ClusterIssuer` **`letsencrypt-prod`** (`depends_on=[cert_manager_release]`, `ingressClassName: traefik`). An optional `letsencrypt-staging` `ClusterIssuer` can be toggled via config (`cluster_addons:cert_manager_enable_staging_issuer`, `false` by default).
 4. **KEDA Operator**: pinned Helm chart **`keda` `2.21.1`** in namespace `keda` (`nodeSelector: {"workload": "api-system"}`), installing `ScaledObject` and `TriggerAuthentication` CRDs before Layer 4 (`stacks/apps`).
@@ -134,7 +134,52 @@ sequenceDiagram
 - **Proxy Protocol trust boundary & `externalTrafficPolicy: Local`**: `service.spec.externalTrafficPolicy: "Local"` eliminates cross-node SNAT under Cilium and switches Scaleway CCM health checks to `healthCheckNodePort` (`/healthz`), ensuring Traefik always receives the Load Balancer's real Private Network source IP inside `private_subnet_cidr`. Both `ports.web.proxyProtocol.trustedIPs` and `ports.websecure.proxyProtocol.trustedIPs` are strictly scoped to `[private_subnet_cidr]` (validated as strict RFC 1918 IPv4 CIDR) with `insecure: false`.
 - **Production Ingress HA**: In `prod`, `traefik_replicas >= 2` is enforced at plan-time (`2` by default), automatically enabling `podDisruptionBudget` (`minAvailable: 1`) and hostname `topologySpreadConstraints` (`maxSkew: 1`, `DoNotSchedule`) across the 2 `api-system` nodes.
 
-### 2.4 Plan-Time Fail-Closed Guardrails
+### 2.4 PodSecurityAdmission (`restricted`) & System Namespace NetworkPolicies (`SEC-09`)
+
+To enforce defense-in-depth at both the Kubernetes API admission boundary and the Cilium dataplane, Layer 3B (`stacks/cluster_addons/network_policies.py`, `stacks/cluster_addons/arc.py`, and shared `PSA_RESTRICTED_LABELS` in `lib/infra_lib/k8s.py`) applies two hardening layers:
+
+1. **PodSecurityAdmission (`restricted`)**: `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` is enforced on `docia-<env>`, `arc-runners`, and `arc-systems` (as well as `docia-evals`, `docia-dbt`, and `docia-metabase` in Layer 4). The Kubernetes API server rejects any non-compliant pod (`privileged`, `hostNetwork`, `hostPath`, root user, missing `seccompProfile: RuntimeDefault`, or missing `capabilities.drop: ["ALL"]`).
+2. **Default-Deny + Least-Privilege Policies on All 5 System Namespaces** (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`):
+   - **Zero Helm namespace recreation**: `traefik`, `cert-manager`, and `keda` namespaces remain created by Helm (`create_namespace=True`), with NetworkPolicies attached via `depends_on=[<helm_release>]`. `monitoring` and `arc-systems` namespaces are managed by Pulumi, and their NetworkPolicies are placed in `depends_on` of `k8s_monitoring_release` and `controller_release` so no pod starts unfiltered.
+   - **Cilium entity-based control-plane rules (`cilium.io/v2`)**: Outbound Kubernetes API server access uses `toEntities: ["kube-apiserver"]` (`TCP/443`, `TCP/6443`) instead of `0.0.0.0/0:6443`; inbound webhook/metrics traffic from the managed Kapsule control plane (`cert-manager:10250`, `keda:6443,9443`) uses `fromEntities: ["kube-apiserver", "host", "remote-node"]` to remain compatible with `konnectivity-agent` across nodes.
+   - **Anti-SSRF public HTTPS**: All public `TCP/443` egress rules exclude RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), and Link-Local/Metadata (`169.254.0.0/16`).
+
+```mermaid
+flowchart LR
+    LB["Scaleway LB (PPv2)"] -->|":8000 / :8443"| TR["ns: traefik"]
+    KAPI["Kapsule kube-apiserver / konnectivity"]
+
+    TR -->|":8000, :8089"| APP["ns: docia-&lt;env&gt;"]
+    TR -->|":8501, :8089"| EVALS["ns: docia-evals"]
+    TR -->|":3000, :4180, :8089"| MB["ns: docia-metabase"]
+    TR -->|":443 / :6443 (CNP)"| KAPI
+
+    KAPI -->|":10250 (CNP)"| CM["ns: cert-manager"]
+    CM -->|":443 / :6443 (CNP)"| KAPI
+    CM -->|":443 public (ACME)"| LE["Let's Encrypt"]
+    CM -->|":80 (lb_public_ip/32)"| LB
+
+    KAPI -->|":6443, :9443 (CNP)"| KEDA["ns: keda"]
+    KEDA -->|":443 / :6443 (CNP)"| KAPI
+    KEDA -->|":6379 (private_subnet_cidr)"| REDIS["Managed Redis TLS"]
+
+    MON["ns: monitoring (Alloy / KSM)"] -->|":443 / :6443 (CNP)"| KAPI
+    MON -->|":10250 (host/remote-node)"| NODES["Kapsule Nodes (kubelet/cAdvisor)"]
+    MON -->|":443 public"| COCKPIT["Scaleway Cockpit Metrics"]
+
+    ARC["ns: arc-systems (controller/listener)"] -->|":443 / :6443 (CNP)"| KAPI
+    ARC -->|":443 public"| GH["GitHub API / Pipelines"]
+```
+
+| System Namespace | Policies Deployed | Allowed Ingress | Allowed Egress | Explicitly Blocked |
+|---|---|---|---|---|
+| **`traefik`** | `default-deny-all`, `allow-coredns-egress`, `netpol-traefik`, `cnp-traefik-kube-apiserver` | `TCP/8000`, `TCP/8443` (Scaleway LB + healthchecks) | CoreDNS (`:53`), `kube-apiserver` (`:443`, `:6443`), `docia-<target_env>` (`:8000`, `:8089`), `docia-evals` (`:8501`, `:8089`), `docia-metabase` (`:3000`, `:4180`, `:8089`) | PG `:5432`, Redis `:6379`, public Internet `:443`, metadata `169.254.0.0/16` |
+| **`cert-manager`** | `default-deny-all`, `allow-coredns-egress`, `netpol-cert-manager`, `cnp-cert-manager-kube-apiserver` | Intra-namespace `TCP/10250`, CNP `fromEntities: ["kube-apiserver", "host", "remote-node"]` → `TCP/10250` | CoreDNS (`:53`), intra-namespace `TCP/10250`, `kube-apiserver` (`:443`, `:6443`), public `TCP/443` (anti-SSRF, Let's Encrypt), `lb_public_ip/32:80` (HTTP-01 self-check) | PG `:5432`, Redis `:6379`, Private Network, generic HTTP `:80`, metadata |
+| **`keda`** | `default-deny-all`, `allow-coredns-egress`, `netpol-keda`, `cnp-keda-kube-apiserver` | Intra-namespace (gRPC `:9666`, metrics `:8080`), CNP `fromEntities: ["kube-apiserver", "host", "remote-node"]` → `TCP/6443`, `TCP/9443` | CoreDNS (`:53`), intra-namespace, `kube-apiserver` (`:443`, `:6443`), `private_subnet_cidr:6379` (Managed Redis TLS) | PG `:5432`, public Internet `:443`/`:80`, metadata, other namespaces |
+| **`monitoring`** *(when `metrics_enabled=true`)* | `default-deny-all`, `allow-coredns-egress`, `netpol-monitoring`, `cnp-monitoring-k8s` | Intra-namespace (Alloy clustering `:12345`, `kube-state-metrics` `:8080`/`:8081`) | CoreDNS (`:53`), intra-namespace, `kube-apiserver` (`:443`, `:6443`), CNP `toEntities: ["host", "remote-node"]` `TCP/10250` (kubelet/cAdvisor), public `TCP/443` (anti-SSRF, Cockpit Metrics) | PG `:5432`, Redis `:6379`, metadata, application pods |
+| **`arc-systems`** *(when `arc_enabled=true`)* | `default-deny-all`, `allow-coredns-egress`, `netpol-arc-systems`, `cnp-arc-systems-kube-apiserver` | None (`ingress: []`) | CoreDNS (`:53`), `kube-apiserver` (`:443`, `:6443`), public `TCP/443` (anti-SSRF, GitHub API / Pipelines) | PG `:5432`, Redis `:6379`, Private Network, metadata, other namespaces |
+
+### 2.5 Plan-Time Fail-Closed Guardrails
 
 - **Layer 3A (`validate_cluster_config` in `stacks/cluster/__main__.py`)**:
   - Rejects `env == "shared"` and invalid boundary slugs.
@@ -152,7 +197,7 @@ sequenceDiagram
   - Enforces ARC static guardrails even when `arc_enabled=false` and requires valid GitHub App credentials + PEM private key when `arc_enabled=true`.
   - Enforces runtime contract checks on `stack_data`, explicitly asserting `"kubeconfig" not in stack_data`.
 
-### 2.5 Environment Sizing & Protection Matrix
+### 2.6 Environment Sizing & Protection Matrix
 
 #### Layer 3A (`stacks/cluster`, namespace `cluster:*`)
 

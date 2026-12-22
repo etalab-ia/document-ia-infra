@@ -8,7 +8,7 @@ from typing import Any, TypedDict
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext, export_stack_data
+from infra_lib import PSA_RESTRICTED_LABELS, InfraContext, export_stack_data
 
 _STACKS_DIR = str(Path(__file__).resolve().parent.parent)
 if _STACKS_DIR not in sys.path:
@@ -188,7 +188,10 @@ def build_evals_stack(
         ctx.resource_name("ns", "evals"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
             name=cfg.namespace_name,
-            labels=ctx.k8s_labels("namespace-evals"),
+            labels={
+                **ctx.k8s_labels("namespace-evals"),
+                **PSA_RESTRICTED_LABELS,
+            },
         ),
         opts=pulumi.ResourceOptions(provider=k8s_provider),
     )

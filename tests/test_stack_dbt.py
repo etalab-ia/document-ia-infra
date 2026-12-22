@@ -57,7 +57,12 @@ from dbt.secrets import (
     compute_secret_checksum,
     validate_dbt_secret_payload,
 )
-from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
+from infra_lib import (
+    PSA_RESTRICTED_LABELS,
+    STACK_DATA_KEY,
+    STACK_SECRETS_KEY,
+    InfraContext,
+)
 from network import NetworkStackSecrets
 from postgres_analytics import PostgresAnalyticsStackOutput, PostgresAnalyticsStackSecrets
 from pulumi_mocks import (
@@ -738,6 +743,8 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
     assert ns_inputs["metadata"]["name"] == "docia-dbt"
     assert ns_inputs["metadata"]["labels"]["app.kubernetes.io/name"] == "namespace-dbt"
     assert ns_inputs["metadata"]["labels"]["docia.beta.gouv.fr/env"] == "shared"
+    for psa_key, psa_val in PSA_RESTRICTED_LABELS.items():
+        assert ns_inputs["metadata"]["labels"][psa_key] == psa_val
 
     # 2. Secrets K8s (`docia-cron-dbt-secret` + `docia-registry-pull-secret`)
     secrets = mocks.resources_by_type("kubernetes:core/v1:Secret")
