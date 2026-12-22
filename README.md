@@ -152,7 +152,7 @@ flowchart TD
     L2["Layer 2 : stacks/data (staging / sandbox / prod — 0 SSH)<br/>S3 documents isolé (SSE-S3, RGPD 7j), PG 16 Main privé, Redis 8.6.6 TLS"]
     L2B["Layer 2B : stacks/postgres_main (staging / sandbox / prod — via Bastion)<br/>RBAC déclaratif PG 16 Main (docia_&lt;env&gt;_worker sur objets docia_&lt;env&gt;_api)"]
     L3A["Layer 3A : stacks/cluster (staging / sandbox / prod — Scaleway API :443)<br/>Kapsule Cilium, Node Pools privés, ACL API :6443 (SEC-04)"]
-    L3B["Layer 3B : stacks/cluster_addons (staging / sandbox / prod — ARC / K8s :6443)<br/>Namespaces, Traefik, cert-manager, KEDA, Alloy, ARC (+ CNP :6443)"]
+    L3B["Layer 3B : stacks/cluster_addons (staging / sandbox / prod — ARC / K8s :6443)<br/>Namespaces, Traefik, cert-manager, KEDA, Alloy, ARC (+ CNP :6443),<br/>PSA restricted &amp; System NetPols (SEC-09)"]
     L4["Layers 4 / 4B / 4C / 4D (ARC / K8s :6443)<br/>stacks/apps · stacks/dbt · stacks/evals · stacks/metabase"]
 
     L0 --> L1A

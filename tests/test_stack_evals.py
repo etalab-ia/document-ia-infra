@@ -63,7 +63,12 @@ from evals.workloads import (
     SECRET_CHECKSUM_ANNOTATION,
     build_non_secret_env_vars,
 )
-from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
+from infra_lib import (
+    PSA_RESTRICTED_LABELS,
+    STACK_DATA_KEY,
+    STACK_SECRETS_KEY,
+    InfraContext,
+)
 from network import NetworkStackSecrets
 from pulumi_mocks import (
     DEFAULT_MOCK_PG_CA_CERT,
@@ -674,6 +679,9 @@ def test_build_evals_stack_nominal_resources_hardening_netpols_and_ingress() -> 
         ns_list = mocks.resources_by_type("kubernetes:core/v1:Namespace")
         assert len(ns_list) == 1
         assert ns_list[0].inputs["metadata"]["name"] == "docia-evals"
+        ns_labels = ns_list[0].inputs["metadata"]["labels"]
+        for psa_key, psa_val in PSA_RESTRICTED_LABELS.items():
+            assert ns_labels[psa_key] == psa_val
 
         # 2. Secrets K8s (`docia-evals-secret` + `docia-registry-pull-secret`)
         k8s_secrets = {

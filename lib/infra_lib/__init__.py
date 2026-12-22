@@ -7,6 +7,7 @@ from infra_lib.cidr import (
     validate_public_ipv4_cidrs,
 )
 from infra_lib.config import InfraContext
+from infra_lib.k8s import PSA_RESTRICTED_LABELS
 from infra_lib.kapsule import (
     KAPSULE_APISERVER_PORT,
     extract_kapsule_apiserver_hostname,
@@ -28,6 +29,7 @@ __all__ = [
     "DEFAULT_MIN_PUBLIC_IPV4_PREFIXLEN",
     "DISALLOWED_PUBLIC_IPV4_NETS",
     "KAPSULE_APISERVER_PORT",
+    "PSA_RESTRICTED_LABELS",
     "InfraContext",
     "S3BucketServerSideEncryption",
     "S3BucketSseProvider",

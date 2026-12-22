@@ -126,7 +126,7 @@ sequenceDiagram
   * **Layer 1C — `stacks/observability` (`env=shared`)**: Declarative observability-as-code on Scaleway Cockpit — versioned Grafana dashboards provisioned via `pulumiverse-grafana` (IAM `X-Auth-Token`, dynamic datasource UID resolution), `scaleway.observability.AlertManager` (preconfigured managed-metric infra alerts, zero email) paired with declarative Slack/Mattermost or generic webhook routing (`CockpitAlertmanagerConfig`), and versioned custom Loki (LogQL) alerting rules (`CockpitRuleGroup`).
   * **Layer 2 — `stacks/data` (always per environment: `staging`, `sandbox`, `prod`)**: Dedicated S3 Documents bucket (7-day lifecycle, SSE-S3 `AES256`, private ACL & S3 Bucket Policy evaluated in intersection (`IAM Policy ∩ BucketPolicy`) with the out-of-band DINUM-managed IAM App holding minimal object-level IAM permissions on `DocumentIA` — never `ObjectStorageFullAccess`; zero `scaleway.iam.*` resources created in Pulumi), Main PostgreSQL 16 RDB (private only), and Managed Redis 8.6.6 (TLS, `noeviction`, private only), exporting non-sensitive coordinates in `stack_data` and generated credentials in encrypted `stack_secrets`.
   * **Layer 3A — `stacks/cluster` (per Kubernetes cluster, Scaleway API `:443`, zero `k8s.Provider`)**: Scaleway Kapsule cluster (`cni="cilium"`), private Node Pools (`api-system`, `workers`), and **`scaleway.kubernetes.Acl`** (`SEC-04`, `scaleway_ranges=True`, `protect=True` on all environments, optional break-glass IPv4 CIDRs).
-  * **Layer 3B — `stacks/cluster_addons` (per Kubernetes cluster, K8s API `:6443` / ARC CI)**: Kubernetes Namespaces (`docia-<env>`), **Traefik** bound to the reserved LB IP via Scaleway CCM (TCP L4 + Proxy Protocol v2), **`cert-manager`** (Let's Encrypt HTTP-01), KEDA Operator, `k8s-monitoring` (Alloy → Cockpit Metrics), and **ARC** ephemeral CI/CD runners (`docia-arc-<env>` with `CiliumNetworkPolicy` FQDN `:6443` confinement).
+  * **Layer 3B — `stacks/cluster_addons` (per Kubernetes cluster, K8s API `:6443` / ARC CI)**: Kubernetes Namespaces (`docia-<env>`, `arc-systems`, `arc-runners`) enforcing **PodSecurityAdmission `restricted` (`SEC-09`)**, **Traefik** bound to the reserved LB IP via Scaleway CCM (TCP L4 + Proxy Protocol v2), **`cert-manager`** (Let's Encrypt HTTP-01), KEDA Operator, `k8s-monitoring` (Alloy → Cockpit Metrics), **ARC** ephemeral CI/CD runners (`docia-arc-<env>` with `CiliumNetworkPolicy` FQDN `:6443` confinement), and `default-deny` **System Namespace `NetworkPolicies` / `CiliumNetworkPolicies` (`SEC-09`)** across `traefik`, `cert-manager`, `keda`, `monitoring`, and `arc-systems` (`stacks/cluster_addons/network_policies.py`).
   * **Layer 4A — `stacks/apps` (always per environment: `staging`, `sandbox`, `prod`)**: Application Kubernetes workloads (`document-ia-api`, `document-ia-worker`, 2 `CronJob`s: `remove-ppi` & `replicate-analytics`, KEDA `ScaledObject`, Cilium `NetworkPolicy`, `Ingress` with automated TLS, and **6 least-privilege role-scoped `core.v1.Secret`s** built from upstream encrypted `stack_secrets` + external secrets stored via `pulumi config set --secret` in `stacks/apps/Pulumi.<env>.yaml`).
   * **Layer 4B — `stacks/dbt` (`env=shared`, singleton)**: Dedicated cross-environment analytics transformation stack deploying `dbt-transform` (`30 5 * * *` `Etc/UTC`, `DBT_TARGET=prod` / `DBT_SCHEMA=dbt_prod` exclusively) into its own isolated `docia-dbt` namespace on the host Kapsule cluster (`dbt:cluster_env`), with `docia-cron-dbt-secret` (`DBT_PASSWORD` + `LOKI_BEARER_TOKEN` only), Cilium `NetworkPolicy` (`<analytics_db_ip>/32:5432` + Loki `:443`), and zero dependency on `stacks/data` (`PG_MAIN`, `Redis`, `S3`). See [`docs/STACK_DBT.md`](STACK_DBT.md).
   * **Layer 4C — `stacks/evals` (`env=shared`, singleton)**: Dedicated shared console stack deploying `document-ia-evals` (ProConnect OIDC, `ENABLE_EVALS=false` by default per `etalab-ia/document-ia#311`, zero S3/Label Studio) into its own isolated `docia-evals` namespace on the host Kapsule cluster (`evals:cluster_env`, starting on `staging`), backed by an isolated `document_ia_evals` database and least-privilege `docia_<data_env>_evals` (`is_admin=False`) role on `pg-main`, with `docia-evals-secret`, Cilium `NetworkPolicy` (`<pg_main_private_host>/32:5432` + public `:443` only, zero Redis/PG Analytics), and Traefik ANSSI TLS 1.3 + `SAMEORIGIN` Ingress. See [`docs/STACK_EVALS.md`](STACK_EVALS.md).
@@ -150,7 +150,7 @@ flowchart TD
     OBS["Layer 1C: stacks/observability (env=shared)<br/>Grafana Dashboards (pulumiverse-grafana JSON),<br/>Cockpit AlertManager (Webhook, 0 Email) & Custom Loki Rules"]
     DATA["Layer 2: stacks/data (per env)<br/>S3 Bucket (7d Lifecycle, SSE-S3 AES256 + Bucket Policy),<br/>Main PostgreSQL 16 RDB, Managed Redis 8.6.6 (TLS, noeviction)"]
     CLUSTER["Layer 3A: stacks/cluster (per topology — Scaleway API :443)<br/>Kapsule Private Cluster (Cilium), Node Pools, ACL :6443 (SEC-04)"]
-    CLUSTER_ADDONS["Layer 3B: stacks/cluster_addons (per topology — ARC / K8s :6443)<br/>Namespaces, Traefik (LB via CCM), cert-manager, KEDA, Alloy, ARC (+ CNP :6443)"]
+    CLUSTER_ADDONS["Layer 3B: stacks/cluster_addons (per topology — ARC / K8s :6443)<br/>Namespaces (PSA restricted), Traefik (LB via CCM), cert-manager, KEDA, Alloy,<br/>ARC (+ CNP :6443), System NetPols/CNPs (SEC-09)"]
     APPS["Layer 4: stacks/apps (per env)<br/>7 Role-Scoped v1.Secrets (Pulumi), NetworkPolicies, API, Worker,<br/>KEDA ScaledObject, Console/Evals (ProConnect), 3 CronJobs,<br/>Ingress (Automated TLS)"]
 
     LIB --> TEST & BASE & NET & ANALYTICS & PG_ANALYTICS & OBS & DATA & CLUSTER & CLUSTER_ADDONS & APPS
@@ -1613,9 +1613,9 @@ class DataStackSecrets(TypedDict):    # Exported via pulumi.Output.secret(...) u
 
 ---
 
-### 5.8. Layer 3A (`stacks/cluster`) & Layer 3B (`stacks/cluster_addons`) — Kapsule Cluster, ACL (`SEC-04`), Platform Addons & ARC
+### 5.8. Layer 3A (`stacks/cluster`) & Layer 3B (`stacks/cluster_addons`) — Kapsule Cluster, ACL (`SEC-04`), Platform Addons, PSA & System NetPols (`SEC-09`)
 
-* **Scope**: Both stacks are instantiated per cluster boundary (`staging`, `sandbox`, `prod` in Topology A; `non-prod`, `prod` in Topology B; `env="shared"` rejected). See [`docs/STACK_CLUSTER.md`](./STACK_CLUSTER.md) for the complete technical reference, `scaleway.kubernetes.Acl` (`SEC-04`), Scaleway CCM UUID/PPv2 annotations, Traefik HTTP-01 redirect priority, ARC `CiliumNetworkPolicy` `:6443`, and live smoke-test runbooks.
+* **Scope**: Both stacks are instantiated per cluster boundary (`staging`, `sandbox`, `prod` in Topology A; `non-prod`, `prod` in Topology B; `env="shared"` rejected). See [`docs/STACK_CLUSTER.md`](./STACK_CLUSTER.md) for the complete technical reference, `scaleway.kubernetes.Acl` (`SEC-04`), PodSecurityAdmission `restricted` + `default-deny` System Namespace `NetworkPolicies`/`CiliumNetworkPolicies` (`SEC-09`, `stacks/cluster_addons/network_policies.py`), Scaleway CCM UUID/PPv2 annotations, Traefik HTTP-01 redirect priority, ARC `CiliumNetworkPolicy` `:6443`, and live smoke-test runbooks.
 * **Upstream Stack Dependencies**:
   1. **Layer 3A (`stacks/cluster`)**: `stacks/network` (`get_network_stack_output(network_env)`) $\rightarrow$ `private_network_id`.
   2. **Layer 3B (`stacks/cluster_addons`)**: `stacks/cluster` (`apiserver_url`, `stack_secrets.kubeconfig`) and `stacks/network` (`private_subnet_cidr`, `lb_reserved_ip_id`, `lb_public_ip`, `cockpit_metrics_url`, `stack_secrets.cockpit_metrics_token`).
@@ -1638,12 +1638,12 @@ flowchart TB
 
     subgraph L3B["Layer 3B: stacks/cluster_addons (ARC / K8s API :6443)"]
         K_PROV["pulumi_kubernetes.Provider<br/>(from stacks/cluster stack_secrets.kubeconfig)"]
-        NS["core.v1.Namespace<br/>(Opt A: docia-env · Opt B: docia-staging, docia-sandbox)"]
-        KEDA_HELM["helm.v3.Release ('keda')"]
-        CERT_HELM["helm.v3.Release ('cert-manager') + ClusterIssuer"]
-        ING_HELM["helm.v3.Release ('traefik')<br/>(Scaleway CCM -> lb_reserved_ip_id, TCP L4 + Proxy Protocol v2)"]
-        MON_HELM["helm.v3.Release ('k8s-monitoring' Alloy) + Secret"]
-        ARC["ARC 0.15.1 (arc-systems / arc-runners)<br/>+ CiliumNetworkPolicy FQDN :6443"]
+        NS["core.v1.Namespace (PSA: restricted — SEC-09)<br/>(Opt A: docia-env · Opt B: docia-staging, docia-sandbox)"]
+        KEDA_HELM["helm.v3.Release ('keda') + System NetPols/CNP (SEC-09)"]
+        CERT_HELM["helm.v3.Release ('cert-manager') + ClusterIssuer + System NetPols/CNP (SEC-09)"]
+        ING_HELM["helm.v3.Release ('traefik') + System NetPols/CNP (SEC-09)<br/>(Scaleway CCM -> lb_reserved_ip_id, TCP L4 + Proxy Protocol v2)"]
+        MON_HELM["helm.v3.Release ('k8s-monitoring' Alloy) + Secret + System NetPols/CNP (SEC-09)"]
+        ARC["ARC 0.15.1 (arc-systems / arc-runners · PSA: restricted)<br/>+ System NetPols/CNP (SEC-09) + CiliumNetworkPolicy FQDN :6443"]
 
         K_PROV --> NS & KEDA_HELM & CERT_HELM & ING_HELM & MON_HELM & ARC
     end
@@ -1785,7 +1785,7 @@ document-ia-infra/
 │   ├── STACK_ANALYTICS.md               # Layer 1B runbook (stacks/analytics + stacks/postgres_analytics, RBAC & smoke tests)
 │   ├── STACK_OBSERVABILITY.md           # Layer 1C runbook (stacks/observability, Grafana IAM, webhook AlertManager & Loki Ruler)
 │   ├── STACK_DATA.md                    # Layer 2 runbook (stacks/data: S3 7d + BucketPolicy, PG 16 Main, Redis 8.6.6 TLS & smoke tests)
-│   ├── STACK_CLUSTER.md                 # Layer 3A/3B runbook (stacks/cluster + stacks/cluster_addons: Kapsule ACL SEC-04, Traefik, cert-manager, KEDA, Alloy, ARC)
+│   ├── STACK_CLUSTER.md                 # Layer 3A/3B runbook (stacks/cluster + stacks/cluster_addons: Kapsule ACL SEC-04, PSA & System NetPols SEC-09, Traefik, cert-manager, KEDA, Alloy, ARC)
 │   ├── SECURITY_AND_SECRETS.md          # Security model, isolation matrix & IAM guidelines
 │   └── VULNERABILITY_MANAGEMENT_POLICY.md # CI/CD security policy (OSV/D7, Gitleaks, Dependabot)
 ├── scripts/
@@ -1807,6 +1807,7 @@ document-ia-infra/
 │   ├── stack_output.py        # Typed StackReference helpers for S3 self-managed backend
 │   ├── cidr.py                # Shared fail-closed public IPv4 CIDR allowlist validator (SEC-03 & SEC-04)
 │   ├── kapsule.py             # Shared fail-closed Kapsule apiserver_url / FQDN validator (SEC-04)
+│   ├── k8s.py                 # Immutable PodSecurityAdmission `restricted` labels (PSA_RESTRICTED_LABELS, SEC-09)
 │   ├── cockpit_api.py         # Autonomous dynamic providers for Cockpit Alertmanager & Loki Ruler APIs
 │   └── s3_sse.py              # Autonomous SigV4 dynamic provider for S3 SSE-ONE / SSE-S3 (AES256)
 └── stacks/
@@ -1818,7 +1819,7 @@ document-ia-infra/
     ├── observability/         # Layer 1C (shared): Grafana dashboards (JSON via pulumiverse-grafana), Cockpit AlertManager (webhook, 0 email) & custom Loki alert rules
     ├── data/                  # Layer 2 (per env): S3 (+ 7d Lifecycle, SSE-S3 AES256 + Bucket Policy), Main PG 16, Redis 8.6.6 TLS
     ├── cluster/               # Layer 3A (per boundary, Scaleway API :443): Kapsule Private Cluster (Cilium), Node Pools, scaleway.kubernetes.Acl (SEC-04)
-    ├── cluster_addons/        # Layer 3B (per boundary, ARC / K8s :6443): Namespaces, Traefik + cert-manager, KEDA, k8s-monitoring (Alloy), ARC (+ CNP :6443)
+    ├── cluster_addons/        # Layer 3B (per boundary, ARC / K8s :6443): Namespaces (PSA restricted), Traefik + cert-manager, KEDA, k8s-monitoring (Alloy), ARC (+ CNP :6443), System NetPols/CNPs (network_policies.py, SEC-09)
     ├── apps/                  # Layer 4A (per env): 6 v1.Secrets, NetPol, API, Worker + KEDA SO, Console/Evals, 2 CronJobs, Ingress (TLS)
     ├── dbt/                   # Layer 4B (shared): Isolated docia-dbt namespace, docia-cron-dbt-secret, NetPol pg-analytics /32, dbt-transform CronJob (dbt_prod only)
     ├── evals/                 # Layer 4C (shared): Isolated docia-evals namespace, document-ia-evals (ProConnect OIDC)

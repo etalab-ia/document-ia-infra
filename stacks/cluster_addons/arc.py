@@ -8,7 +8,22 @@ from typing import Any, TypeIs
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import KAPSULE_APISERVER_PORT, InfraContext, extract_kapsule_apiserver_hostname
+from cluster_addons.network_policies import (
+    CILIUM_API_VERSION as CILIUM_API_VERSION,
+)
+from cluster_addons.network_policies import (
+    PRIVATE_EGRESS_EXCEPT_CIDRS as PRIVATE_EGRESS_EXCEPT_CIDRS,
+)
+from cluster_addons.network_policies import (
+    SystemNamespaceNetPolBundle,
+    create_arc_systems_network_policies,
+)
+from infra_lib import (
+    KAPSULE_APISERVER_PORT,
+    PSA_RESTRICTED_LABELS,
+    InfraContext,
+    extract_kapsule_apiserver_hostname,
+)
 
 _ARC_CONTROLLER_CHART = (
     "oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set-controller"
@@ -31,20 +46,9 @@ _ARC_CONTROLLER_SA_NAME = "arc-controller"
 _ARC_GITHUB_APP_SECRET_NAME = "arc-github-app-secret"
 _HELM_TIMEOUT_SECONDS = 600
 
-CILIUM_API_VERSION = "cilium.io/v2"
 ARC_K8S_APISERVER_CNP_NAME = "cnp-arc-runners-k8s-apiserver"
 
 _PLACEHOLDER_DIGEST = "0" * 64
-
-# Plages réseau privées / réservées systématiquement exclues de l'egress public `:443`
-# (RFC 1918, CGNAT RFC 6598, Link-Local / Cloud Metadata 169.254.0.0/16).
-PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
-)
 
 _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("10.0.0.0/8"),
@@ -121,6 +125,7 @@ class ArcResourcesBundle:
     controller_release: k8s.helm.v3.Release
     scale_set_release: k8s.helm.v3.Release
     network_policies: ArcNetworkPoliciesBundle
+    systems_network_policies: SystemNamespaceNetPolBundle
     runner_scale_set_name: str
 
 
@@ -681,7 +686,10 @@ def create_arc_resources(
         ctx.resource_name("ns", _ARC_SYSTEMS_NAMESPACE),
         metadata=k8s.meta.v1.ObjectMetaArgs(
             name=_ARC_SYSTEMS_NAMESPACE,
-            labels=ctx.k8s_labels("arc-systems"),
+            labels={
+                **ctx.k8s_labels("arc-systems"),
+                **PSA_RESTRICTED_LABELS,
+            },
         ),
         opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
@@ -689,7 +697,10 @@ def create_arc_resources(
         ctx.resource_name("ns", _ARC_RUNNERS_NAMESPACE),
         metadata=k8s.meta.v1.ObjectMetaArgs(
             name=_ARC_RUNNERS_NAMESPACE,
-            labels=ctx.k8s_labels("arc-runners"),
+            labels={
+                **ctx.k8s_labels("arc-runners"),
+                **PSA_RESTRICTED_LABELS,
+            },
         ),
         opts=ctx.protect_options(opts=pulumi.ResourceOptions(provider=k8s_provider)),
     )
@@ -722,13 +733,18 @@ def create_arc_resources(
         ),
     )
 
-    # 3. NetworkPolicies + CiliumNetworkPolicy `:6443` dans `arc-runners` (avant tout pod runner)
+    # 3. NetworkPolicies + CiliumNetworkPolicy dans `arc-runners` et `arc-systems`
     network_policies = _create_arc_network_policies(
         ctx,
         runners_namespace=runners_namespace,
         private_subnet_cidr=private_subnet_cidr,
         apiserver_url=apiserver_url,
         analytics_subnet_cidr=normalized_analytics_cidr,
+        k8s_provider=k8s_provider,
+    )
+    systems_network_policies = create_arc_systems_network_policies(
+        ctx,
+        systems_namespace=systems_namespace,
         k8s_provider=k8s_provider,
     )
 
@@ -747,7 +763,11 @@ def create_arc_resources(
         opts=ctx.protect_options(
             opts=pulumi.ResourceOptions(
                 provider=k8s_provider,
-                depends_on=[systems_namespace, runners_namespace],
+                depends_on=[
+                    systems_namespace,
+                    runners_namespace,
+                    *systems_network_policies.all_policies(),
+                ],
             )
         ),
     )
@@ -787,5 +807,6 @@ def create_arc_resources(
         controller_release=controller_release,
         scale_set_release=scale_set_release,
         network_policies=network_policies,
+        systems_network_policies=systems_network_policies,
         runner_scale_set_name=runner_scale_set_name,
     )

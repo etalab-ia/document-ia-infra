@@ -8,7 +8,7 @@ This document specifies the architecture, security invariants, least-privilege r
 
 `stacks/apps` is **always instantiated per environment** (`staging`, `sandbox`, `prod`) in both **Topology A** (3 symmetric clusters) and **Topology B** (shared `non-prod` + dedicated `prod`), strictly rejecting `env="shared"`.
 
-It deploys the core Document IA application runtime into the environment's isolated Kubernetes namespace (`docia-<env>`) provisioned by `stacks/cluster_addons` (on top of the Kapsule cluster provisioned by `stacks/cluster`):
+It deploys the core Document IA application runtime into the environment's isolated Kubernetes namespace (`docia-<env>`), which enforces **PodSecurityAdmission `restricted`** (`SEC-09`, via shared `PSA_RESTRICTED_LABELS` in `lib/infra_lib/k8s.py`) and is provisioned by `stacks/cluster_addons` (on top of the Kapsule cluster provisioned by `stacks/cluster`):
 
 1. **5 Role-Scoped Kubernetes Secrets + 3 Dedicated CA Secrets (Redis, PG Main, PG Analytics) + Private Registry Pull Secret** (`stacks/apps/secrets.py`): strictly compartmentalized per workload (`docia-api-secret`, `docia-worker-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-keda-redis-secret`), plus 3 dedicated CA Secrets (`docia-redis-ca-secret`, `docia-pg-main-ca-secret`, `docia-pg-analytics-ca-secret` — mounted **only** as read-only files at `/etc/ssl/redis/ca.crt`, `/etc/ssl/postgres/main/ca.crt`, and `/etc/ssl/postgres/analytics/ca.crt`, never injected into `os.environ` via `envFrom`) and `docia-registry-pull-secret` (`kubernetes.io/dockerconfigjson` targeting `BaseStackOutput.registry_endpoint`). Zero monolithic secret, zero plaintext credentials in Pod `env:` specs, and automatic SHA-256 rollout checksum annotations (`docia.beta.gouv.fr/secret-checksum`, `docia.beta.gouv.fr/redis-ca-checksum`, `docia.beta.gouv.fr/pg-main-ca-checksum`, and `docia.beta.gouv.fr/pg-analytics-ca-checksum`) on every applicable `PodTemplateSpec`.
 2. **Cilium / Kubernetes `NetworkPolicy` Defense-in-Depth** (`stacks/apps/network_policies.py`): namespace-wide `default-deny-all` (Ingress + Egress), `allow-coredns-egress` (UDP/TCP `:53` to `kube-system/kube-dns`), `allow-cert-manager-http01-solver` (Ingress TCP `:8089` from Traefik pods to ephemeral `acme.cert-manager.io/http01-solver: "true"` pods when `ingress_enabled=true`), 4 dedicated per-role Kubernetes `NetworkPolicy` objects (`api`, `worker`, `cron-ppi`, `cron-analytics`) with `/32`-pinned private data store egress and explicit private CIDR exclusions (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`) on public `:443` egress, plus a dedicated `CiliumNetworkPolicy` (`cnp-document-ia-worker-2ddoc-crl`, `cilium.io/v2`) allowing TCP `:80` egress on `document-ia-worker` **exclusively** via `toFQDNs` to the 8 ANTS 2D-Doc CRL Distribution Point hosts (keeping arbitrary cleartext `:80` egress blocked at the CNI layer). All `Deployment`, `CronJob`, and `Ingress` resources explicitly `depends_on` their respective `NetworkPolicy` / `CiliumNetworkPolicy` objects so no pod starts unfiltered.
@@ -43,7 +43,7 @@ flowchart TB
 
     KPROV["k8s.Provider<br/>(secret kubeconfig)"]
 
-    subgraph NS["Namespace docia-&lt;env&gt;"]
+    subgraph NS["Namespace docia-&lt;env&gt; (PodSecurityAdmission: restricted — SEC-09)"]
         SECS["5 Role-Scoped Secrets + 3 CA Secrets (Redis, PG Main, PG Analytics) + pull secret<br/>(SHA-256 rollout checksum per workload)"]
         NP["Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns · 4 role policies · CNP 2D-Doc CRL"]
         API["Deployment + Service<br/>document-ia-api (:8000 · 75s grace · api-system)"]
@@ -208,7 +208,7 @@ flowchart LR
     PUB["Public HTTPS (:443)<br/>0.0.0.0/0 EXCEPT RFC1918,<br/>CGNAT 100.64/10, 169.254/16"]
     CRL["8 ANTS 2D-Doc CRL Hosts (:80)<br/>CiliumNetworkPolicy toFQDNs"]
 
-    subgraph NS["Namespace docia-&lt;env&gt; (default-deny-all Ingress &amp; Egress)"]
+    subgraph NS["Namespace docia-&lt;env&gt; (PSA: restricted · default-deny-all Ingress &amp; Egress)"]
         API["document-ia-api (:8000)"]
         WRK["document-ia-worker"]
         PPI["CronJob: remove-ppi"]
@@ -225,6 +225,7 @@ flowchart LR
     API & WRK & PPI & ANA -.->|":53"| DNS
 ```
 
+- **Namespace PodSecurityAdmission (`SEC-09`)**: `docia-<env>` enforces `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` via shared `PSA_RESTRICTED_LABELS` (`lib/infra_lib/k8s.py`), rejecting any non-compliant pod at the Kubernetes API admission layer.
 - **Anti-SSRF Dual Layer on `document-ia-worker`**:
   1. Application layer (`SafeAsyncHTTPTransport`): blocks RFC 1918, CGNAT, Link-Local, loopback, and DNS rebinding for user-supplied `file_url`.
   2. Kernel/CNI layer (`netpol-document-ia-worker` + `cnp-document-ia-worker-2ddoc-crl`): allows private egress **exclusively** to `<pg_main_private_host>/32:5432` and `<redis_private_host>/32:6379`, excludes `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, and `169.254.0.0/16` from `:443` egress, and permits TCP `:80` egress **strictly** via Cilium `toFQDNs` to the 8 ANTS 2D-Doc CRL Distribution Point hosts (`crl.ants.gouv.fr`, `crl.pki-2ddoc.ariadnext.fr`, `pki-g2.ariadnext.fr`, `pki-g3.ariadnext.fr`, `crl.certigna.fr`, `crl.dhimyotis.com`, `pki2.sunnystamp.com`, `pki3.sunnystamp.com`) with Cilium DNS proxy interception on `kube-dns:53`. Zero ingress rules.
