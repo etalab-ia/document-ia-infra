@@ -34,6 +34,7 @@ def _setup_stubs(
     registry_endpoint: str = _DEFAULT_REGISTRY_ENDPOINT,
     digests: dict[str, str] | None = None,
     scw_secret_key: str | None = _SYNTHETIC_SCW_KEY,
+    fail_on_image: str | None = None,
 ) -> tuple[dict[str, str], Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -69,11 +70,22 @@ for idx, arg in enumerate(args):
         authfile = args[idx + 1]
 
 if authfile is not None:
-    st = os.stat(authfile)
+    auth_path = Path(authfile)
+    st = os.stat(auth_path)
+    dir_st = os.stat(auth_path.parent)
     mode = oct(stat.S_IMODE(st.st_mode))
-    content = Path(authfile).read_text(encoding="utf-8")
+    dir_mode = oct(stat.S_IMODE(dir_st.st_mode))
+    content = auth_path.read_text(encoding="utf-8")
     Path({json.dumps(str(auth_capture))}).write_text(
-        json.dumps({{"path": authfile, "mode": mode, "content": json.loads(content)}}),
+        json.dumps(
+            {{
+                "path": authfile,
+                "mode": mode,
+                "dir_path": str(auth_path.parent),
+                "dir_mode": dir_mode,
+                "content": json.loads(content),
+            }}
+        ),
         encoding="utf-8",
     )
 
@@ -82,6 +94,10 @@ ref = args[-1]
 without_scheme = ref.removeprefix("docker://")
 image_and_tag = without_scheme.rsplit("/", 1)[-1]
 image = image_and_tag.split(":", 1)[0]
+
+if image == {fail_on_image!r}:
+    print(f"Simulated skopeo error for {{image}}", file=sys.stderr)
+    sys.exit(1)
 
 digests = json.loads(Path({json.dumps(str(digest_map_file))}).read_text(encoding="utf-8"))
 if image not in digests:
@@ -201,12 +217,14 @@ def test_nominal_resolution_uses_secure_authfile_and_prints_yaml_and_pulumi_comm
         assert "--format" in call_args and "{{.Digest}}" in call_args
         assert call_args[-1] == f"docker://{_DEFAULT_REGISTRY_ENDPOINT}/{image}:v1.1.1"
 
-    # 2. Vérifier permissions 0600, contenu auth.json et nettoyage après sortie
+    # 2. Vérifier permissions 0700 (dir) / 0600 (auth.json), contenu et nettoyage après sortie
     captured = json.loads(auth_capture.read_text(encoding="utf-8"))
+    assert captured["dir_mode"] == "0o700"
     assert captured["mode"] == "0o600"
     expected_b64 = base64.b64encode(f"nologin:{_SYNTHETIC_SCW_KEY}".encode()).decode("ascii")
     assert captured["content"] == {"auths": {"rg.fr-par.scw.cloud": {"auth": expected_b64}}}
     assert not Path(captured["path"]).exists()
+    assert not Path(captured["dir_path"]).exists()
 
     # 3. Vérifier la sortie YAML + commandes `pulumi config set`
     assert '  apps:app_image_version: "v1.1.1"' in res.stdout
@@ -282,6 +300,26 @@ def test_invalid_registry_endpoint_fails_closed(tmp_path: Path, bad_endpoint: st
 
     assert res.returncode != 0
     assert not calls_log.exists()
+
+
+def test_skopeo_error_cleans_up_temp_dir_and_authfile(tmp_path: Path) -> None:
+    env, _, auth_capture = _setup_stubs(tmp_path, fail_on_image="document-ia-worker")
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT_PATH), "v1.1.1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert res.returncode != 0
+    assert "Simulated skopeo error for document-ia-worker" in res.stderr
+    captured = json.loads(auth_capture.read_text(encoding="utf-8"))
+    assert captured["dir_mode"] == "0o700"
+    assert captured["mode"] == "0o600"
+    assert not Path(captured["path"]).exists()
+    assert not Path(captured["dir_path"]).exists()
 
 
 def test_makefile_resolve_app_digests_requires_version() -> None:

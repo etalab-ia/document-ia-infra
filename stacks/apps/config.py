@@ -663,12 +663,19 @@ def resolve_workload_image(
                 f"Override d'image interdit pour {image_name!r} lorsque require_digest=True "
                 "(en production, utilisez app_image_version et *_image_digest)."
             )
+        if image_digest is not None:
+            raise ValueError(
+                f"Conflit de configuration pour {image_name!r} : override d'image et "
+                "'image_digest' sont mutuellement exclusifs."
+            )
         return _validate_image_override(override, image_name)
     clean_registry = registry_endpoint.strip().rstrip("/")
     if (
         not clean_registry
         or any(ch.isspace() for ch in clean_registry)
         or "://" in clean_registry
+        or "//" in clean_registry
+        or ".." in clean_registry
         or "@" in clean_registry
         or not _OCI_REPO_RE.fullmatch(clean_registry)
     ):
@@ -755,6 +762,12 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
                 raise ValueError(
                     f"{img_field} invalide : les overrides '*_image' sont interdits en production "
                     f"(utilisez 'app_image_version' avec '{digest_field}')."
+                )
+            if digest_val is not None:
+                raise ValueError(
+                    f"{img_field} et {digest_field} sont mutuellement exclusifs : "
+                    f"utilisez soit l'override '{img_field}', soit 'app_image_version' "
+                    f"avec '{digest_field}'."
                 )
             _validate_image_override(img_val, img_field)
         if digest_val is not None:

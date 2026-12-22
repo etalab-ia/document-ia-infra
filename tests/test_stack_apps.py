@@ -653,6 +653,33 @@ def test_apps_config_repr_hides_all_secrets() -> None:
             },
             "placeholder tout-zéro",
         ),
+        # SEC-10 : digests vides / blancs construits directement dans AppsStackConfig
+        ("staging", {"api_image_digest": ""}, "api_image_digest invalide"),
+        ("staging", {"worker_image_digest": "   "}, "worker_image_digest invalide"),
+        ("prod", {"remove_ppi_image_digest": ""}, "remove_ppi_image_digest invalide"),
+        ("prod", {"replicate_analytics_image_digest": "   "}, "replicate_analytics_image_digest"),
+        # SEC-10 : exclusion mutuelle *_image / *_image_digest en non-prod
+        (
+            "staging",
+            {
+                "api_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:staging-1"
+                ),
+                "api_image_digest": "sha256:" + "a" * 64,
+            },
+            "api_image et api_image_digest sont mutuellement exclusifs",
+        ),
+        (
+            "sandbox",
+            {
+                "worker_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-worker"
+                    "@sha256:" + "b" * 64
+                ),
+                "worker_image_digest": "sha256:" + "c" * 64,
+            },
+            "worker_image et worker_image_digest sont mutuellement exclusifs",
+        ),
     ],
 )
 def test_validate_apps_config_rejects_invalid_configs(
@@ -787,11 +814,23 @@ def test_resolve_api_hostname_and_image_overrides() -> None:
             digest,
             require_digest=True,
         )
+    # Exclusion mutuelle override + image_digest en non-prod (`require_digest=False`)
+    with pytest.raises(ValueError, match="mutuellement exclusifs"):
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            pinned,
+            digest,
+            require_digest=False,
+        )
     for bad_registry in (
         "",
         "https://rg.fr-par.scw.cloud/registry-documentia-shared",
         "rg.fr-par.scw.cloud/registry@sha256:" + "a" * 64,
         "rg.fr-par.scw.cloud/bad space",
+        "rg.fr-par.scw.cloud/../escape",
+        "rg.fr-par.scw.cloud//registry-documentia-shared",
     ):
         with pytest.raises(ValueError, match="registry_endpoint invalide"):
             resolve_workload_image(bad_registry, "document-ia-api", "v1.1.1", None, digest)
