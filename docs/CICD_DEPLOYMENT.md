@@ -34,6 +34,9 @@ This document describes the automated continuous deployment (CD) architecture fo
 | **Sandbox** | `release` (`published`) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)-sandbox$` + ancestor of `origin/sandbox` | `sandbox` | `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps` (`env=sandbox`) | `docia-arc-sandbox` (`cluster_addons`, `postgres_main`, `apps`) |
 | **Shared + Prod + dbt + metabase** | `release` (`published`, non-draft, non-prerelease) | `^v(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$` + ancestor of `origin/main` | `production` | **1. `shared`**: `base` → (`analytics` ∥ `observability`) → `postgres_analytics`<br>**2. `prod`**: `network` → (`data` ∥ (`cluster` → `cluster_addons`)) → `postgres_main` → `apps`<br>**3. `dbt` & `metabase` (`shared`)**: `dbt` ∥ `metabase` (depend on `postgres_analytics`, `network/prod`, `cluster/prod`, `cluster_addons/prod`) | `docia-arc-prod` (`postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, `metabase`) |
 
+> **Production release prerequisite (`SEC-10` — Fail-closed `@sha256:` digest pinning)**:
+> Because `deploy-prod.yml` automatically deploys `stacks/apps` (`env=prod`) when a GitHub Release `vX.Y.Z` is published, the 4 `apps:*_image_digest` keys in `stacks/apps/Pulumi.prod.yaml` **must** be resolved via `make resolve-app-digests version=vX.Y.Z` and committed to `main` **before** publishing the `vX.Y.Z` release (otherwise `deploy-prod.yml` fails closed at plan-time on `stacks/apps`).
+
 ### ARC Runner Isolation & Accepted Residual Risk (`SEC-02`)
 
 - **Strict environment boundary (`production` secrets never touch `staging`)**:

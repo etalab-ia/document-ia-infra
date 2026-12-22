@@ -237,7 +237,8 @@ flowchart LR
 | Parameter | `staging` | `sandbox` | `prod` |
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
-| `apps:app_image_version` | `staging-372ed6e` *(pinned `@sha256:...` digests)* | `sandbox-739120f` | `v1.1.1` |
+| `apps:app_image_version` | `staging-372ed6e` *(currently overridden per workload via `apps:*_image` pinned `@sha256:...`)* | `sandbox-739120f` | `v1.1.1` |
+| `apps:*_image_digest` (4 workloads) | Optional *(mutually exclusive with `apps:*_image` overrides; `staging` currently uses `@sha256:...` `apps:*_image` overrides)* | Optional *(mutually exclusive with `apps:*_image` overrides)* | **Mandatory** (`^sha256:[0-9a-f]{64}$`, `*_image` overrides forbidden — `SEC-10`) |
 | `apps:pg_ssl_mode` | `verify-ca` | `verify-ca` | `verify-ca` |
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
 | `apps:event_consumer_group` | `document-ia-worker-workflow` | `document-ia-worker-workflow` | `document-ia-worker-workflow` |
@@ -272,8 +273,14 @@ class AppsStackOutput(TypedDict):
 ### 7.1 Initial Deployment (`staging`, `sandbox`, `prod`)
 1. Ensure Layers 0 → 3 (`base`, `network`, `analytics`, `postgres_analytics`, `data`, `cluster`) are deployed for the target environment.
 2. Push all 4 core OCI images (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`) with tag `apps:app_image_version` (e.g. `v1.1.1`) to `rg.fr-par.scw.cloud/registry-documentia-shared`.
-3. Configure all encrypted secrets in `stacks/apps/Pulumi.<env>.yaml` following [Section 3](#3-secret-generation--encryption-guide-pulumi-config-set---secret).
-4. Configure the target domain when ready (e.g. future `*.numerique.gouv.fr` domain):
+3. **(`prod` mandatory — `SEC-10`)** Resolve and populate the 4 `apps:*_image_digest` keys in `stacks/apps/Pulumi.prod.yaml` before running `make preview stack=apps env=prod` (otherwise Pulumi fails closed at plan-time):
+   ```bash
+   make resolve-app-digests version=<tag>
+   # Paste the 4 `apps:*_image_digest` keys into stacks/apps/Pulumi.prod.yaml
+   # (or run the printed `pulumi -C stacks/apps config set --stack prod ...` commands)
+   ```
+4. Configure all encrypted secrets in `stacks/apps/Pulumi.<env>.yaml` following [Section 3](#3-secret-generation--encryption-guide-pulumi-config-set---secret).
+5. Configure the target domain when ready (e.g. future `*.numerique.gouv.fr` domain):
    ```bash
    pulumi -C stacks/apps config set --stack <env> apps:base_domain "<target-domain>"
    # Or override API hostname individually:
@@ -281,20 +288,53 @@ class AppsStackOutput(TypedDict):
    # Or deploy workloads before DNS cutover without Ingress:
    # pulumi -C stacks/apps config set --stack <env> apps:ingress_enabled false
    ```
-5. Validate and deploy:
+6. Validate and deploy:
    ```bash
    make check && make gitleaks
    make preview stack=apps env=<env>
    make up stack=apps env=<env>
    ```
 
-### 7.2 Upgrading Application Images (Single Version Bump)
-Because all 4 core images share `apps:app_image_version`, upgrading an environment is a single configuration update:
+### 7.2 Upgrading Application Images & Immutable Digest Pinning (`SEC-10`)
+All 4 core workloads (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`) share `apps:app_image_version` and support immutable `@sha256:...` digest pinning via:
+- `apps:api_image_digest`
+- `apps:worker_image_digest`
+- `apps:remove_ppi_image_digest`
+- `apps:replicate_analytics_image_digest`
+
+**Security policy (fail-closed, `SEC-10`)**:
+- **`prod` (`ctx.is_prod=True`)**: All 4 `*_image_digest` keys are **mandatory** (`^sha256:[0-9a-f]{64}$`, all-zero placeholder `sha256:000...` rejected). Every workload image resolves to `<registry>/<image>:<app_image_version>@sha256:<64hex>`. Explicit `*_image` overrides (`apps:api_image`, etc.) are **forbidden** in `prod` to guarantee a single auditable source of truth in `registry-documentia-shared`.
+- **`staging` / `sandbox` (`ctx.is_prod=False`)**: `*_image_digest` keys remain optional (validated and appended as `@sha256:...` whenever provided). Explicit `*_image` overrides remain permitted for targeted rollouts (with an explicit tag `!= latest` or `@sha256:...`, non-placeholder), but **`apps:<workload>_image` and `apps:<workload>_image_digest` are strictly mutually exclusive** for the same workload (`validate_apps_config` and `resolve_workload_image` raise `ValueError` if both are set — remove any `apps:*_image` override before switching a workload to `apps:*_image_digest`). Tag `:latest` is always rejected at plan-time.
+
+**Resolving digests for a release tag** (read-only helper using `skopeo inspect --override-os linux --override-arch amd64` with an ephemeral `chmod 600` authfile inside `nix develop`):
+```bash
+# Print ready-to-paste YAML block and `pulumi config set` commands for the 4 workloads
+make resolve-app-digests version=v1.1.1
+```
+
+**Full `prod` upgrade procedure (`SEC-10`)**:
+```bash
+# 1. Resolve immutable linux/amd64 digests from registry-documentia-shared
+make resolve-app-digests version=vX.Y.Z
+
+# 2. Update the 5 keys (apps:app_image_version + 4 apps:*_image_digest) in stacks/apps/Pulumi.prod.yaml
+#    (or run the printed `pulumi -C stacks/apps config set --stack prod ...` commands):
+pulumi -C stacks/apps config set --stack prod apps:app_image_version "vX.Y.Z"
+pulumi -C stacks/apps config set --stack prod apps:api_image_digest "sha256:<api-digest>"
+pulumi -C stacks/apps config set --stack prod apps:worker_image_digest "sha256:<worker-digest>"
+pulumi -C stacks/apps config set --stack prod apps:remove_ppi_image_digest "sha256:<remove-ppi-digest>"
+pulumi -C stacks/apps config set --stack prod apps:replicate_analytics_image_digest "sha256:<replicate-analytics-digest>"
+
+# 3. Preview and deploy (or commit to main before publishing the vX.Y.Z GitHub Release)
+make preview stack=apps env=prod
+make up stack=apps env=prod
+```
+
+In `staging` / `sandbox`, upgrading without digest pinning remains a single version bump:
 ```bash
 pulumi -C stacks/apps config set --stack staging apps:app_image_version "v1.1.1"
 make up stack=apps env=staging
 ```
-For targeted rollouts or immutable digest pinning on a single workload, set an explicit override (`apps:api_image`, `apps:worker_image`, `apps:remove_ppi_image`, `apps:replicate_analytics_image`) with a full OCI reference (`rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api@sha256:...`). Tag `:latest` is rejected at plan-time.
 
 ### 7.3 Zero-Downtime Secret Rotation
 Updating any secret via `pulumi -C stacks/apps config set --stack <env> --secret apps:<key>` automatically updates the SHA-256 annotation `docia.beta.gouv.fr/secret-checksum` (or `docia.beta.gouv.fr/redis-ca-checksum` when the Redis CA rotates) on the affected `PodTemplateSpec`s during `make up stack=apps env=<env>`, triggering a clean Kubernetes rolling update without exposing secret values in annotations.
@@ -318,7 +358,10 @@ kubectl -n docia-staging create job --from=cronjob/remove-ppi smoke-remove-ppi
 kubectl -n docia-staging create job --from=cronjob/replicate-analytics smoke-replicate-analytics
 kubectl -n docia-staging wait --for=condition=complete --timeout=300s job/smoke-remove-ppi job/smoke-replicate-analytics
 
-# 5. Idempotence check (must show 0 diff) & kubeconfig cleanup
+# 5. (`prod` — SEC-10) Confirm 100 % of application containers run immutable @sha256: digests
+kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}' | tr ' ' '\n'
+
+# 6. Idempotence check (must show 0 diff) & kubeconfig cleanup
 make preview stack=apps env=staging
 rm -f "${KUBECONFIG}"
 ```

@@ -4,7 +4,7 @@ version ?=
 app ?=
 limit ?= 20
 
-.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase mirror-oauth2-proxy registry-tags lint format-check typecheck test gitleaks check
+.PHONY: help bootstrap stack-init stack-order preview up refresh destroy output mirror-metabase mirror-oauth2-proxy resolve-app-digests registry-tags lint format-check typecheck test gitleaks check
 .DEFAULT_GOAL := help
 
 help: ## Affiche cette aide
@@ -98,11 +98,12 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/network (network_env), stacks/postgres_analytics (shared),"
 	@echo "           │               stacks/data (env), stacks/cluster (cluster_env), stacks/cluster_addons (cluster_env)"
 	@echo "           ├── 8 Secrets K8s (5 par rôle + 3 CA volume seul) + pull secret Scaleway, NetworkPolicies Cilium,"
-	@echo "           │   Deployments API/Worker/Evals, KEDA Redis TLS, 2 CronJobs, Ingress TLS 1.3"
+	@echo "           │   Deployments API/Worker/Evals, KEDA Redis TLS, 2 CronJobs, Ingress TLS 1.3, digests @sha256 prod (SEC-10)"
 	@echo "           └── Commandes :"
 	@echo "                 make up stack=apps env=staging"
 	@echo "                 make up stack=apps env=sandbox"
-	@echo "                 make up stack=apps env=prod        # API 1 replica (AUTO_MIGRATE), KEDA 2..5, Ingress TLS"
+	@echo "                 make resolve-app-digests version=v1.1.1 # Prérequis prod (SEC-10) : 4 digests @sha256 dans Pulumi.prod.yaml"
+	@echo "                 make up stack=apps env=prod             # API 1 replica (AUTO_MIGRATE), KEDA 2..5, Ingress TLS"
 	@echo ""
 	@echo "  Layer 4B (singleton, K8s API :6443 / ARC CI) : stacks/dbt (env=shared)"
 	@echo "           ├── Dépend de : stacks/base (shared), stacks/postgres_analytics (shared),"
@@ -192,6 +193,10 @@ mirror-metabase: ## Miroire l'image Metabase (linux/amd64) vers le registry priv
 mirror-oauth2-proxy: ## Miroire l'image oauth2-proxy (linux/amd64) vers le registry privé Scaleway (version=vX.Y.Z)
 	@if [ -z "$(version)" ]; then echo "Usage: make mirror-oauth2-proxy version=v7.15.5" >&2; exit 1; fi
 	@bash scripts/mirror_oauth2_proxy.sh "$(version)"
+
+resolve-app-digests: ## Résout en lecture seule les 4 digests OCI (linux/amd64) de stacks/apps (version=vX.Y.Z)
+	@if [ -z "$(version)" ]; then echo "Usage: make resolve-app-digests version=v1.1.1" >&2; exit 1; fi
+	@bash scripts/resolve_app_digests.sh "$(version)"
 
 registry-tags: ## Liste les tags et digests d'un sous-projet dans le registry (app=api|worker|eval|dbt|remove-ppi|replicate-analytics [limit=20])
 	@if [ -z "$(app)" ]; then echo "Usage: make registry-tags app=<api|worker|eval|dbt|remove-ppi|replicate-analytics> [limit=20]" >&2; exit 1; fi

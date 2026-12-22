@@ -14,6 +14,7 @@ This document defines the security boundaries, secret lifecycle, host isolation 
    * During `scripts/bootstrap.sh`, the generated passphrase is written to a `0700`/`0600` temporary JSON file (cleaned via `trap EXIT`) and uploaded using `scw secret version create ... data=@<file>` so it never appears in `ps` output or terminal logs.
    * `scripts/load_env.sh` logs only **key names** loaded from Secret Manager, never values.
    * Secret Manager key/value parsing avoids `eval`, validates environment variable names against `^[A-Z_][A-Z0-9_]*$`, and passes pairs NUL-delimited from Python.
+   * `scripts/resolve_app_digests.sh` and `scripts/mirror_metabase.sh` generate an ephemeral `chmod 600` `auth.json` inside a `0700` temporary directory via `jq` + `env.SCW_SECRET_KEY` (cleaned up on `EXIT`/`INT`/`TERM`) so `SCW_SECRET_KEY` is never exposed in `ps` process arguments.
 5. **Strict cross-stack separation (`stack_data` vs. `stack_secrets`)**:
    * Non-sensitive network and resource coordinates are exported under `STACK_DATA_KEY` (`"stack_data"`) via `infra_lib.export_stack_data(...)` and consumed via `infra_lib.get_stack_data(project_name, env)`.
    * Infra-generated credentials (database/Redis passwords, S3 IAM keys, Cockpit tokens, kubeconfig) are strictly exported under `STACK_SECRETS_KEY` (`"stack_secrets"`) via `infra_lib.export_stack_secrets(...)`, which unconditionally wraps the payload in `pulumi.Output.secret(...)` so values are encrypted in the S3 state backend and masked as `[secret]` in `pulumi preview` / `pulumi stack output`.

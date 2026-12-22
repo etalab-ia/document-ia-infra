@@ -338,20 +338,35 @@ def build_apps_stack(
         kubeconfig=kubeconfig_secret,
     )
 
-    # 3. Résolution des références d'images OCI (registry Scaleway + version unique ou override)
+    # 3. Résolution des références d'images OCI (registry Scaleway + version + digest ou override)
     api_image = registry_endpoint.apply(
         lambda ep: resolve_workload_image(
-            ep, "document-ia-api", cfg.app_image_version, cfg.api_image
+            ep,
+            "document-ia-api",
+            cfg.app_image_version,
+            cfg.api_image,
+            cfg.api_image_digest,
+            require_digest=ctx.is_prod,
         )
     )
     worker_image = registry_endpoint.apply(
         lambda ep: resolve_workload_image(
-            ep, "document-ia-worker", cfg.app_image_version, cfg.worker_image
+            ep,
+            "document-ia-worker",
+            cfg.app_image_version,
+            cfg.worker_image,
+            cfg.worker_image_digest,
+            require_digest=ctx.is_prod,
         )
     )
     remove_ppi_image = registry_endpoint.apply(
         lambda ep: resolve_workload_image(
-            ep, "document-ia-remove-ppi", cfg.app_image_version, cfg.remove_ppi_image
+            ep,
+            "document-ia-remove-ppi",
+            cfg.app_image_version,
+            cfg.remove_ppi_image,
+            cfg.remove_ppi_image_digest,
+            require_digest=ctx.is_prod,
         )
     )
     replicate_analytics_image = registry_endpoint.apply(
@@ -360,6 +375,8 @@ def build_apps_stack(
             "document-ia-replicate-analytics",
             cfg.app_image_version,
             cfg.replicate_analytics_image,
+            cfg.replicate_analytics_image_digest,
+            require_digest=ctx.is_prod,
         )
     )
 

@@ -133,6 +133,10 @@ def _valid_apps_config(env: str = "staging", **overrides: Any) -> AppsStackConfi
         "rate_limit_requests_per_day": 5000 if is_prod else 1000,
         "keda_min_replicas": 2 if is_prod else 1,
         "keda_max_replicas": 5 if is_prod else 3,
+        "api_image_digest": ("sha256:" + "1" * 64) if is_prod else None,
+        "worker_image_digest": ("sha256:" + "2" * 64) if is_prod else None,
+        "remove_ppi_image_digest": ("sha256:" + "3" * 64) if is_prod else None,
+        "replicate_analytics_image_digest": ("sha256:" + "4" * 64) if is_prod else None,
     }
     defaults.update(overrides)
     return AppsStackConfig(**defaults)
@@ -572,6 +576,110 @@ def test_apps_config_repr_hides_all_secrets() -> None:
             {"worker_drain_timeout_s": 180.0, "worker_shutdown_timeout_s": 170.0},
             "worker_shutdown_timeout_s doit être >= worker_drain_timeout_s",
         ),
+        # SEC-10 : digests obligatoires et overrides *_image interdits en prod
+        ("prod", {"api_image_digest": None}, "api_image_digest manquant"),
+        ("prod", {"worker_image_digest": None}, "worker_image_digest manquant"),
+        ("prod", {"remove_ppi_image_digest": None}, "remove_ppi_image_digest manquant"),
+        (
+            "prod",
+            {"replicate_analytics_image_digest": None},
+            "replicate_analytics_image_digest manquant",
+        ),
+        (
+            "prod",
+            {"api_image": "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.1.1"},
+            "api_image invalide : les overrides",
+        ),
+        (
+            "prod",
+            {
+                "api_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api"
+                    "@sha256:" + "a" * 64
+                )
+            },
+            "api_image invalide : les overrides",
+        ),
+        (
+            "prod",
+            {
+                "worker_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-worker"
+                    "@sha256:" + "b" * 64
+                )
+            },
+            "worker_image invalide : les overrides",
+        ),
+        (
+            "prod",
+            {
+                "remove_ppi_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-remove-ppi"
+                    "@sha256:" + "c" * 64
+                )
+            },
+            "remove_ppi_image invalide : les overrides",
+        ),
+        (
+            "prod",
+            {
+                "replicate_analytics_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-replicate-analytics"
+                    "@sha256:" + "d" * 64
+                )
+            },
+            "replicate_analytics_image invalide : les overrides",
+        ),
+        # SEC-10 : digests mal formés ou placeholder tout-zéro rejetés dans tous les environnements
+        ("staging", {"api_image_digest": "sha256:" + "A" * 64}, "api_image_digest invalide"),
+        ("prod", {"api_image_digest": "sha256:" + "A" * 64}, "api_image_digest invalide"),
+        ("staging", {"worker_image_digest": "md5:" + "a" * 64}, "worker_image_digest invalide"),
+        ("sandbox", {"remove_ppi_image_digest": "sha256:" + "a" * 63}, "remove_ppi_image_digest"),
+        (
+            "prod",
+            {"replicate_analytics_image_digest": "sha256:" + "g" * 64},
+            "replicate_analytics_image_digest invalide",
+        ),
+        ("staging", {"api_image_digest": "sha256:" + "0" * 64}, "placeholder tout-zéro"),
+        ("sandbox", {"worker_image_digest": "sha256:" + "0" * 64}, "placeholder tout-zéro"),
+        ("prod", {"remove_ppi_image_digest": "sha256:" + "0" * 64}, "placeholder tout-zéro"),
+        (
+            "staging",
+            {
+                "api_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api"
+                    "@sha256:" + "0" * 64
+                )
+            },
+            "placeholder tout-zéro",
+        ),
+        # SEC-10 : digests vides / blancs construits directement dans AppsStackConfig
+        ("staging", {"api_image_digest": ""}, "api_image_digest invalide"),
+        ("staging", {"worker_image_digest": "   "}, "worker_image_digest invalide"),
+        ("prod", {"remove_ppi_image_digest": ""}, "remove_ppi_image_digest invalide"),
+        ("prod", {"replicate_analytics_image_digest": "   "}, "replicate_analytics_image_digest"),
+        # SEC-10 : exclusion mutuelle *_image / *_image_digest en non-prod
+        (
+            "staging",
+            {
+                "api_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:staging-1"
+                ),
+                "api_image_digest": "sha256:" + "a" * 64,
+            },
+            "api_image et api_image_digest sont mutuellement exclusifs",
+        ),
+        (
+            "sandbox",
+            {
+                "worker_image": (
+                    "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-worker"
+                    "@sha256:" + "b" * 64
+                ),
+                "worker_image_digest": "sha256:" + "c" * 64,
+            },
+            "worker_image et worker_image_digest sont mutuellement exclusifs",
+        ),
     ],
 )
 def test_validate_apps_config_rejects_invalid_configs(
@@ -655,6 +763,100 @@ def test_resolve_api_hostname_and_image_overrides() -> None:
         )
         == pinned
     )
+    # Avec image_digest : format `<registry>/<image>:<version>@<digest>`
+    assert (
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            None,
+            digest,
+        )
+        == f"rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.1.1@{digest}"
+    )
+    # Sans digest en non-prod (`require_digest=False`) : `<registry>/<image>:<version>`
+    assert (
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "staging-372ed6e",
+            None,
+        )
+        == "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:staging-372ed6e"
+    )
+    # `require_digest=True` : accepte `image_digest`, rejette absence de digest et tout override
+    assert (
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            None,
+            digest,
+            require_digest=True,
+        )
+        == f"rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.1.1@{digest}"
+    )
+    with pytest.raises(ValueError, match="Digest OCI '@sha256:...' obligatoire"):
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            None,
+            None,
+            require_digest=True,
+        )
+    with pytest.raises(ValueError, match="Override d'image interdit"):
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            pinned,
+            digest,
+            require_digest=True,
+        )
+    # Exclusion mutuelle override + image_digest en non-prod (`require_digest=False`)
+    with pytest.raises(ValueError, match="mutuellement exclusifs"):
+        resolve_workload_image(
+            "rg.fr-par.scw.cloud/registry-documentia-shared",
+            "document-ia-api",
+            "v1.1.1",
+            pinned,
+            digest,
+            require_digest=False,
+        )
+    for bad_registry in (
+        "",
+        "https://rg.fr-par.scw.cloud/registry-documentia-shared",
+        "rg.fr-par.scw.cloud/registry@sha256:" + "a" * 64,
+        "rg.fr-par.scw.cloud/bad space",
+        "rg.fr-par.scw.cloud/../escape",
+        "rg.fr-par.scw.cloud//registry-documentia-shared",
+    ):
+        with pytest.raises(ValueError, match="registry_endpoint invalide"):
+            resolve_workload_image(bad_registry, "document-ia-api", "v1.1.1", None, digest)
+
+
+def test_staging_and_sandbox_accept_optional_digests_and_pin_when_provided() -> None:
+    """`staging` et `sandbox` tolèrent l'absence de digest mais épinglent si renseignés."""
+    for env in ("staging", "sandbox"):
+        ctx = _apps_context(env)
+        cfg_without = _valid_apps_config(env)
+        assert validate_apps_config(ctx, cfg_without).endswith("document-ia.beta.gouv.fr")
+
+        d_api = "sha256:" + "a" * 64
+        cfg_with = _valid_apps_config(env, api_image_digest=d_api)
+        assert validate_apps_config(ctx, cfg_with).endswith("document-ia.beta.gouv.fr")
+        assert (
+            resolve_workload_image(
+                "rg.fr-par.scw.cloud/registry-documentia-shared",
+                "document-ia-api",
+                cfg_with.app_image_version,
+                cfg_with.api_image,
+                cfg_with.api_image_digest,
+                require_digest=ctx.is_prod,
+            )
+            == f"rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:v1.1.1@{d_api}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1600,8 +1802,36 @@ def test_build_apps_stack_prod_sizing_and_apex_hostname() -> None:
         assert api_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] == "300"
         assert api_env["RATE_LIMIT_REQUESTS_PER_DAY"] == "5000"
 
+        expected_prefix = "rg.fr-par.scw.cloud/registry-documentia-shared"
+        assert (
+            api_dep["spec"]["template"]["spec"]["containers"][0]["image"]
+            == f"{expected_prefix}/document-ia-api:v1.1.1@{cfg.api_image_digest}"
+        )
+
         worker_dep = deps["document-ia-worker"]
         assert worker_dep["spec"]["replicas"] == 2
+        assert (
+            worker_dep["spec"]["template"]["spec"]["containers"][0]["image"]
+            == f"{expected_prefix}/document-ia-worker:v1.1.1@{cfg.worker_image_digest}"
+        )
+
+        cronjobs = {
+            r.inputs["metadata"]["name"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:batch/v1:CronJob")
+        }
+        assert (
+            cronjobs["remove-ppi"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][
+                0
+            ]["image"]
+            == f"{expected_prefix}/document-ia-remove-ppi:v1.1.1@{cfg.remove_ppi_image_digest}"
+        )
+        assert (
+            cronjobs["replicate-analytics"]["spec"]["jobTemplate"]["spec"]["template"]["spec"][
+                "containers"
+            ][0]["image"]
+            == f"{expected_prefix}/document-ia-replicate-analytics:v1.1.1"
+            f"@{cfg.replicate_analytics_image_digest}"
+        )
 
         so = mocks.resources_by_type("kubernetes:keda.sh/v1alpha1:ScaledObject")[0].inputs
         assert so["spec"]["minReplicaCount"] == 2
@@ -1918,6 +2148,28 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     if ctx.is_prod:
         assert cfg.api_replicas == 1
         assert cfg.keda_min_replicas == 2
+        prod_digests = (
+            cfg.api_image_digest,
+            cfg.worker_image_digest,
+            cfg.remove_ppi_image_digest,
+            cfg.replicate_analytics_image_digest,
+        )
+        if any(d is None for d in prod_digests):
+            # Garde-fou SEC-10 fail-closed actif tant que les 4 digests prod ne sont pas renseignés
+            with pytest.raises(ValueError, match="image_digest manquant"):
+                validate_apps_config(ctx, cfg)
+            stripped_with_digests = dict(stripped)
+            stripped_with_digests.setdefault("api_image_digest", "sha256:" + "1" * 64)
+            stripped_with_digests.setdefault("worker_image_digest", "sha256:" + "2" * 64)
+            stripped_with_digests.setdefault("remove_ppi_image_digest", "sha256:" + "3" * 64)
+            stripped_with_digests.setdefault(
+                "replicate_analytics_image_digest", "sha256:" + "4" * 64
+            )
+            cfg = load_apps_config(
+                cast(pulumi.Config, _FakeConfig(stripped_with_digests, fake_secrets)),
+                env=env,
+                is_prod=ctx.is_prod,
+            )
     api_host = validate_apps_config(ctx, cfg)
     assert api_host.endswith("document-ia.beta.gouv.fr")
 
