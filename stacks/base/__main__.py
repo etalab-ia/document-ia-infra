@@ -299,6 +299,21 @@ def _build_state_bucket_policy_json(
                 "Action": list(_STATE_BUCKET_OBJECT_ACTIONS),
                 "Resource": [f"{bucket_name}/*"],
             },
+            {
+                "Sid": "DenyInsecureTransport",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "s3:*",
+                "Resource": [
+                    bucket_name,
+                    f"{bucket_name}/*",
+                ],
+                "Condition": {
+                    "Bool": {
+                        "aws:SecureTransport": "false",
+                    }
+                },
+            },
         ],
     }
     return json.dumps(policy, indent=2)

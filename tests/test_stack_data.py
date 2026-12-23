@@ -485,10 +485,25 @@ def test_build_data_stack_staging_topology_a() -> None:
                         "documents-documentia-staging",
                         "documents-documentia-staging/*",
                     ],
-                }
+                },
+                {
+                    "Sid": "DenyInsecureTransport",
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "s3:*",
+                    "Resource": [
+                        "documents-documentia-staging",
+                        "documents-documentia-staging/*",
+                    ],
+                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                },
             ],
         }
-        assert all(stmt["Effect"] != "Deny" for stmt in policy_doc["Statement"])
+        # Zéro Deny non conditionné : seul DenyInsecureTransport (aws:SecureTransport=false)
+        deny_stmts = [stmt for stmt in policy_doc["Statement"] if stmt["Effect"] == "Deny"]
+        assert len(deny_stmts) == 1
+        assert deny_stmts[0]["Sid"] == "DenyInsecureTransport"
+        assert deny_stmts[0]["Condition"] == {"Bool": {"aws:SecureTransport": "false"}}
 
         # 2. Main PostgreSQL 16 (RandomPasswords URL-safe sans '#', IPAM, ACL vide, users+priv)
         expected_specials = {

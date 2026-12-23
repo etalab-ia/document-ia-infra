@@ -29,6 +29,8 @@ from apps.ingress import (
     TLS_OPTION_NAME,
 )
 from apps.network_policies import (
+    CRON_ANALYTICS_EGRESS_CNP_NAME,
+    CRON_PPI_EGRESS_CNP_NAME,
     PRIVATE_EGRESS_EXCEPT_CIDRS,
     TWO_D_DOC_CRL_HOSTS,
     WORKER_2DDOC_CRL_CNP_NAME,
@@ -1535,22 +1537,25 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
                         return set(ip_block.get("except", []))
             return set()
 
-        # pg-analytics (/32) autorisé UNIQUEMENT sur cron-replicate-analytics
-        for role_np in (
-            "netpol-document-ia-api",
-            "netpol-document-ia-worker",
-            "netpol-cron-remove-ppi",
-            "netpol-cron-replicate-analytics",
-        ):
+        # Egress HTTPS 0.0.0.0/0 conservé sur api et worker uniquement (hors CIDRs privés)
+        for role_np in ("netpol-document-ia-api", "netpol-document-ia-worker"):
             assert _public_excepts(role_np) == set(PRIVATE_EGRESS_EXCEPT_CIDRS), (
                 f"CIDRs privés non exclus sur {role_np}"
             )
-            if role_np == "netpol-cron-replicate-analytics":
-                assert "172.16.0.10/32" in _egress_cidrs(role_np)
-            else:
-                assert "172.16.0.10/32" not in _egress_cidrs(role_np), (
-                    f"Violation isolation pg-analytics sur {role_np}"
-                )
+            assert "172.16.0.10/32" not in _egress_cidrs(role_np), (
+                f"Violation isolation pg-analytics sur {role_np}"
+            )
+
+        # CronJobs : ZERO egress 0.0.0.0/0 / :443 en K8s NetPol (remplacé par CNP FQDN Loki)
+        for cron_np in ("netpol-cron-remove-ppi", "netpol-cron-replicate-analytics"):
+            assert "0.0.0.0/0" not in _egress_cidrs(cron_np), (
+                f"Egress 0.0.0.0/0 interdit sur {cron_np}"
+            )
+            assert 443 not in _egress_ports(cron_np), (
+                f"Egress :443 générique interdit sur {cron_np}"
+            )
+        assert "172.16.0.10/32" not in _egress_cidrs("netpol-cron-remove-ppi")
+        assert "172.16.0.10/32" in _egress_cidrs("netpol-cron-replicate-analytics")
 
         # Redis autorisé uniquement sur api et worker
         assert "172.16.4.20/32" in _egress_cidrs("netpol-document-ia-api")
@@ -1561,18 +1566,17 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         # Worker K8s NetworkPolicy n'autorise PAS l'egress TCP :80 générique
         assert 80 not in _egress_ports("netpol-document-ia-worker")
 
-        # 6bis. CiliumNetworkPolicy 2D-Doc CRL pour document-ia-worker
-        cnps = mocks.resources_by_type("kubernetes:cilium.io/v2:CiliumNetworkPolicy")
-        assert len(cnps) == 1
-        cnp = cnps[0].inputs
-        assert cnp["metadata"]["name"] == WORKER_2DDOC_CRL_CNP_NAME
-        assert cnp["metadata"]["namespace"] == "docia-staging"
-        assert cnp["spec"]["endpointSelector"] == {
-            "matchLabels": {"app.kubernetes.io/name": "document-ia-worker"}
+        # 6bis. CiliumNetworkPolicies : 2D-Doc CRL (worker) + FQDN Loki (cron-ppi & cron-analytics)
+        cnps = {
+            r.inputs["metadata"]["name"]: r.inputs
+            for r in mocks.resources_by_type("kubernetes:cilium.io/v2:CiliumNetworkPolicy")
         }
-        cnp_egress = cnp["spec"]["egress"]
-        assert len(cnp_egress) == 2
-        assert cnp_egress[0] == {
+        assert set(cnps.keys()) == {
+            WORKER_2DDOC_CRL_CNP_NAME,
+            CRON_PPI_EGRESS_CNP_NAME,
+            CRON_ANALYTICS_EGRESS_CNP_NAME,
+        }
+        expected_dns_proxy_rule = {
             "toEndpoints": [
                 {
                     "matchLabels": {
@@ -1591,11 +1595,36 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
                 }
             ],
         }
+        cnp = cnps[WORKER_2DDOC_CRL_CNP_NAME]
+        assert cnp["metadata"]["namespace"] == "docia-staging"
+        assert cnp["spec"]["endpointSelector"] == {
+            "matchLabels": {"app.kubernetes.io/name": "document-ia-worker"}
+        }
+        cnp_egress = cnp["spec"]["egress"]
+        assert len(cnp_egress) == 2
+        assert cnp_egress[0] == expected_dns_proxy_rule
         assert cnp_egress[1] == {
             "toFQDNs": [{"matchName": host} for host in TWO_D_DOC_CRL_HOSTS],
             "toPorts": [{"ports": [{"port": "80", "protocol": "TCP"}]}],
         }
         assert len(TWO_D_DOC_CRL_HOSTS) == 8
+
+        for cnp_name, app_label in (
+            (CRON_PPI_EGRESS_CNP_NAME, "document-ia-remove-ppi"),
+            (CRON_ANALYTICS_EGRESS_CNP_NAME, "document-ia-replicate-analytics"),
+        ):
+            cron_cnp = cnps[cnp_name]
+            assert cron_cnp["metadata"]["namespace"] == "docia-staging"
+            assert cron_cnp["spec"]["endpointSelector"] == {
+                "matchLabels": {"app.kubernetes.io/name": app_label}
+            }
+            assert cron_cnp["spec"]["egress"] == [
+                expected_dns_proxy_rule,
+                {
+                    "toFQDNs": [{"matchName": "logs.cockpit.fr-par.scw.cloud"}],
+                    "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}],
+                },
+            ]
 
         # 7. Traefik v3 TLSOption (ANSSI), Middleware (Security Headers) & Ingress
         tls_options = mocks.resources_by_type("kubernetes:traefik.io/v1alpha1:TLSOption")

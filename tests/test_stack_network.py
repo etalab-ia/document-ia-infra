@@ -1130,6 +1130,10 @@ def test_bastion_host_key_provider_create_raises_after_exhausting_retries() -> N
     "bad_stdout",
     [
         "[198.51.100.10]:61000 ssh-dss AAAAB3NzaC1kc3MAAACBAMockWeakDsaHostKey0123456789==\n",
+        "[198.51.100.10]:61000 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDMockRsaHostKey0123456789==\n",
+        "[198.51.100.10]:61000 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYMockKey0123==\n",
+        "[198.51.100.10]:61000 ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQMockKey0123==\n",
+        "[198.51.100.10]:61000 ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjFMockKey0123==\n",
         f"[198.51.100.10]:61000 {_SAMPLE_ED25519_HOST_KEY} trailing-comment\n",
         f"[198.51.100.10]:61000\t{_SAMPLE_ED25519_HOST_KEY}\n",
         "[198.51.100.10]:61000 ssh-ed25519 short\n",

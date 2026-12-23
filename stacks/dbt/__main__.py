@@ -235,6 +235,7 @@ def build_dbt_stack(
         namespace_resource=namespace_resource,
         analytics_db_host=analytics_db_host,
         analytics_db_port=analytics_db_port,
+        loki_url=loki_url,
         k8s_provider=k8s_provider,
     )
 
@@ -350,6 +351,7 @@ def build_dbt_stack(
                 network_policies.default_deny_all,
                 network_policies.allow_coredns_egress,
                 network_policies.cron_dbt,
+                network_policies.cron_dbt_egress_fqdn,
             ],
         ),
     )

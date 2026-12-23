@@ -1,0 +1,16 @@
+# Configuration zizmor pour l'audit statique de `.github/` (SEC-13).
+# Chaque exception est strictement scopée au fichier concerné et justifiée.
+rules:
+  secrets-inherit:
+    ignore:
+      # Requis par GitHub Actions pour que les workflows réutilisables locaux du même dépôt
+      # accèdent aux secrets scopés par GitHub Environment (staging, sandbox, production).
+      - deploy-prod.yml
+      - deploy-sandbox.yml
+      - deploy-staging.yml
+  dangerous-triggers:
+    ignore:
+      # Workflow Robin durci : permissions: {} par défaut, restreint à OWNER/MEMBER/COLLABORATOR
+      # sur commande /robin, vérification fail-closed head.repo.full_name == github.repository
+      # (rejet des forks), zéro checkout de code non fiable.
+      - robin.yml

@@ -106,3 +106,21 @@ jobs:
       - name: Vérifier les sondes synthétiques et l'exclusion scopée .env.local.example
         run: |
           bash scripts/verify_gitleaks_synthetic.sh
+
+  zizmor:
+    name: zizmor (sécurité GitHub Actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        uses: ./.github/actions/install-zizmor
+
+      - name: Audit sécurité statique des workflows (.github/)
+        run: zizmor --offline --persona regular --min-severity medium .github/

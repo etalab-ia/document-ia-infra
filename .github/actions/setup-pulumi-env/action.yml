@@ -13,14 +13,15 @@ runs:
         python-version: '3.14'
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         version: "0.13.6"
         enable-cache: true
 
     - name: Install SHA-256 verified Pulumi CLI and Scaleway CLI (non-root)
       shell: bash
-      run: |
+      # Writes only trusted local runner paths (${RUNNER_TEMP}/docia-bin, embedded Node.js) to GITHUB_PATH.
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
 
         PULUMI_VERSION="3.280.0"

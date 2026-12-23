@@ -112,15 +112,7 @@ class BastionHostKeyProvider(pulumi.dynamic.ResourceProvider):
                 f"bastion_port hors plage pour BastionHostKey (1..65535 attendu, reçu : {port!r})."
             )
 
-        allowed_key_types = frozenset(
-            {
-                "ssh-ed25519",
-                "ecdsa-sha2-nistp256",
-                "ecdsa-sha2-nistp384",
-                "ecdsa-sha2-nistp521",
-                "ssh-rsa",
-            }
-        )
+        allowed_key_types = frozenset({"ssh-ed25519"})
         base64_re = re.compile(r"^[A-Za-z0-9+/]{16,}={0,2}$")
         max_attempts = max(1, int(self.max_attempts))
         retry_delay = max(0.0, float(self.retry_delay_seconds))

@@ -429,6 +429,7 @@ def build_apps_stack(
         redis_port=redis_port,
         analytics_db_host=analytics_db_host,
         analytics_db_port=analytics_db_port,
+        loki_url=loki_url,
         ingress_enabled=cfg.ingress_enabled,
         k8s_provider=k8s_provider,
     )

@@ -36,7 +36,7 @@ To eliminate public `0.0.0.0/0` exposure on Kapsule Kubernetes API servers (`:64
 3. **Automated TLS (`cert-manager`)**: pinned Helm chart **`cert-manager` `v1.21.3`** (`crds.enabled=true`, `crds.keep=true`, `global.nodeSelector: {"workload": "api-system"}`) plus ACME **HTTP-01** `ClusterIssuer` **`letsencrypt-prod`** (`depends_on=[cert_manager_release]`, `ingressClassName: traefik`). An optional `letsencrypt-staging` `ClusterIssuer` can be toggled via config (`cluster_addons:cert_manager_enable_staging_issuer`, `false` by default).
 4. **KEDA Operator**: pinned Helm chart **`keda` `2.21.1`** in namespace `keda` (`nodeSelector: {"workload": "api-system"}`), installing `ScaledObject` and `TriggerAuthentication` CRDs before Layer 4 (`stacks/apps`).
 5. **Kubernetes Metrics Collection (`grafana/k8s-monitoring` `4.6.2`)**: Alloy metrics-only collector in namespace `monitoring` pushing to Scaleway Cockpit Metrics (zero token in Helm values, zero DaemonSet on `workers`).
-6. **GitHub Actions Runner Controller (ARC `0.15.1`)**: scale-to-zero ephemeral CI/CD runners (`docia-arc-<env>`) enforcing **PodSecurityAdmission (`restricted`, `SEC-09`)** on both `arc-systems` and `arc-runners`, with 4 confinement policies in `arc-systems` (`default-deny-all`, `allow-coredns-egress`, `netpol-arc-systems`, `cnp-arc-systems-kube-apiserver`) and 4 policies in `arc-runners` (3 Kubernetes `NetworkPolicy` resources + `CiliumNetworkPolicy` `cnp-arc-runners-k8s-apiserver` confining `TCP/6443` egress exclusively to the current cluster's `apiserver_url` FQDN).
+6. **GitHub Actions Runner Controller (ARC `0.15.1`)**: scale-to-zero ephemeral CI/CD runners (`docia-arc-<env>`) enforcing **PodSecurityAdmission (`restricted`, `SEC-09`)** on both `arc-systems` and `arc-runners`, with 4 confinement policies in `arc-systems` (`default-deny-all`, `allow-coredns-egress`, `netpol-arc-systems`, `cnp-arc-systems-kube-apiserver`) and 5 policies in `arc-runners` (3 Kubernetes `NetworkPolicy` resources + 2 `CiliumNetworkPolicy` resources: `cnp-arc-runners-k8s-apiserver` confining `TCP/6443` egress exclusively to the current cluster's `apiserver_url` FQDN and `cnp-arc-https-egress` confining HTTPS `TCP/443` egress via `toFQDNs`, `SEC-13`).
 
 - **Upstream dependencies**:
   - `stacks/cluster` (`cluster_env`, defaults to `ctx.env`) $\rightarrow$ `apiserver_url`, `stack_secrets.kubeconfig`.
@@ -64,7 +64,7 @@ flowchart TB
         CERTMGR["helm.v3.Release ('cert-manager' v1.21.3)<br/>+ ClusterIssuer 'letsencrypt-prod'<br/>+ 4 System NetPols/CNP (SEC-09)"]
         KEDA["helm.v3.Release ('keda' 2.21.1)<br/>+ 4 System NetPols/CNP (SEC-09)"]
         MON["grafana/k8s-monitoring 4.6.2 (ns: monitoring)<br/>+ Secret cockpit-metrics-push-secret<br/>+ 4 System NetPols/CNP (SEC-09)"]
-        ARC["ARC 0.15.1 (arc-systems / arc-runners · PSA: restricted)<br/>4 NetPols/CNP in arc-systems (SEC-09)<br/>+ 4 NetPols/CNP FQDN :6443 in arc-runners"]
+        ARC["ARC 0.15.1 (arc-systems / arc-runners · PSA: restricted)<br/>4 NetPols/CNP in arc-systems (SEC-09)<br/>+ 5 NetPols/CNPs FQDN :6443 & :443 (SEC-13) in arc-runners"]
 
         K_PROV --> NS & TRAEFIK & CERTMGR & KEDA & MON & ARC
     end
@@ -283,7 +283,7 @@ flowchart TB
         subgraph NS_RUN["Namespace: arc-runners (PSA: restricted · nodeSelector: workload=worker + toleration)"]
             SEC["Secret: arc-github-app-secret<br/>(github_app_id, installation_id, private_key)<br/>pulumi.Output.secret · protect=False"]
             POD["Ephemeral Runner Pod (min=0, max=2)<br/>actions-runner:2.338.2@sha256:6d0b...<br/>automountServiceAccountToken: false"]
-            NP["Cilium NetworkPolicies (4 policies)<br/>1. default-deny-all (Ingress+Egress)<br/>2. allow-coredns-egress (:53)<br/>3. netpol-arc-runners (:443 public, :5432 private)<br/>4. cnp-arc-runners-k8s-apiserver (exact FQDN :6443)"]
+            NP["Cilium NetworkPolicies (5 policies — SEC-13)<br/>1. default-deny-all (Ingress+Egress)<br/>2. allow-coredns-egress (:53)<br/>3. netpol-arc-runners (:5432 private only)<br/>4. cnp-arc-runners-k8s-apiserver (exact FQDN :6443)<br/>5. cnp-arc-https-egress (strict toFQDNs :443)"]
         end
     end
 
@@ -296,7 +296,7 @@ flowchart TB
     CTRL -->|"manages"| LIST
     CTRL -. "creates/destroys 1 pod per job" .-> POD
     LIST -->|"HTTPS :443"| PGW
-    POD -->|"HTTPS :443"| PGW --> GH
+    POD -->|"HTTPS :443 (FQDN CNP)"| PGW --> GH
     POD -->|"TCP :6443 (FQDN CNP)"| PGW --> API
     POD -->|"TCP :5432"| PG_MAIN
     POD -. "TCP :5432 (prod)" .-> PG_ANA
@@ -313,17 +313,19 @@ flowchart TB
   - Controller and `AutoscalingListener` are pinned to `api-system` (`nodeSelector: {"workload": "api-system"}`) with bounded CPU/RAM and hardened `securityContext`.
 - **Supply-chain pinning**: OCI charts (`oci://ghcr.io/actions/actions-runner-controller-charts/*`) are pinned to SemVer `0.15.1` (never `latest`), and the official runner image is strictly pinned by SHA-256 digest (`ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300`).
 - **PodSecurityAdmission (`restricted`, `SEC-09`) on `arc-systems` and `arc-runners`**: both namespaces carry `pod-security.kubernetes.io/{enforce,audit,warn}: restricted` via shared `PSA_RESTRICTED_LABELS` (`lib/infra_lib/k8s.py`).
+- **Strict FQDN HTTPS Egress on `arc-runners` (`SEC-13`)**: `netpol-arc-runners` allows only private PostgreSQL `:5432` egress; outbound HTTPS `:443` is controlled exclusively by `cnp-arc-https-egress` (`CiliumNetworkPolicy` `toFQDNs` with `kube-dns` proxy interception) limited to the required GitHub/Actions, Scaleway (API/S3/Cockpit/Registry), PyPI/uv, Pulumi, and `cluster_addons` Helm chart domains, extensible via optional Pulumi config `cluster_addons:arc_extra_egress_fqdns` (strictly validated FQDNs, default empty).
 - **4-policy Cilium network confinement in `arc-systems` (`controller_release` depends on all 4, `SEC-09`)**:
   1. `default-deny-all`: blocks all Ingress and Egress by default.
   2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
   3. `netpol-arc-systems`: `ingress: []`; egress limited to public `TCP/443` (`0.0.0.0/0` excluding RFC 1918, CGNAT `100.64.0.0/10`, and Link-Local/Metadata `169.254.0.0/16`) for GitHub API / Pipelines.
   4. `cnp-arc-systems-kube-apiserver` (`CiliumNetworkPolicy`, `cilium.io/v2`): allows `TCP/443` and `TCP/6443` egress exclusively via `toEntities: ["kube-apiserver"]`.
-- **4-policy Cilium network confinement in `arc-runners` (`scale_set_release` depends on all 4)**:
+- **5-policy Cilium network confinement in `arc-runners` (`scale_set_release` depends on all 5)**:
   1. `default-deny-all`: blocks all Ingress and Egress by default.
   2. `allow-coredns-egress`: allows UDP/TCP `:53` to `kube-system` / `k8s-app=kube-dns`.
-  3. `netpol-arc-runners`: `ingress: []`; egress limited to public `TCP/443` (`0.0.0.0/0` excluding RFC 1918, CGNAT `100.64.0.0/10`, and Link-Local/Metadata `169.254.0.0/16`), `private_subnet_cidr:5432`, and (on `prod` only) `arc_analytics_subnet_cidr:5432`.
+  3. `netpol-arc-runners`: `ingress: []`; egress limited strictly to private PostgreSQL `TCP/5432` (`private_subnet_cidr:5432`, and on `prod` only `arc_analytics_subnet_cidr:5432`) — broad `0.0.0.0/0:443` egress is disabled (`SEC-13`).
   4. **`cnp-arc-runners-k8s-apiserver` (`CiliumNetworkPolicy`, `cilium.io/v2`)**: allows `TCP/6443` **exclusively to the exact hostname** extracted from `ClusterStackOutput.apiserver_url` (with the `kube-dns` DNS proxy rule required by Cilium to populate its FQDN cache), preventing cross-environment lateral access (`staging` → `prod:6443`) even with `scaleway_ranges=True`.
-- **Fail-closed plan-time validation**: static parameters (chart versions, image digest, GitHub HTTPS repo URL, runner bounds `0 <= min <= max <= 5`, RFC 1918 `arc_analytics_subnet_cidr` allowed in `prod` only, DNS RFC 1123 scale set name) are validated even when `arc_enabled=false`; GitHub App IDs and PEM private key (PKCS#1 or PKCS#8 with matching header/footer) are enforced when `arc_enabled=true`.
+  5. **`cnp-arc-https-egress` (`CiliumNetworkPolicy`, `cilium.io/v2`, `SEC-13`)**: allows outbound HTTPS `TCP/443` **exclusively via `toFQDNs`** (paired with the `kube-dns` DNS proxy interception rule) to the required GitHub/Actions, Scaleway (API/S3/Cockpit/Registry), PyPI/uv, Pulumi, and `cluster_addons` Helm chart domains, plus any optional strictly validated FQDNs configured via `cluster_addons:arc_extra_egress_fqdns`.
+- **Fail-closed plan-time validation**: static parameters (chart versions, image digest, GitHub HTTPS repo URL, runner bounds `0 <= min <= max <= 5`, RFC 1918 `arc_analytics_subnet_cidr` allowed in `prod` only, DNS RFC 1123 scale set name, and strict RFC 1123 FQDNs in `arc_extra_egress_fqdns` rejecting wildcards and IP literals) are validated even when `arc_enabled=false`; GitHub App IDs and PEM private key (PKCS#1 or PKCS#8 with matching header/footer) are enforced when `arc_enabled=true`.
 
 ### 5.3 Configuration Reference (`cluster_addons:arc_*`)
 
@@ -338,6 +340,7 @@ flowchart TB
 | `arc_min_runners` | `0` | Strict integer `>= 0` (`0` recommended for `scale-to-zero`). |
 | `arc_max_runners` | `2` | Strict integer `1 <= max <= 5` and `min <= max`. |
 | `arc_analytics_subnet_cidr` | `None` (`"172.16.0.0/24"` in `prod`) | Strict RFC 1918 IPv4 CIDR; `prod` only (rejected outside `prod`, including `staging` and `sandbox`). |
+| `arc_extra_egress_fqdns` | `[]` (`()`) | Optional list of additional HTTPS (`:443`) egress FQDNs appended to `cnp-arc-https-egress` (`SEC-13`). Validated fail-closed at plan-time (strict RFC 1123 FQDNs; wildcards `*` and IPv4/IPv6 literals rejected). |
 | `arc_github_app_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_installation_id` | `None` | Required when `arc_enabled=true` (strict numeric ID). |
 | `arc_github_app_private_key` *(secret)* | `None` | Required when `arc_enabled=true`; loaded via `config.get_secret(...)`, validated PEM PKCS#1/PKCS#8 without leaking content. |

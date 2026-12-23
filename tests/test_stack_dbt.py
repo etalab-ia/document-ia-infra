@@ -46,7 +46,7 @@ from dbt.config import (
     validate_rfc1918_host,
     validate_tcp_port,
 )
-from dbt.network_policies import PRIVATE_EGRESS_EXCEPT_CIDRS
+from dbt.network_policies import CRON_DBT_EGRESS_CNP_NAME
 from dbt.secrets import (
     CRON_DBT_SECRET_NAME,
     DBT_SECRET_ALLOWED_KEYS,
@@ -58,6 +58,7 @@ from dbt.secrets import (
     validate_dbt_secret_payload,
 )
 from infra_lib import (
+    CILIUM_API_VERSION,
     PSA_RESTRICTED_LABELS,
     STACK_DATA_KEY,
     STACK_SECRETS_KEY,
@@ -794,16 +795,28 @@ def test_build_dbt_stack_nominal_resources_and_security() -> None:
     assert dbt_np["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": DBT_COMPONENT_NAME}
     assert dbt_np["policyTypes"] == ["Ingress", "Egress"]
     assert dbt_np["ingress"] == []
-    assert len(dbt_np["egress"]) == 2
+    assert len(dbt_np["egress"]) == 1
 
     pg_egress = dbt_np["egress"][0]
     assert pg_egress["to"][0]["ipBlock"]["cidr"] == "172.16.0.10/32"
     assert pg_egress["ports"] == [{"protocol": "TCP", "port": 5432}]
 
-    https_egress = dbt_np["egress"][1]
-    assert https_egress["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
-    assert set(https_egress["to"][0]["ipBlock"]["except"]) == set(PRIVATE_EGRESS_EXCEPT_CIDRS)
-    assert https_egress["ports"] == [{"protocol": "TCP", "port": 443}]
+    # 3bis. CiliumNetworkPolicy FQDN HTTPS `:443` vers Loki uniquement
+    cnps = mocks.resources_by_type("kubernetes:cilium.io/v2:CiliumNetworkPolicy")
+    assert len(cnps) == 1
+    cnp = cnps[0].inputs
+    assert cnp["apiVersion"] == CILIUM_API_VERSION
+    assert cnp["metadata"]["name"] == CRON_DBT_EGRESS_CNP_NAME
+    assert cnp["metadata"]["namespace"] == "docia-dbt"
+    assert cnp["spec"]["endpointSelector"] == {
+        "matchLabels": {"app.kubernetes.io/name": DBT_COMPONENT_NAME}
+    }
+    assert len(cnp["spec"]["egress"]) == 2
+    assert cnp["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"] == [{"matchPattern": "*"}]
+    assert cnp["spec"]["egress"][1] == {
+        "toFQDNs": [{"matchName": "logs.cockpit.fr-par.scw.cloud"}],
+        "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}],
+    }
 
     # 4. CronJob `dbt-transform`
     cronjobs = mocks.resources_by_type("kubernetes:batch/v1:CronJob")

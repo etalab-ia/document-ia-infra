@@ -5,54 +5,41 @@ from dataclasses import dataclass
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext
-
-# Plages réseau privées / réservées systématiquement exclues de l'egress public `:443`
-# (RFC 1918, CGNAT RFC 6598, Link-Local / Cloud Metadata 169.254.0.0/16).
-PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
+from infra_lib import (
+    CILIUM_API_VERSION,
+    InfraContext,
+    build_cilium_dns_proxy_egress_rule,
+    build_cilium_fqdn_https_egress_rule,
+    extract_https_hostname,
 )
+
+OAUTH2_PROXY_EGRESS_CNP_NAME = "cnp-oauth2-proxy-egress"
 
 
 @dataclass(frozen=True, slots=True)
 class MetabaseNetworkPoliciesBundle:
-    """Ensemble des `NetworkPolicy` Cilium/K8s créées dans `docia-metabase`."""
+    """Ensemble des `NetworkPolicy` K8s et `CiliumNetworkPolicy` créées dans `docia-metabase`."""
 
     default_deny_all: k8s.networking.v1.NetworkPolicy
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
     cert_manager_http01: k8s.networking.v1.NetworkPolicy | None
     metabase: k8s.networking.v1.NetworkPolicy
     oauth2_proxy: k8s.networking.v1.NetworkPolicy
+    oauth2_proxy_egress_fqdn: k8s.apiextensions.CustomResource
 
-    def all_policies(self) -> list[k8s.networking.v1.NetworkPolicy]:
-        policies: list[k8s.networking.v1.NetworkPolicy] = [
+    def all_policies(
+        self,
+    ) -> list[k8s.networking.v1.NetworkPolicy | k8s.apiextensions.CustomResource]:
+        policies: list[k8s.networking.v1.NetworkPolicy | k8s.apiextensions.CustomResource] = [
             self.default_deny_all,
             self.allow_coredns_egress,
             self.metabase,
             self.oauth2_proxy,
+            self.oauth2_proxy_egress_fqdn,
         ]
         if self.cert_manager_http01 is not None:
             policies.append(self.cert_manager_http01)
         return policies
-
-
-def _public_https_egress_rule() -> k8s.networking.v1.NetworkPolicyEgressRuleArgs:
-    """Règle egress HTTPS `:443` vers Internet public (ProConnect OIDC), sans CIDRs privés."""
-    return k8s.networking.v1.NetworkPolicyEgressRuleArgs(
-        to=[
-            k8s.networking.v1.NetworkPolicyPeerArgs(
-                ip_block=k8s.networking.v1.IPBlockArgs(
-                    cidr="0.0.0.0/0",
-                    except_=list(PRIVATE_EGRESS_EXCEPT_CIDRS),
-                )
-            )
-        ],
-        ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=443)],
-    )
 
 
 def _private_host_egress_rule(
@@ -96,10 +83,11 @@ def create_metabase_network_policies(
     namespace_resource: k8s.core.v1.Namespace,
     analytics_db_host: pulumi.Output[str],
     analytics_db_port: pulumi.Output[int],
+    proconnect_issuer_url: str,
     ingress_enabled: bool,
     k8s_provider: k8s.Provider,
 ) -> MetabaseNetworkPoliciesBundle:
-    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01, netpol metabase et oauth2-proxy."""
+    """Provisionne Default-Deny, CoreDNS, ACME HTTP-01, netpol metabase/oauth2-proxy et CNP."""
     opts = pulumi.ResourceOptions(
         provider=k8s_provider,
         depends_on=[namespace_resource],
@@ -195,8 +183,7 @@ def create_metabase_network_policies(
         opts=opts,
     )
 
-    # 5. oauth2-proxy : Ingress Traefik :4180 uniquement ; Egress HTTPS :443 public (ProConnect)
-    #    (ZERO accès RFC 1918 / link-local / PG Analytics)
+    # 5. oauth2-proxy : Ingress Traefik :4180 uniquement en K8s NetPol (0 egress privé / 0.0.0.0/0)
     oauth2_proxy_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "oauth2-proxy"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -210,10 +197,33 @@ def create_metabase_network_policies(
             ),
             policy_types=["Ingress", "Egress"],
             ingress=[_traefik_ingress_rule(4180)],
-            egress=[
-                _public_https_egress_rule(),
-            ],
+            egress=[],
         ),
+        opts=opts,
+    )
+
+    # 5bis. oauth2-proxy CiliumNetworkPolicy : Egress HTTPS :443 strictement limité à ProConnect
+    proconnect_hostname = extract_https_hostname(
+        proconnect_issuer_url, "metabase:proconnect_issuer_url"
+    )
+    oauth2_proxy_egress_fqdn = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "oauth2-proxy-egress"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=OAUTH2_PROXY_EGRESS_CNP_NAME,
+            namespace=namespace,
+            labels=ctx.k8s_labels("oauth2-proxy"),
+        ),
+        spec={
+            "endpointSelector": {
+                "matchLabels": {"app.kubernetes.io/name": "oauth2-proxy"},
+            },
+            "egress": [
+                build_cilium_dns_proxy_egress_rule(),
+                build_cilium_fqdn_https_egress_rule(match_names=(proconnect_hostname,)),
+            ],
+        },
         opts=opts,
     )
 
@@ -223,4 +233,5 @@ def create_metabase_network_policies(
         cert_manager_http01=cert_manager_http01_policy,
         metabase=metabase_policy,
         oauth2_proxy=oauth2_proxy_policy,
+        oauth2_proxy_egress_fqdn=oauth2_proxy_egress_fqdn,
     )

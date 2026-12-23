@@ -14,7 +14,7 @@ It replaces the legacy Scaleway Serverless Container previously hosted in `stack
 1. **Perimeter ProConnect OIDC Authentication**: Metabase Open Source (OSS) does not support native OIDC/SAML/JWT SSO. Running `oauth2-proxy` (`v7.15.5`, matching the `betagouv/oauth2-deploy-demo` pattern) behind Traefik's native `ForwardAuth` middleware enforces ProConnect authentication (`beta.gouv.fr`, `ext.beta.gouv.fr`, `numerique.gouv.fr`) with **PKCE (`S256`)** and bounded session cookies (`OAUTH2_PROXY_COOKIE_EXPIRE=8h`, `OAUTH2_PROXY_COOKIE_REFRESH=0`, as ProConnect does not issue a `refresh_token` on `openid email profile`) on the entire Metabase UI and `/api/*` surface before reaching Metabase's native login screen.
 2. **Safe Public Dashboards (Immune to CVE-2025-54576)**: Instead of relying on `OAUTH2_PROXY_SKIP_AUTH_ROUTES` wildcard regexes (`.*`), Traefik exposes Metabase's public sharing routes (`/public`, `/api/public`) and strict static frontend asset prefixes (`/app/assets`, `/app/dist`, `/app/locales`, `/app/img`, `/app/fonts`, `/favicon.ico`) through a dedicated `Ingress` without `ForwardAuth`.
 3. **Zero Third-Party Traefik Plugins & No `401` Interception**: Uses Traefik v3's built-in `ForwardAuth` CRD targeting `oauth2-proxy` directly at `/` with `OAUTH2_PROXY_UPSTREAMS=static://202` and `OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true` — zero interpreted Yaegi plugins inside the shared Traefik ingress controller serving `api.*` and `console.*`, and **no `Errors(401)` middleware**, ensuring Metabase's own legitimate `401 Unauthorized` responses (e.g., `GET /api/user/current` during `/setup` or `/auth/login`) are never intercepted and never invalidate the `_oauth2_proxy` session cookie.
-4. **Strict Zero-Egress Isolation for Metabase**: Thanks to Cilium `NetworkPolicy`, the `metabase` pod has **zero Internet egress** (only `<analytics_db_private_host>/32:5432` and `kube-dns`), while `oauth2-proxy` only reaches public HTTPS `:443` (ProConnect) with RFC 1918 / CGNAT / link-local CIDRs explicitly blocked.
+4. **Strict Zero-Egress Isolation for Metabase**: Thanks to Cilium `NetworkPolicy`, the `metabase` pod has **zero Internet egress** (only `<analytics_db_private_host>/32:5432` and `kube-dns`), while `oauth2-proxy` egress is strictly confined by `CiliumNetworkPolicy` (`cnp-oauth2-proxy-egress`, `SEC-13`) via `toFQDNs` on HTTPS `:443` exclusively to the exact ProConnect hostname extracted from `proconnect_issuer_url` (zero broad `0.0.0.0/0` egress).
 5. **Cost & Infrastructure Reuse**: Runs on the existing `prod` `api-system` Node Pool (`2 × PRO2-XXS`, isolated from the tainted `workers` pool), reuses the existing `prod` Load Balancer / Traefik / `cert-manager` stack, and eliminates the always-on Serverless Container cost.
 
 ### Upstream Stack Dependencies & Intra-Stack DAG
@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph NS["Dedicated Namespace: docia-metabase (PSA: restricted via PSA_RESTRICTED_LABELS — SEC-09)"]
         SECS["3 Least-Privilege Secrets<br/>docia-metabase-registry-pull (.dockerconfigjson)<br/>docia-metabase-secret (MB_DB_PASS, MB_ENCRYPTION_SECRET_KEY, MB_SESSION_SECRET_KEY)<br/>docia-oauth2-proxy-secret (ProConnect & cookie secret)"]
-        NP["5 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>allow-cert-manager-http01-solver<br/>netpol-metabase (Traefik :3000 / PG Analytics /32:5432)<br/>netpol-oauth2-proxy (Traefik :4180 / Public HTTPS :443)"]
+        NP["6 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>allow-cert-manager-http01-solver<br/>netpol-metabase (Traefik :3000 / PG Analytics /32:5432)<br/>netpol-oauth2-proxy (Ingress Traefik :4180 only)<br/>cnp-oauth2-proxy-egress (toFQDNs :443 ProConnect, SEC-13)"]
         MB["Deployment + Service: metabase (:3000)<br/>1 replica (Recreate) · UID 2000 · RO rootfs · /tmp emptyDir<br/>1-2 GiB RAM (-XX:MaxRAMPercentage=65.0) · Probes: /api/health"]
         O2P["Deployment + Service: oauth2-proxy (:4180)<br/>1 replica · UID 2000 · RO rootfs · static://202<br/>64-128 MiB RAM · Probes: /ping"]
         ING["Traefik v3 Option 1B<br/>TLSOption (ANSSI) · SecurityHeaders · StripAuthHeaders · ForwardAuth (direct /)<br/>Ingress / (protected) · Ingress /oauth2 · Ingress /public/* (optional)"]
@@ -140,7 +140,8 @@ pulumi -C stacks/metabase config set metabase:registry_pull_password "<SCW_REGIS
 | `allow-coredns-egress` | All pods in `docia-metabase` | — | UDP/TCP `:53` → `kube-system` / `kube-dns` |
 | `allow-cert-manager-http01-solver` | `acme.cert-manager.io/http01-solver: "true"` | TCP `:8089` ← `traefik` | — |
 | `netpol-metabase` | `app.kubernetes.io/name: metabase` | TCP `:3000` ← `traefik` | **ONLY** `<analytics_db_private_host>/32` TCP `:5432` (**zero Internet egress**) |
-| `netpol-oauth2-proxy` | `app.kubernetes.io/name: oauth2-proxy` | TCP `:4180` ← `traefik` | TCP `:443` → `0.0.0.0/0` **excluding** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16` |
+| `netpol-oauth2-proxy` | `app.kubernetes.io/name: oauth2-proxy` | TCP `:4180` ← `traefik` | `[]` (delegated to `cnp-oauth2-proxy-egress`) |
+| `cnp-oauth2-proxy-egress` (`CiliumNetworkPolicy`, `SEC-13`) | `app.kubernetes.io/name: oauth2-proxy` | — | DNS proxy `kube-dns:53` + TCP `:443` `toFQDNs` strictly to the hostname extracted from `proconnect_issuer_url` (e.g. `auth.agentconnect.gouv.fr`) |
 
 ---
 
