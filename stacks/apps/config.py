@@ -29,7 +29,8 @@ DEFAULT_OPENAI_BASE_URL = "https://albert.api.etalab.gouv.fr/v1"
 
 DEFAULT_API_REPLICAS_NON_PROD = 1
 DEFAULT_API_REPLICAS_PROD = 1
-DEFAULT_WEB_CONCURRENCY = 1
+DEFAULT_WEB_CONCURRENCY_NON_PROD = 1
+DEFAULT_WEB_CONCURRENCY_PROD = 2
 DEFAULT_MAX_FILE_SIZE = 26_214_400
 DEFAULT_RATE_LIMIT_PER_MINUTE_NON_PROD = 100
 DEFAULT_RATE_LIMIT_PER_MINUTE_PROD = 300
@@ -142,7 +143,7 @@ class AppsStackConfig:
 
     # Dimensionnement API
     api_replicas: int = DEFAULT_API_REPLICAS_NON_PROD
-    web_concurrency: int = DEFAULT_WEB_CONCURRENCY
+    web_concurrency: int = DEFAULT_WEB_CONCURRENCY_NON_PROD
     api_key_allow_v1: bool = False
     max_file_size: int = DEFAULT_MAX_FILE_SIZE
     rate_limit_requests_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE_NON_PROD
@@ -237,9 +238,12 @@ def load_apps_config(
     raw_api_replicas = config.get_int("api_replicas")
     api_replicas = default_api_replicas if raw_api_replicas is None else raw_api_replicas
 
+    default_web_concurrency = (
+        DEFAULT_WEB_CONCURRENCY_PROD if is_prod else DEFAULT_WEB_CONCURRENCY_NON_PROD
+    )
     raw_web_concurrency = config.get_int("web_concurrency")
     web_concurrency = (
-        DEFAULT_WEB_CONCURRENCY if raw_web_concurrency is None else raw_web_concurrency
+        default_web_concurrency if raw_web_concurrency is None else raw_web_concurrency
     )
 
     raw_allow_v1 = config.get_bool("api_key_allow_v1")
@@ -866,7 +870,7 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
             "tels que 'disable', 'allow', 'prefer', 'require', None ou vide sont interdits)."
         )
 
-    # Sizing API (1 réplica autorisé en prod tant que AUTO_MIGRATE=true sans advisory lock, §4.6)
+    # Sizing API (migrations sérialisées par initContainer `migrate` + `pg_advisory_lock`)
     if not _is_strict_int(cfg.api_replicas) or cfg.api_replicas < 1:
         raise ValueError(f"api_replicas invalide : {cfg.api_replicas!r} (attendu entier >= 1).")
     if not _is_strict_int(cfg.web_concurrency) or cfg.web_concurrency < 1:

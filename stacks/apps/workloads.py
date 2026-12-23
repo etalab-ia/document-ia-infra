@@ -199,7 +199,7 @@ def create_workloads(
         "WEB_CONCURRENCY": str(cfg.web_concurrency),
         "GUNICORN_CMD_ARGS": API_GUNICORN_CMD_ARGS,
         "FORWARDED_ALLOW_IPS": API_FORWARDED_ALLOW_IPS,
-        "AUTO_MIGRATE": "true",
+        "AUTO_MIGRATE": "false",
         "API_KEY_VERSION": "2",
         "API_KEY_ALLOW_V1": "true" if cfg.api_key_allow_v1 else "false",
         "MAX_FILE_SIZE": str(cfg.max_file_size),
@@ -228,6 +228,16 @@ def create_workloads(
         "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
     }
 
+    api_migrate_env_map: dict[str, pulumi.Input[str]] = {
+        "APP_ENV": effective_app_env,
+        "API_KEY_VERSION": "2",
+        "API_KEY_ALLOW_V1": "true" if cfg.api_key_allow_v1 else "false",
+        "POSTGRES_SSL_MODE": cfg.pg_ssl_mode,
+        "POSTGRES_SSL_ROOT_CERT": PG_MAIN_CA_MOUNT_PATH,
+        "LOKI_URL": loki_url,
+        "LOKI_LOGGING_ENABLED": "true",
+    }
+
     api_deployment = k8s.apps.v1.Deployment(
         ctx.resource_name("deploy", "api"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -238,10 +248,11 @@ def create_workloads(
         spec=k8s.apps.v1.DeploymentSpecArgs(
             replicas=cfg.api_replicas,
             # Pour `api_replicas == 1`, `RollingUpdate` (`maxSurge=0, maxUnavailable=1`) évite
-            # à la fois le deadlock `Insufficient memory` sur un pool `api-system` mono-nœud et
-            # toute course concurrente `AUTO_MIGRATE=true` au démarrage (tout en évitant les
-            # erreurs de champ immutable lors des transitions de stratégie Kubernetes), et
-            # conserve la stratégie Kubernetes par défaut si `api_replicas > 1`.
+            # le deadlock `Insufficient memory` sur un pool `api-system` mono-nœud (la concurrence
+            # de migration Alembic étant désormais gérée par l'`initContainer` `migrate` +
+            # `pg_advisory_lock`, tout en évitant les erreurs de champ immutable lors des
+            # transitions de stratégie Kubernetes), et conserve la stratégie Kubernetes par défaut
+            # si `api_replicas > 1`.
             strategy=(
                 k8s.apps.v1.DeploymentStrategyArgs(
                     type="RollingUpdate",
@@ -271,6 +282,28 @@ def create_workloads(
                     security_context=build_pod_security_context(),
                     image_pull_secrets=pull_secrets,
                     node_selector={"workload": "api-system"},
+                    init_containers=[
+                        k8s.core.v1.ContainerArgs(
+                            name="migrate",
+                            image=api_image,
+                            image_pull_policy="IfNotPresent",
+                            command=["python", "-m", "document_ia_infra.data.migrate"],
+                            security_context=build_container_security_context(),
+                            env_from=[
+                                k8s.core.v1.EnvFromSourceArgs(
+                                    secret_ref=k8s.core.v1.SecretEnvSourceArgs(
+                                        name=SECRET_NAMES["api"]
+                                    )
+                                )
+                            ],
+                            env=build_non_secret_env_vars(api_migrate_env_map),
+                            resources=k8s.core.v1.ResourceRequirementsArgs(
+                                requests={"cpu": "100m", "memory": "256Mi"},
+                                limits={"cpu": "500m", "memory": "512Mi"},
+                            ),
+                            volume_mounts=[api_tmp_mount, api_pg_ca_mount],
+                        )
+                    ],
                     containers=[
                         k8s.core.v1.ContainerArgs(
                             name="document-ia-api",

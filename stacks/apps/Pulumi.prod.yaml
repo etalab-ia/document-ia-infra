@@ -20,9 +20,10 @@ config:
   apps:ingress_enabled: "true"
   apps:event_consumer_group: "document-ia-worker-workflow"
   apps:pg_ssl_mode: "verify-ca"
-  # Conserve a 1 tant que AUTO_MIGRATE=true sans pg_advisory_lock (§4.6) avant passage multi-replica.
+  # Migrations Alembic serialisees par l'initContainer `migrate` + `pg_advisory_lock`,
+  # debloquant `web_concurrency >= 2` et `api_replicas >= 2`.
   apps:api_replicas: "1"
-  apps:web_concurrency: "1"
+  apps:web_concurrency: "2"
   apps:api_key_allow_v1: "false"
   apps:max_file_size: "26214400"
   apps:rate_limit_requests_per_minute: "300"

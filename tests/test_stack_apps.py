@@ -131,6 +131,7 @@ def _valid_apps_config(env: str = "staging", **overrides: Any) -> AppsStackConfi
         "network_env": env,
         "cluster_env": env,
         "api_replicas": 1,
+        "web_concurrency": 2 if is_prod else 1,
         "rate_limit_requests_per_minute": 300 if is_prod else 100,
         "rate_limit_requests_per_day": 5000 if is_prod else 1000,
         "keda_min_replicas": 2 if is_prod else 1,
@@ -411,6 +412,7 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert prod_cfg.app_env == "prod"
     assert prod_cfg.api_key_allow_v1 is False
     assert prod_cfg.api_replicas == 1
+    assert prod_cfg.web_concurrency == 2
     assert prod_cfg.rate_limit_requests_per_minute == 300
     assert prod_cfg.rate_limit_requests_per_day == 5000
     assert prod_cfg.worker_cpu_request == "1500m"
@@ -1303,7 +1305,7 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert api_env["FORWARDED_ALLOW_IPS"] == API_FORWARDED_ALLOW_IPS
         assert api_env["FORWARDED_ALLOW_IPS"] == "100.64.0.0/10,127.0.0.1"
         assert api_env["FORWARDED_ALLOW_IPS"] != "*"
-        assert api_env["AUTO_MIGRATE"] == "true"
+        assert api_env["AUTO_MIGRATE"] == "false"
         assert api_env["API_KEY_ALLOW_V1"] == "false"
         assert api_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
         assert api_env["BASE_URL"] == "https://api.staging.document-ia.beta.gouv.fr"
@@ -1322,6 +1324,43 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert any(
             m["mountPath"] == "/etc/ssl/redis" and m["readOnly"] is True
             for m in api_container["volumeMounts"]
+        )
+
+        # Vérifications spécifiques initContainer `migrate` sur document-ia-api
+        api_init_containers = api_pod["initContainers"]
+        assert len(api_init_containers) == 1
+        migrate_container = api_init_containers[0]
+        assert migrate_container["name"] == "migrate"
+        assert migrate_container["image"] == api_container["image"]
+        assert migrate_container["imagePullPolicy"] == "IfNotPresent"
+        assert migrate_container["command"] == ["python", "-m", "document_ia_infra.data.migrate"]
+        migrate_sc = migrate_container["securityContext"]
+        assert migrate_sc["allowPrivilegeEscalation"] is False
+        assert migrate_sc["readOnlyRootFilesystem"] is True
+        assert migrate_sc["capabilities"] == {"drop": ["ALL"]}
+        assert migrate_container["envFrom"] == [{"secretRef": {"name": "docia-api-secret"}}]
+        migrate_env = _env_list_to_dict(migrate_container["env"])
+        assert not (set(migrate_env) & SENSITIVE_ENV_KEY_NAMES), (
+            "Clé sensible en clair dans initContainer migrate.env"
+        )
+        assert migrate_env["APP_ENV"] == "staging"
+        assert migrate_env["API_KEY_VERSION"] == "2"
+        assert migrate_env["API_KEY_ALLOW_V1"] == "false"
+        assert migrate_env["POSTGRES_SSL_MODE"] == "verify-ca"
+        assert migrate_env["POSTGRES_SSL_ROOT_CERT"] == "/etc/ssl/postgres/main/ca.crt"
+        assert migrate_env["LOKI_URL"] == "https://logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
+        assert migrate_env["LOKI_LOGGING_ENABLED"] == "true"
+        assert migrate_container["resources"] == {
+            "requests": {"cpu": "100m", "memory": "256Mi"},
+            "limits": {"cpu": "500m", "memory": "512Mi"},
+        }
+        migrate_mount_paths = {m["mountPath"] for m in migrate_container["volumeMounts"]}
+        assert migrate_mount_paths == {"/tmp", "/etc/ssl/postgres/main"}
+        assert any(
+            m["name"] == "pg-main-ca"
+            and m["mountPath"] == "/etc/ssl/postgres/main"
+            and m["readOnly"] is True
+            for m in migrate_container["volumeMounts"]
         )
 
         # Vérifications spécifiques document-ia-worker
@@ -2263,7 +2302,7 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     assert cfg.worker_drain_timeout_s == 150.0
     assert cfg.worker_shutdown_timeout_s == 170.0
     assert cfg.event_consumer_group == "document-ia-worker-workflow"
-    assert cfg.web_concurrency == 1
+    assert cfg.web_concurrency == (2 if ctx.is_prod else 1)
     assert cfg.pg_ssl_mode == "verify-ca"
     if ctx.is_prod:
         assert cfg.api_replicas == 1
