@@ -164,14 +164,15 @@ make up stack=cluster env=sandbox
 make preview stack=cluster_addons env=sandbox
 make up stack=cluster_addons env=sandbox
 
-# Verify ARC controller & listener pods, confirm netpol-arc-runners has NO egress rule to 172.16.0.0/24 (SEC-02),
-# confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04),
+# Verify ARC controller & listener pods, confirm netpol-arc-runners has NO egress rule to 172.16.0.0/24 (SEC-02)
+# and NO broad 0.0.0.0/0:443 egress (private :5432 only — SEC-13),
+# confirm CiliumNetworkPolicies cnp-arc-runners-k8s-apiserver (SEC-04) and cnp-arc-https-egress (toFQDNs :443, SEC-13) are enforced,
 # and confirm PSA restricted labels + system namespace NetPols/CNPs (SEC-09)
 scripts/kubeconfig.sh sandbox "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 kubectl -n arc-systems get pods
 kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
-kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
+kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver cnp-arc-https-egress -o yaml
 kubectl get ns docia-sandbox arc-systems arc-runners --show-labels
 for ns in traefik cert-manager keda monitoring arc-systems; do
   kubectl -n "$ns" get networkpolicy,ciliumnetworkpolicy
@@ -314,10 +315,11 @@ kubectl get nodes
 - [ ] Authenticated API request using an existing migrated API key succeeds (validates PostgreSQL migration + `API_KEY_PEPPER_*` parity).
 - [ ] Document submission triggers Worker processing via Redis Stream and writes execution events to `pg-main`.
 - [ ] Trigger `replicate-analytics` CronJob on demand (`kubectl -n docia-sandbox create job --from=cronjob/replicate-analytics replicate-analytics-smoke`) and confirm anonymized analytics appear in `pg-analytics` (`data_sandbox`).
-- [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), `cnp-arc-runners-k8s-apiserver` is enforced (`kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml`), and a CI/CD workflow run executes `cluster_addons`, `postgres_main`, and `apps` on `docia-arc-sandbox`.
+- [ ] ARC controller and listener pods are `Running` in `arc-systems` (`kubectl -n arc-systems get pods`), `netpol-arc-runners` contains **no** egress rule toward `172.16.0.0/24` (`SEC-02`) and **no** broad `0.0.0.0/0:443` egress (private `:5432` only, `SEC-13`; `kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml`), both `cnp-arc-runners-k8s-apiserver` (`SEC-04`) and `cnp-arc-https-egress` (`SEC-13`, `toFQDNs` `:443`) are enforced (`kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver cnp-arc-https-egress -o yaml`), and a CI/CD workflow run executes `cluster_addons`, `postgres_main`, and `apps` on `docia-arc-sandbox`. *(If an ARC job requires an additional CDN domain, append it via `cluster_addons:arc_extra_egress_fqdns`.)*
 - [ ] Break-glass Bastion on `network/sandbox` is closed (`network:bastion_enabled=false`, `network:bastion_allowed_ips` removed, `SEC-03`), break-glass Kapsule API Server ACL on `cluster/sandbox` is closed (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.sandbox.yaml`, local `kubectl get nodes` refused by default, `SEC-04`), and `docia_sandbox_worker` enforces least privilege (`SEC-05`: strictly `SELECT/INSERT/UPDATE/DELETE`, zero `TRUNCATE`, `CREATE TABLE` denied, access to `document_ia_evals` denied).
 - [ ] PostgreSQL TLS `verify-ca` is enforced (`SEC-06`): `apps:pg_ssl_mode="verify-ca"`, `docia-pg-main-ca-secret` mounted read-only (`0444`) on all 4 workloads and `docia-pg-analytics-ca-secret` mounted read-only exclusively on `replicate-analytics` (both outside `envFrom`), zero TLS errors at startup, and `pg_stat_ssl` reports 100% `ssl = t` on `pg-main` and `pg-analytics`.
 - [ ] PodSecurityAdmission (`restricted`) & system namespace NetworkPolicies are enforced (`SEC-09`): `pod-security.kubernetes.io/{enforce,audit,warn}=restricted` present on `docia-sandbox`, `arc-systems`, and `arc-runners` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`), zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*`). *(Note: any ad-hoc diagnostic `kubectl run` pod in a PSA `restricted` namespace must include a PSA-compliant `--overrides` with `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, and `capabilities.drop: ["ALL"]`; see [`docs/STACK_CLUSTER.md`](STACK_CLUSTER.md) §6.5.)*
+- [ ] Strict FQDN HTTPS `:443` egress policies are enforced (`SEC-13`): `cnp-cron-remove-ppi-egress` and `cnp-cron-replicate-analytics-egress` are present in `docia-sandbox` (`kubectl -n docia-sandbox get cnp cnp-cron-remove-ppi-egress cnp-cron-replicate-analytics-egress -o yaml`, `toFQDNs` Loki `:443` with zero `0.0.0.0/0:443` egress), both `remove-ppi` and `replicate-analytics` CronJobs complete cleanly, and a Cilium negative test confirms arbitrary egress (e.g. `https://example.com`) is blocked.
 - [ ] Logs and Kubernetes metrics appear in Scaleway Cockpit Grafana dashboards (`env=sandbox`).
 - [ ] Zero `CrashLoopBackOff`, zero `ImagePullBackOff`, zero cert-manager challenge errors.
 
@@ -346,14 +348,15 @@ make up stack=cluster env=staging
 make preview stack=cluster_addons env=staging
 make up stack=cluster_addons env=staging
 
-# Verify ARC pods are Running, confirm netpol-arc-runners has NO egress rule toward 172.16.0.0/24 (SEC-02),
-# confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04),
+# Verify ARC pods are Running, confirm netpol-arc-runners has NO egress rule toward 172.16.0.0/24 (SEC-02)
+# and NO broad 0.0.0.0/0:443 egress (private :5432 only — SEC-13),
+# confirm CiliumNetworkPolicies cnp-arc-runners-k8s-apiserver (SEC-04) and cnp-arc-https-egress (toFQDNs :443, SEC-13) are enforced,
 # and confirm PSA restricted labels + system namespace NetPols/CNPs (SEC-09)
 scripts/kubeconfig.sh staging "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 kubectl -n arc-systems get pods
 kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
-kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
+kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver cnp-arc-https-egress -o yaml
 kubectl get ns docia-staging arc-systems arc-runners --show-labels
 for ns in traefik cert-manager keda monitoring arc-systems; do
   kubectl -n "$ns" get networkpolicy,ciliumnetworkpolicy
@@ -441,14 +444,15 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
      make preview stack=cluster_addons env=prod
      make up stack=cluster_addons env=prod
 
-     # Verify ARC pods are Running, confirm netpol-arc-runners allows 172.16.0.0/24:5432 (pg-analytics) in prod only (SEC-02),
-     # confirm CiliumNetworkPolicy cnp-arc-runners-k8s-apiserver is enforced (SEC-04),
+     # Verify ARC pods are Running, confirm netpol-arc-runners allows 172.16.0.0/24:5432 (pg-analytics) in prod only (SEC-02)
+     # and has NO broad 0.0.0.0/0:443 egress (private :5432 only — SEC-13),
+     # confirm CiliumNetworkPolicies cnp-arc-runners-k8s-apiserver (SEC-04) and cnp-arc-https-egress (toFQDNs :443, SEC-13) are enforced,
      # and confirm PSA restricted labels + system namespace NetPols/CNPs (SEC-09)
      scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
      export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
      kubectl -n arc-systems get pods
      kubectl -n arc-runners get networkpolicy netpol-arc-runners -o yaml
-     kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver -o yaml
+     kubectl -n arc-runners get cnp cnp-arc-runners-k8s-apiserver cnp-arc-https-egress -o yaml
      kubectl get ns docia-prod arc-systems arc-runners --show-labels
      for ns in traefik cert-manager keda monitoring arc-systems; do
        kubectl -n "$ns" get networkpolicy,ciliumnetworkpolicy
@@ -502,9 +506,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    scripts/kubeconfig.sh prod "${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
    export KUBECONFIG="${DOCIA_INFRA_RUNTIME_DIR}/kubeconfig"
 
-   # Confirm metabase (1/1), oauth2-proxy (1/1), Ingresses, certificate (Ready=True), and PSA restricted labels (SEC-09)
+   # Confirm metabase (1/1), oauth2-proxy (1/1), Ingresses, certificate (Ready=True), PSA restricted labels (SEC-09),
+   # and strict ProConnect FQDN HTTPS egress CNP cnp-oauth2-proxy-egress (toFQDNs ProConnect :443, SEC-13)
    kubectl get ns docia-metabase --show-labels
    kubectl -n docia-metabase get pods,ingress,certificate
+   kubectl -n docia-metabase get cnp cnp-oauth2-proxy-egress -o yaml
 
    # Immediately close break-glass Kapsule API Server ACL on cluster/prod (SEC-04)
    pulumi -C stacks/cluster config rm --stack prod cluster:k8s_api_allowed_cidrs
@@ -636,9 +642,11 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
    kubectl -n docia-prod get secret docia-pg-main-ca-secret docia-pg-analytics-ca-secret
    # Confirm zero PostgreSQL TLS verify-ca errors in API/worker startup logs (SEC-06)
    kubectl -n docia-prod logs deployment/document-ia-api --tail=50
-   # Confirm PSA restricted labels on docia-prod and docia-dbt and CronJob registration (SEC-09)
+   # Confirm PSA restricted labels on docia-prod and docia-dbt, CronJob registration (SEC-09),
+   # and strict Loki FQDN HTTPS egress CNP cnp-cron-dbt-transform-egress (toFQDNs Loki :443, SEC-13)
    kubectl get ns docia-prod docia-dbt --show-labels
    kubectl -n docia-dbt get cronjobs
+   kubectl -n docia-dbt get cnp cnp-cron-dbt-transform-egress -o yaml
    # Confirm immutable @sha256: digest pinning on 100% of application containers (SEC-10)
    kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}' | tr ' ' '\n'
 
@@ -670,8 +678,8 @@ curl -fsS -o /dev/null -w "HTTP %{http_code} | TLS verify: %{ssl_verify_result}\
 | **DNS & TLS** | `dig +short A` matches exact reserved Scaleway LB IPs; `CAA` allows `letsencrypt.org`; `curl` returns `TLS verify: 0` | Every Phase |
 | **Database** | Selective `pg_restore` exits `0`; after `ANALYZE;`, `alembic_version` & reference table row counts match Scalingo and `event_store` is empty (`0` rows); `stacks/postgres_main` refreshed & re-applied (`worker` grants verified) | Phase 1 & Phase 4 |
 | **Secrets Parity** | `API_KEY_PEPPER_HASH`, `API_KEY_PEPPER_CHK`, `WEBHOOK_SECRET_ENCRYPTION_KEY` match Scalingo; zero plaintext secrets in Git (`make gitleaks`) | Phase 1 & Phase 4 |
-| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); immutable `@sha256:` digest pinning enforced fail-closed on all 4 `stacks/apps` workloads in `prod` (`apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, `apps:replicate_analytics_image_digest`), zero `apps:*_image` overrides in `stacks/apps/Pulumi.prod.yaml`, confirmed by `kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}'` (`SEC-10`); universal Pulumi `protect=True` security guardrails enforced across all environments (`s3_bucket_acl`, `s3_bucket_sse`, `s3_bucket_policy`, and `pg_acl` in `stacks/data` on `sandbox`/`staging`/`prod`, plus `pg_acl` in `stacks/analytics` `shared`) and Kapsule `auto_upgrade` enabled drift-free (`cluster:kapsule_version="1.37"`, `upgrade_pools=True`, pool `ignore_changes=["version"]`, staggered `saturday` `03:00` UTC non-prod / `sunday` `03:00` UTC `prod` windows verified via `scw k8s cluster get` and 0-diff `make preview stack=cluster`, `SEC-11`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
-| **CI/CD & ARC (`SEC-02` & `SEC-04`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox` and includes `172.16.0.0/24:5432` in `prod`; `cnp-arc-runners-k8s-apiserver` (`CiliumNetworkPolicy`) enforced in `arc-runners` on all 3 envs; all K8s & PG jobs execute on `docia-arc-<env>` (`cluster_addons`, `postgres_main`, `apps` validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` exclusively on `docia-arc-prod`, verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
+| **Security** | `sandbox` and `prod` break-glass Bastions disabled immediately after `pg_restore` (`network:bastion_enabled=false`, `bastion_allowed_ips` removed, `SEC-03`); Kapsule API Server ACL closed on `sandbox`/`staging`/`prod` (`cluster:k8s_api_allowed_cidrs` removed, zero personal IP in `stacks/cluster/Pulumi.<env>.yaml`, local `kubectl get nodes` blocked by default, `SEC-04`); PostgreSQL least-privilege verified (`SEC-05`: application roles `is_admin=False`, `docia_<env>_worker` restricted to strict DML `SELECT/INSERT/UPDATE/DELETE` with zero `TRUNCATE` and no cross-database access); PostgreSQL TLS `verify-ca` enforced (`SEC-06`: `apps:pg_ssl_mode="verify-ca"` fail-closed on `sandbox`/`staging`/`prod`, `docia-pg-main-ca-secret` mounted RO `0444` at `/etc/ssl/postgres/main/ca.crt` on all 4 workloads, `docia-pg-analytics-ca-secret` mounted RO exclusively on `replicate-analytics` at `/etc/ssl/postgres/analytics/ca.crt`, outside `envFrom`, and `pg_stat_ssl` 100% `ssl = t` on `pg-main` and `pg-analytics`); PodSecurityAdmission `restricted` (`pod-security.kubernetes.io/{enforce,audit,warn}=restricted` via `PSA_RESTRICTED_LABELS`) enforced on `docia-<env>` (`sandbox`/`staging`/`prod`), `arc-systems`, `arc-runners`, `docia-evals`, `docia-dbt`, and `docia-metabase` (`monitoring` intentionally excluded for `grafana/k8s-monitoring` / `alloy-operator`) with zero `PodSecurity` admission warnings/rejections, and all 5 system namespaces (`traefik`, `cert-manager`, `keda`, `monitoring`, `arc-systems`) enforce 4 Cilium/K8s policies each (`default-deny-all`, `allow-coredns-egress`, workload `netpol-*`, `cnp-*` with `kube-apiserver`/`host`/`remote-node` entities, anti-SSRF `:443`, `cert-manager` HTTP-01 pinned to `lb_public_ip/32:80`, `keda` Redis pinned to `private_subnet_cidr:6379`, `SEC-09`); immutable `@sha256:` digest pinning enforced fail-closed on all 4 `stacks/apps` workloads in `prod` (`apps:api_image_digest`, `apps:worker_image_digest`, `apps:remove_ppi_image_digest`, `apps:replicate_analytics_image_digest`), zero `apps:*_image` overrides in `stacks/apps/Pulumi.prod.yaml`, confirmed by `kubectl get deploy,cronjob -n docia-prod -o jsonpath='{..image}'` (`SEC-10`); universal Pulumi `protect=True` security guardrails enforced across all environments (`s3_bucket_acl`, `s3_bucket_sse`, `s3_bucket_policy`, and `pg_acl` in `stacks/data` on `sandbox`/`staging`/`prod`, plus `pg_acl` in `stacks/analytics` `shared`) and Kapsule `auto_upgrade` enabled drift-free (`cluster:kapsule_version="1.37"`, `upgrade_pools=True`, pool `ignore_changes=["version"]`, staggered `saturday` `03:00` UTC non-prod / `sunday` `03:00` UTC `prod` windows verified via `scw k8s cluster get` and 0-diff `make preview stack=cluster`, `SEC-11`); strict FQDN HTTPS `:443` `CiliumNetworkPolicy` (`toFQDNs`) enforced on `remove-ppi` (`cnp-cron-remove-ppi-egress`), `replicate-analytics` (`cnp-cron-replicate-analytics-egress`), `dbt-transform` (`cnp-cron-dbt-transform-egress`), `oauth2-proxy` (`cnp-oauth2-proxy-egress`), and `arc-runners` (`cnp-arc-https-egress`) with zero broad `0.0.0.0/0:443` egress and negative test confirmed (`https://example.com` blocked), strict `ssh-ed25519`-only Bastion host key pinning (`BastionHostKeyProvider`, `ssh-rsa` / `ecdsa-*` rejected), and `DenyInsecureTransport` (`aws:SecureTransport == "false"`) enforced on all S3 `BucketPolicy` resources (`stacks/data` and `stacks/base`, `SEC-13`); `api_replicas=1` while `AUTO_MIGRATE=true` without `pg_advisory_lock` | Every Phase / Phase 4 (`prod`) |
+| **CI/CD & ARC (`SEC-02`, `SEC-04` & `SEC-13`)** | `arc-systems` controller & listener pods `Running` on all 3 envs (`sandbox`, `staging`, `prod`); `netpol-arc-runners` has no `172.16.0.0/24` egress in `staging`/`sandbox`, includes `172.16.0.0/24:5432` in `prod`, and has zero broad `0.0.0.0/0:443` egress across all 3 envs; both `cnp-arc-runners-k8s-apiserver` (`SEC-04`) and `cnp-arc-https-egress` (`SEC-13`, `toFQDNs` `:443`) `CiliumNetworkPolicy` resources enforced in `arc-runners` on all 3 envs; `zizmor` CI gate passing and uniform 40-char SHA pinning enforced across all GitHub Actions workflows (`tests/test_ci_hygiene.py`); all K8s & PG jobs execute on `docia-arc-<env>` (`cluster_addons`, `postgres_main`, `apps` validated on `docia-arc-sandbox`; `deploy-prod.yml` executes `postgres_analytics`, `cluster_addons`, `postgres_main`, `apps`, `dbt`, and `metabase` exclusively on `docia-arc-prod`, verified via `Runner name`) | Every Phase / Phase 4 (`prod`) |
 | **BI / Business** | **CTO formal sign-off on Metabase OSS** (`https://metabase.documentia.numerique.gouv.fr`, ProConnect SSO & public dashboards verified); `dbt-transform` verified on `prod` cluster post-cutover | Phase 4 (`prod`) |
 | **Observability** | Logs (Loki) and Kubernetes metrics visible in Cockpit Grafana; AlertManager Tchap notifications healthy; zero critical alerts; `stacks/observability` (`shared`) deployed with runtime `GRAFANA_HTTP_HEADERS` (`scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh`) and zero `SCW_SECRET_KEY` / `httpHeaders` in `pulumi:providers:grafana` state (`SEC-08`) | Phase 1 & Phase 4 |
 
