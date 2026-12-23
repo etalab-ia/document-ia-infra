@@ -886,3 +886,193 @@ def test_validate_pem_certificate_uses_default_label() -> None:
     """Le label par défaut de `validate_pem_certificate` est `redis_ca_cert`."""
     with pytest.raises(ValueError, match="Certificat CA PEM invalide pour redis_ca_cert"):
         infra_lib.validate_pem_certificate("")
+
+
+def test_cockpit_rule_group_provider_metrics_crud_diff_and_validation() -> None:
+    """Teste `CockpitRuleGroupProvider` avec `ruler_type="metrics"` et la rétrocompatibilité."""
+    import io
+    import urllib.error
+    import urllib.request
+    from unittest.mock import patch
+
+    from infra_lib.cockpit_api import CockpitRuleGroup, CockpitRuleGroupProvider
+
+    class _FakeResp:
+        def __init__(self, status: int, body: str) -> None:
+            self._status = status
+            self._body = body.encode("utf-8")
+
+        def getcode(self) -> int:
+            return self._status
+
+        def read(self, _limit: int = -1) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    provider = CockpitRuleGroupProvider(retry_base_delay=0.0)
+    calls: list[tuple[str, str, dict[str, str], str]] = []
+    stored: dict[str, str] = {}
+    metrics_url = "https://metrics.cockpit.fr-par.scw.cloud"
+
+    class _FakeMetricsOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeResp:
+            method = req.get_method()
+            body = req.data.decode("utf-8") if isinstance(req.data, bytes) else ""
+            headers = {k.lower(): v for k, v in req.header_items()}
+            calls.append((method, req.full_url, headers, body))
+            if method == "POST":
+                stored["k8s-pods"] = body
+                return _FakeResp(202, "")
+            if method == "GET":
+                if "k8s-pods" not in stored:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                return _FakeResp(200, stored["k8s-pods"])
+            if method == "DELETE":
+                if "k8s-pods" not in stored:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, "Not Found", cast(Any, {}), io.BytesIO(b"not found")
+                    )
+                stored.pop("k8s-pods")
+                return _FakeResp(202, "")
+            raise AssertionError(f"Méthode inattendue : {method}")
+
+    yaml_v1 = (
+        "name: k8s-pods\n"
+        "interval: 1m\n"
+        "rules:\n"
+        "  - alert: PodOOM\n"
+        "    expr: 'up == 0'\n"
+        "    for: 0m\n"
+        "    labels:\n"
+        "      severity: critical\n"
+        "    annotations:\n"
+        "      summary: V1\n"
+        "      description: Desc V1\n"
+    )
+    yaml_v2 = yaml_v1.replace("summary: V1", "summary: V2")
+    yaml_no_for = yaml_v1.replace("    for: 0m\n", "")
+
+    # Anti-drift : `for: 0m` produit le même SHA-256 canonique qu'un `for` omis par Mimir
+    assert provider._canonical_rule_group_sha256(yaml_v1) == (
+        provider._canonical_rule_group_sha256(yaml_no_for)
+    )
+
+    props = {
+        "ruler_base_url": metrics_url,
+        "region": "fr-par",
+        "namespace": "document-ia",
+        "group_name": "k8s-pods",
+        "ruler_type": "metrics",
+        "canonical_yaml": yaml_v1,
+        "token": "tok-metrics-secret",
+    }
+
+    with patch("urllib.request.build_opener", return_value=_FakeMetricsOpener()):
+        created = provider.create(props)
+        assert created.id == "metrics-rule-group:fr-par:document-ia/k8s-pods"
+        assert created.outs is not None
+        assert created.outs["ruler_type"] == "metrics"
+        assert calls[-1][0] == "POST"
+        assert calls[-1][1] == f"{metrics_url}/prometheus/config/v1/rules/document-ia"
+        assert calls[-1][2]["x-token"] == "tok-metrics-secret"
+
+        assert provider.diff(created.id, created.outs, props).changes is False
+
+        # Update YAML -> POST sur /prometheus/config/v1/rules/... sans replace
+        diff_yaml = provider.diff(created.id, created.outs, {**props, "canonical_yaml": yaml_v2})
+        assert diff_yaml.changes is True
+        assert diff_yaml.replaces == []
+
+        updated = provider.update(created.id, created.outs, {**props, "canonical_yaml": yaml_v2})
+        assert updated.outs is not None
+        assert updated.outs["ruler_type"] == "metrics"
+        assert calls[-1][1] == f"{metrics_url}/prometheus/config/v1/rules/document-ia"
+
+        # Read 200 -> GET sur /prometheus/config/v1/rules/<ns>/<group>
+        read_res = provider.read(created.id, updated.outs)
+        assert read_res.id == created.id
+        assert read_res.outs is not None
+        assert read_res.outs["ruler_type"] == "metrics"
+        assert read_res.outs["content_sha256"] == updated.outs["content_sha256"]
+        assert calls[-1][0] == "GET"
+        assert calls[-1][1] == f"{metrics_url}/prometheus/config/v1/rules/document-ia/k8s-pods"
+
+        # Delete 202 + idempotence 404 + Read 404
+        provider.delete(created.id, updated.outs)
+        assert calls[-1][0] == "DELETE"
+        assert calls[-1][1] == f"{metrics_url}/prometheus/config/v1/rules/document-ia/k8s-pods"
+        provider.delete(created.id, updated.outs)
+        read_deleted = provider.read(created.id, updated.outs)
+        assert read_deleted.id == ""
+        assert read_deleted.outs == {}
+
+    # Rétrocompatibilité diff() : ancien state Loki sans clé `ruler_type` -> 0 diff, 0 replace
+    legacy_loki_olds = {
+        "ruler_base_url": "https://logs.cockpit.fr-par.scw.cloud",
+        "region": "fr-par",
+        "namespace": "document-ia",
+        "group_name": "k8s-pods",
+        "content_sha256": provider._canonical_rule_group_sha256(yaml_v1),
+        "token": "tok-loki-secret",
+    }
+    loki_news = {
+        **legacy_loki_olds,
+        "ruler_type": "loki",
+        "canonical_yaml": yaml_v1,
+    }
+    legacy_diff = provider.diff(
+        "loki-rule-group:fr-par:document-ia/k8s-pods", legacy_loki_olds, loki_news
+    )
+    assert legacy_diff.changes is False
+    assert legacy_diff.replaces == []
+
+    # Changement de ruler_type -> replace
+    type_change_diff = provider.diff(
+        "loki-rule-group:fr-par:document-ia/k8s-pods",
+        legacy_loki_olds,
+        {**loki_news, "ruler_type": "metrics"},
+    )
+    assert type_change_diff.changes is True
+    assert type_change_diff.replaces == ["ruler_type"]
+
+    # Rejet fail-closed d'un ruler_type invalide
+    for bad_type in ("prometheus", "", "LOKI", None, 42):
+        with pytest.raises(ValueError, match="ruler_type invalide"):
+            provider.create({**props, "ruler_type": bad_type})
+    with pytest.raises(ValueError, match="ruler_type invalide"):
+        CockpitRuleGroup(
+            "bad-rg",
+            ruler_base_url=metrics_url,
+            region="fr-par",
+            namespace="document-ia",
+            group_name="k8s-pods",
+            canonical_yaml=yaml_v1,
+            token="tok-metrics-secret",
+            ruler_type="invalid",
+        )
+
+    # Message d'erreur spécifique Metrics Ruler API avec masquage du token
+    class _FailMetricsOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 15) -> _FakeResp:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                403,
+                "Forbidden",
+                cast(Any, {}),
+                io.BytesIO(b"bad token tok-metrics-secret"),
+            )
+
+    with (
+        patch("urllib.request.build_opener", return_value=_FailMetricsOpener()),
+        pytest.raises(RuntimeError, match="Cockpit Metrics Ruler API.*HTTP 403") as exc_info,
+    ):
+        provider.create(props)
+    assert "tok-metrics-secret" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)

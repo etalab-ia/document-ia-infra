@@ -260,7 +260,7 @@ flowchart LR
         subgraph POOL_WRK["Node Pool: workers (Prive · Autoscaling 1..5x PRO2-XXS en Prod)"]
             subgraph NS_APP_WRK["Namespace docia-&lt;env&gt; — Traitement IA/OCR"]
                 KEDA_SO["KEDA ScaledObject + TriggerAuth<br/>lagCount=10 · +1/2min · -1/5min"]:::sys
-                WORKERS["document-ia-worker<br/>2Gi RAM/pod · ~2 pods/PRO2-XXS<br/>1 thread CPU (semaphore) + 7 HTTP I/O<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
+                WORKERS["document-ia-worker<br/>1500m CPU req (no CPU limit) · 2Gi-3Gi RAM<br/>2 threads CPU (configurable, in-process locks)<br/>Graceful drain 180s + XAUTOCLAIM"]:::worker
             end
         end
     end

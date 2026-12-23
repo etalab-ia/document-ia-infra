@@ -57,6 +57,7 @@ _EXPECTED_OUTPUT_KEYS: frozenset[str] = frozenset(ObservabilityStackOutput.__ann
 _STACK_DIR = Path(__file__).resolve().parent
 _DEFAULT_DASHBOARDS_DIR = _STACK_DIR / "dashboards"
 _DEFAULT_ALERTS_DIR = _STACK_DIR / "alerts"
+_DEFAULT_METRICS_ALERTS_DIR = _STACK_DIR / "metrics_alerts"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,7 @@ class ObservabilityStackResources(TypedDict):
     cockpit_rules_token: scaleway.observability.Token
     alertmanager_webhook: CockpitAlertmanagerConfig | None
     rule_groups: list[CockpitRuleGroup]
+    metrics_rule_groups: list[CockpitRuleGroup]
     stack_data: dict[str, Any]
 
 
@@ -532,6 +534,7 @@ def build_observability_stack(
     grafana_http_headers: str | None = None,
     dashboards_dir: Path | None = None,
     alerts_dir: Path | None = None,
+    metrics_alerts_dir: Path | None = None,
 ) -> ObservabilityStackResources:
     """Construit la stack Layer 1C `observability` (`env=shared`) et exporte `stack_data`."""
     validate_observability_config(ctx, cfg)
@@ -540,9 +543,13 @@ def build_observability_stack(
 
     effective_dashboards_dir = _DEFAULT_DASHBOARDS_DIR if dashboards_dir is None else dashboards_dir
     effective_alerts_dir = _DEFAULT_ALERTS_DIR if alerts_dir is None else alerts_dir
+    effective_metrics_alerts_dir = (
+        _DEFAULT_METRICS_ALERTS_DIR if metrics_alerts_dir is None else metrics_alerts_dir
+    )
 
     loaded_dashboards = load_dashboards(effective_dashboards_dir)
     loaded_rule_groups = load_alert_rule_groups(effective_alerts_dir)
+    loaded_metrics_rule_groups = load_alert_rule_groups(effective_metrics_alerts_dir)
 
     cockpit_grafana_url = base_output.apply(
         lambda out: _resolve_base_cockpit_grafana_url(out, "cockpit_grafana_url", region=ctx.region)
@@ -596,7 +603,36 @@ def build_observability_stack(
         lambda pair: _resolve_grafana_datasource_uid(pair[0], source_name=pair[1], kind="Loki")
     )
 
-    # 3b. Résolution dynamique de l'UID Grafana de la datasource Metrics (si configurée/exportée)
+    # 3b. Découverte mutualisée de la source Metrics (datasource Grafana + Metrics Ruler)
+    needs_metrics_source_discovery = cfg.grafana_metrics_datasource_name is None or bool(
+        loaded_metrics_rule_groups
+    )
+    if needs_metrics_source_discovery:
+
+        def _discover_metrics_source(
+            push_url: str | None,
+        ) -> pulumi.Output[tuple[str, str] | None]:
+            if push_url is None:
+                return pulumi.Output.from_input(None)
+            metrics_sources = scaleway.observability.get_sources_output(
+                project_id=project_id,
+                region=ctx.region,
+                type="metrics",
+            )
+            return metrics_sources.apply(
+                lambda sources: _resolve_metrics_source_from_push_url(
+                    sources,
+                    expected_push_url=push_url,
+                    region=ctx.region,
+                )
+            )
+
+        resolved_metrics_source: pulumi.Output[tuple[str, str] | None] = (
+            cockpit_metrics_push_url.apply(_discover_metrics_source)
+        )
+    else:
+        resolved_metrics_source = pulumi.Output.from_input(None)
+
     if cfg.grafana_metrics_datasource_name:
         metrics_ds_name_override = cfg.grafana_metrics_datasource_name.strip()
         metrics_datasource = grafana.oss.get_data_source_output(
@@ -612,7 +648,12 @@ def build_observability_stack(
         )
     else:
 
-        def _resolve_metrics_ds_uid_from_name(ds_name: str) -> pulumi.Output[str]:
+        def _resolve_metrics_ds_uid_from_source(
+            source_pair: tuple[str, str] | None,
+        ) -> pulumi.Output[str | None]:
+            if source_pair is None:
+                return pulumi.Output.from_input(None)
+            ds_name = f"{source_pair[0]} - {ctx.region}"
             metrics_ds = grafana.oss.get_data_source_output(
                 name=ds_name,
                 opts=pulumi.InvokeOutputOptions(provider=grafana_provider),
@@ -623,27 +664,7 @@ def build_observability_stack(
                 )
             )
 
-        def _discover_metrics_datasource_uid(push_url: str | None) -> pulumi.Output[str | None]:
-            if push_url is None:
-                return pulumi.Output.from_input(None)
-            metrics_sources = scaleway.observability.get_sources_output(
-                project_id=project_id,
-                region=ctx.region,
-                type="metrics",
-            )
-            resolved_metrics_source = metrics_sources.apply(
-                lambda sources: _resolve_metrics_source_from_push_url(
-                    sources,
-                    expected_push_url=push_url,
-                    region=ctx.region,
-                )
-            )
-            metrics_ds_name = resolved_metrics_source.apply(
-                lambda pair: f"{pair[0]} - {ctx.region}"
-            )
-            return metrics_ds_name.apply(_resolve_metrics_ds_uid_from_name)
-
-        metrics_datasource_uid = cockpit_metrics_push_url.apply(_discover_metrics_datasource_uid)
+        metrics_datasource_uid = resolved_metrics_source.apply(_resolve_metrics_ds_uid_from_source)
 
     # 3. Dossier Grafana & Dashboards JSON versionnés (triés alphabétiquement, protect=False)
     grafana_folder = grafana.oss.Folder(
@@ -705,7 +726,7 @@ def build_observability_stack(
         opts=ctx.protect_options(protect=False),
     )
 
-    # 5. Token Cockpit dédié (moindre privilège : setup_logs_rules + setup_alerts uniquement)
+    # 5. Token Cockpit dédié (moindre privilège : rules logs/metrics + alerts uniquement)
     cockpit_rules_token = scaleway.observability.Token(
         ctx.resource_name("cockpit-rules"),
         name=ctx.resource_name("cockpit-rules"),
@@ -719,7 +740,7 @@ def build_observability_stack(
             write_traces=False,
             query_traces=False,
             setup_logs_rules=True,
-            setup_metrics_rules=False,
+            setup_metrics_rules=True,
             setup_alerts=True,
         ),
         opts=ctx.protect_options(protect=False),
@@ -772,6 +793,40 @@ def build_observability_stack(
         )
         rule_groups.append(rule_group_resource)
 
+    # 7b. Déploiement des groupes de règles Metrics Ruler (Prometheus/Mimir)
+    metrics_rule_groups: list[CockpitRuleGroup] = []
+    if loaded_metrics_rule_groups:
+
+        def _require_metrics_ruler_url(source_pair: tuple[str, str] | None) -> str:
+            if source_pair is None:
+                raise ValueError(
+                    "Champ 'cockpit_metrics_url' absent dans BaseStackOutput : impossible de "
+                    "déployer les groupes de règles Metrics Ruler (fail-closed)."
+                )
+            return source_pair[1]
+
+        metrics_ruler_url = resolved_metrics_source.apply(_require_metrics_ruler_url)
+        for loaded_group in loaded_metrics_rule_groups:
+            rendered_yaml, _ = render_alert_rule_group_yaml(
+                loaded_group,
+                redis_lag_alert_threshold=cfg.redis_lag_alert_threshold,
+            )
+            metrics_rule_group_resource = CockpitRuleGroup(
+                f"metrics-rule-group-{loaded_group.name}",
+                ruler_base_url=metrics_ruler_url,
+                region=ctx.region,
+                namespace=cfg.rule_namespace,
+                group_name=loaded_group.name,
+                canonical_yaml=rendered_yaml,
+                token=cockpit_rules_token.secret_key,
+                ruler_type="metrics",
+                opts=ctx.protect_options(
+                    protect=False,
+                    opts=pulumi.ResourceOptions(depends_on=[alert_manager, cockpit_rules_token]),
+                ),
+            )
+            metrics_rule_groups.append(metrics_rule_group_resource)
+
     # 8. Export du contrat strictement non sensible `ObservabilityStackOutput`
     dashboard_uids_output: pulumi.Input[list[str]] = (
         pulumi.Output.all(*[dash.uid for dash in dashboards]).apply(lambda uids: list(uids))
@@ -807,6 +862,7 @@ def build_observability_stack(
         "cockpit_rules_token": cockpit_rules_token,
         "alertmanager_webhook": alertmanager_webhook,
         "rule_groups": rule_groups,
+        "metrics_rule_groups": metrics_rule_groups,
         "stack_data": stack_data,
     }
 

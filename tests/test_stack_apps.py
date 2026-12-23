@@ -391,6 +391,9 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert staging_cfg.api_key_allow_v1 is False
     assert staging_cfg.rate_limit_requests_per_minute == 100
     assert staging_cfg.rate_limit_requests_per_day == 1000
+    assert staging_cfg.worker_cpu_request == "1500m"
+    assert staging_cfg.worker_omp_num_threads == 2
+    assert staging_cfg.worker_omp_thread_limit == 2
     assert staging_cfg.qrdet_model_size == "s"
     assert staging_cfg.worker_drain_timeout_s == 150.0
     assert staging_cfg.worker_shutdown_timeout_s == 170.0
@@ -410,8 +413,16 @@ def test_load_apps_config_applies_defaults_non_prod_and_prod() -> None:
     assert prod_cfg.api_replicas == 1
     assert prod_cfg.rate_limit_requests_per_minute == 300
     assert prod_cfg.rate_limit_requests_per_day == 5000
+    assert prod_cfg.worker_cpu_request == "1500m"
+    assert prod_cfg.worker_omp_num_threads == 2
+    assert prod_cfg.worker_omp_thread_limit == 2
     assert prod_cfg.keda_min_replicas == 2
     assert prod_cfg.keda_max_replicas == 5
+
+    direct_cfg = _valid_apps_config("staging")
+    assert direct_cfg.worker_cpu_request == "1500m"
+    assert direct_cfg.worker_omp_num_threads == 2
+    assert direct_cfg.worker_omp_thread_limit == 2
 
 
 def test_apps_config_repr_hides_all_secrets() -> None:
@@ -534,6 +545,30 @@ def test_apps_config_repr_hides_all_secrets() -> None:
         ("staging", {"rate_limit_requests_per_day": -5}, "rate_limit_requests_per_day"),
         ("staging", {"redis_worker_number": 0}, "redis_worker_number"),
         ("staging", {"worker_db_max_connections": 0}, "worker_db_max_connections"),
+        ("staging", {"worker_cpu_request": ""}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "0"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "0m"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "50m"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "-500m"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "2Gi"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "abc"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": " 1500m"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": True}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": 1500}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "1\u0660\u0660m"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "1500"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "NaN"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "Infinity"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "1e3"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_cpu_request": "1500m\n"}, "worker_cpu_request invalide"),
+        ("staging", {"worker_omp_num_threads": 0}, "worker_omp_num_threads invalide"),
+        ("staging", {"worker_omp_num_threads": -1}, "worker_omp_num_threads invalide"),
+        ("staging", {"worker_omp_num_threads": True}, "worker_omp_num_threads invalide"),
+        ("staging", {"worker_omp_num_threads": 17}, "worker_omp_num_threads invalide"),
+        ("staging", {"worker_omp_thread_limit": 0}, "worker_omp_thread_limit invalide"),
+        ("staging", {"worker_omp_thread_limit": -1}, "worker_omp_thread_limit invalide"),
+        ("staging", {"worker_omp_thread_limit": False}, "worker_omp_thread_limit invalide"),
+        ("staging", {"worker_omp_thread_limit": 17}, "worker_omp_thread_limit invalide"),
         ("staging", {"keda_min_replicas": 0}, "keda_min_replicas invalide"),
         ("prod", {"keda_min_replicas": 1}, "keda_min_replicas invalide"),
         ("staging", {"keda_min_replicas": 4, "keda_max_replicas": 3}, "keda_max_replicas invalide"),
@@ -701,6 +736,14 @@ def test_validate_apps_config_rejects_invalid_configs(
 def test_validate_apps_config_accepts_supported_pg_ssl_modes(pg_ssl_mode: str) -> None:
     """`validate_apps_config` accepte exclusivement verify-ca et verify-full (SEC-06)."""
     cfg = _valid_apps_config("staging", pg_ssl_mode=pg_ssl_mode)
+    api_host = validate_apps_config(_apps_context("staging"), cfg)
+    assert api_host == "api.staging.document-ia.beta.gouv.fr"
+
+
+@pytest.mark.parametrize("worker_cpu_request", ["100m", "1500m", "3000m", "0.5", "1", "1.5", "2"])
+def test_validate_apps_config_accepts_valid_worker_cpu_quantities(worker_cpu_request: str) -> None:
+    """`validate_apps_config` accepte les quantités CPU Kubernetes valides (>= 100m)."""
+    cfg = _valid_apps_config("staging", worker_cpu_request=worker_cpu_request)
     api_host = validate_apps_config(_apps_context("staging"), cfg)
     assert api_host == "api.staging.document-ia.beta.gouv.fr"
 
@@ -1301,9 +1344,10 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         ]
         worker_container = worker_pod["containers"][0]
         assert worker_container["resources"] == {
-            "requests": {"cpu": "500m", "memory": "2Gi"},
-            "limits": {"cpu": "2000m", "memory": "3Gi"},
+            "requests": {"cpu": "1500m", "memory": "2Gi"},
+            "limits": {"memory": "3Gi"},
         }
+        assert "cpu" not in worker_container["resources"]["limits"]
         assert worker_container["envFrom"] == [{"secretRef": {"name": "docia-worker-secret"}}]
         worker_env = _env_list_to_dict(worker_container["env"])
         assert "TESSDATA_PREFIX" not in worker_env
@@ -1312,7 +1356,13 @@ def test_build_apps_stack_staging_nominal_complete_verification() -> None:
         assert worker_env["QRDET_MODEL_SIZE"] == "s"
         assert worker_env["EVENT_CONSUMER_GROUP"] == "document-ia-worker-workflow"
         assert worker_env["MALLOC_ARENA_MAX"] == "2"
-        assert worker_env["OMP_NUM_THREADS"] == "1"
+        assert worker_env["OMP_NUM_THREADS"] == "2"
+        assert worker_env["OMP_THREAD_LIMIT"] == "2"
+        assert worker_env["MKL_NUM_THREADS"] == "2"
+        assert worker_env["OPENBLAS_NUM_THREADS"] == "2"
+        assert worker_env["NUMEXPR_NUM_THREADS"] == "2"
+        assert worker_env["VECLIB_MAXIMUM_THREADS"] == "2"
+        assert worker_env["OPENCV_FOR_THREADS_NUM"] == "2"
         assert worker_env["YOLO_OFFLINE"] == "true"
         assert worker_env["YOLO_CONFIG_DIR"] == "/tmp/Ultralytics"
         assert worker_env["POSTGRES_SSL_MODE"] == "verify-ca"
@@ -1973,6 +2023,44 @@ def test_build_apps_stack_custom_app_env_base_url_and_worker_params() -> None:
     run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
 
 
+def test_build_apps_stack_custom_worker_cpu_and_threading_overrides() -> None:
+    """Vérifie la propagation des overrides CPU/threading au Deployment `document-ia-worker`."""
+    mocks = DocumentIAMocks()
+    ctx = _apps_context("staging")
+    cfg = _valid_apps_config(
+        "staging",
+        worker_cpu_request="3000m",
+        worker_omp_num_threads=3,
+        worker_omp_thread_limit=4,
+    )
+
+    async def _check() -> None:
+        resources = _build_default_stack(ctx, cfg)
+        await _await_apps_resources(resources)
+
+        worker_dep = next(
+            r.inputs
+            for r in mocks.resources_by_type("kubernetes:apps/v1:Deployment")
+            if r.inputs["metadata"]["name"] == "document-ia-worker"
+        )
+        worker_container = worker_dep["spec"]["template"]["spec"]["containers"][0]
+        assert worker_container["resources"] == {
+            "requests": {"cpu": "3000m", "memory": "2Gi"},
+            "limits": {"memory": "3Gi"},
+        }
+        assert "cpu" not in worker_container["resources"]["limits"]
+        worker_env = _env_list_to_dict(worker_container["env"])
+        assert worker_env["OMP_NUM_THREADS"] == "3"
+        assert worker_env["OMP_THREAD_LIMIT"] == "4"
+        assert worker_env["MKL_NUM_THREADS"] == "3"
+        assert worker_env["OPENBLAS_NUM_THREADS"] == "3"
+        assert worker_env["NUMEXPR_NUM_THREADS"] == "3"
+        assert worker_env["VECLIB_MAXIMUM_THREADS"] == "3"
+        assert worker_env["OPENCV_FOR_THREADS_NUM"] == "3"
+
+    run_with_pulumi_mocks(mocks, _check, project="apps", stack="staging")
+
+
 def test_build_apps_stack_api_replicas_gt_one_keeps_default_rolling_update() -> None:
     """Avec `api_replicas > 1`, `document-ia-api` conserve `RollingUpdate` par défaut."""
     mocks = DocumentIAMocks()
@@ -2168,6 +2256,9 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
         )
     assert cfg.base_url == expected_base_urls[env]
     assert cfg.api_key_allow_v1 is False
+    assert cfg.worker_cpu_request == "1500m"
+    assert cfg.worker_omp_num_threads == 2
+    assert cfg.worker_omp_thread_limit == 2
     assert cfg.qrdet_model_size == "s"
     assert cfg.worker_drain_timeout_s == 150.0
     assert cfg.worker_shutdown_timeout_s == 170.0
