@@ -380,8 +380,8 @@ Document IA consists of **5 runtime workloads** built from hardened multi-stage 
 classDiagram
     class DocumentIA_API {
         +Image: document-ia-api
-        +Runtime: FastAPI (Gunicorn + Uvicorn :8000)
-        +Startup: Alembic auto_migrate() (Main DB only)
+        +InitContainer: migrate (Alembic + pg_advisory_lock, Main DB only)
+        +Runtime: FastAPI (Gunicorn + Uvicorn :8000, AUTO_MIGRATE=false, WEB_CONCURRENCY=1/2)
         +Background: AsyncIoConsumer (webhook_stream)
         +Admission: Redis Lua quota & backlog hysteresis
     }
@@ -1004,9 +1004,9 @@ spec:
 | **`terminationGracePeriodSeconds`** | `180` *(+ built-in `XAUTOCLAIM` zero-loss reclaim)* | `180` *(+ built-in `XAUTOCLAIM` zero-loss reclaim)* |
 | **Kapsule `workers` Node Pool (`min_size..max_size`)** | `1..3` (`DEV1-M` 4 GiB, 1 pod/node with `request <= 2Gi`, aligned with `maxReplicaCount: 3`) | `1..5` (`PRO2-XXS` 2 vCPU / 8 GiB, ~2 worker pods/node) |
 
-> [!WARNING]
-> **`document-ia-api` Multi-Replica Constraint (`AUTO_MIGRATE=true`)**:
-> Because `document-ia-api` currently runs Alembic `auto_migrate()` on container startup (`AUTO_MIGRATE=true`), starting multiple replicas simultaneously can cause DDL race conditions on `alembic_version`. At launch, `prod` runs **1 API replica (`1Gi` RAM)** (matching current ~26k files/day production load) with a generous `startupProbe`. Before scaling `document-ia-api` to $\ge 2$ replicas (+ `PodDisruptionBudget`), an application evolution in `document-ia` is required (PostgreSQL `pg_advisory_lock` around Alembic or a dedicated migration `initContainer`/Job).
+> [!NOTE]
+> **`document-ia-api` Migration Serialization & Multi-Replica Readiness**:
+> Main DB Alembic migrations are now serialized via a dedicated PSA-`restricted` `initContainer: migrate` (`python -m document_ia_infra.data.migrate`) guarded by PostgreSQL `pg_advisory_lock`, with `AUTO_MIGRATE=false` on the main Gunicorn container. `prod` currently runs **1 API replica (`1Gi` RAM)** with `WEB_CONCURRENCY=2` (and `WEB_CONCURRENCY=1` in non-prod) and a generous `startupProbe`; scaling `document-ia-api` to $\ge 2$ replicas (+ `PodDisruptionBudget`) is now technically unblocked.
 
 ---
 
@@ -1114,7 +1114,7 @@ All persistence layers rely on **Scaleway-native mechanisms** with strict region
 |---|---|---|---|---|
 | **Role-Scoped Runtime Secrets** | `core.v1.Secret` (7 dedicated secrets) | Least-privilege secrets materialized per workload (`docia-api-secret`, `docia-worker-secret`, `docia-evals-secret`, `docia-cron-ppi-secret`, `docia-cron-analytics-secret`, `docia-cron-dbt-secret`, `docia-keda-redis-secret`) from upstream Pulumi `stack_secrets` + external secrets stored via `pulumi config set --secret` (`stacks/apps/Pulumi.<env>.yaml`: `OPENAI_API_KEY`, `PROCONNECT_CLIENT_SECRET`, `API_KEY_PEPPER_*`, `WEBHOOK_SECRET_ENCRYPTION_KEY`, `DOCUMENT_IA_API_KEY`). Zero plaintext passwords in Pod `env:` specs | 7 scoped Secrets per env | 7 scoped Secrets |
 | **Cilium Isolation** | `networking.v1.NetworkPolicy` | Strict East-West & anti-SSRF rules isolating pods to their own env's Main RDB, Redis, `pg-analytics` (`<analytics_db_ip>/32:5432`, for **`replicate-analytics` & `dbt-transform` CronJobs only**), and authorized egress | Applied per env namespace | Applied per env namespace |
-| **API & Console (Evals)** | `apps.v1.Deployment` + `core.v1.Service` | • `document-ia-api` (`1Gi` RAM, `AUTO_MIGRATE=true`, `startupProbe` + `/api/v1/health` probes)<br/>• `document-ia-evals` (Streamlit Console + ProConnect OIDC) | 1 API replica, 1 Console replica | 1 API replica at launch *(multi-replica requires `document-ia` migration lock)*, 1–2 Console replicas |
+| **API & Console (Evals)** | `apps.v1.Deployment` + `core.v1.Service` | • `document-ia-api` (`1Gi` RAM, `initContainer: migrate` + `pg_advisory_lock`, `AUTO_MIGRATE=false`, `WEB_CONCURRENCY=1` non-prod / `2` prod, `startupProbe` + `/api/v1/health` probes)<br/>• `document-ia-evals` (Streamlit Console + ProConnect OIDC) | 1 API replica (`WEB_CONCURRENCY=1`), 1 Console replica | 1 API replica (`WEB_CONCURRENCY=2`, multi-replica unblocked), 1–2 Console replicas |
 | **Workers & KEDA** | `apps.v1.Deployment` + `keda.sh/v1alpha1.TriggerAuthentication` + `ScaledObject` | `document-ia-worker` (prewarms 4 SHA-256 AI models, consumes `event_stream`, `terminationGracePeriodSeconds: 180`) + KEDA `TriggerAuthentication` (Redis TLS `ca` + auth) & `ScaledObject` (`lagCount: "10"`, `enableTLS: "true"`, `+1/120s` up, `300s` stabilization & `-1/300s` down) | 1..3 replicas | 1–2..5–10 replicas |
 | **Scheduled Jobs** | `batch.v1.CronJob` | All 3 set `concurrencyPolicy: Forbid` & `activeDeadlineSeconds`:<br/>• `remove-ppi` (`0 3 * * *`, size `S` equivalent)<br/>• `replicate-analytics` (`0 5 * * *`, `ANALYTICS_POSTGRES_SCHEMA=<env>`, size `L` equivalent, writes completion watermark)<br/>• `dbt-transform` (`30 5 * * *`, `dbt-core` + `dbt-postgres` on `schema=<env>`, startup completion/freshness guard with J+1 catch-up, replaces dbt Cloud) | 3 CronJobs | 3 CronJobs |
 | **Ingress (Automated TLS)** | `networking.v1.Ingress` | Host-based TLS 1.3 routing (`api.<env>.*`, `console.<env>.*`; prod: `api.*`, `console.*`) targeting **Traefik** with `cert-manager.io/cluster-issuer: letsencrypt-prod` (DNS `A` records hosted on OVH) | Per-env hostnames | Prod hostnames |
@@ -1718,7 +1718,7 @@ flowchart TB
     K_SEC["7 Role-Scoped core.v1.Secrets<br/>(docia-api-secret, docia-worker-secret, docia-evals-secret, docia-cron-ppi-secret,<br/>docia-cron-analytics-secret, docia-cron-dbt-secret, docia-keda-redis-secret)"]
     NETPOL["networking.v1.NetworkPolicy<br/>(Cilium Namespace, East-West, pg-analytics /32:5432 & Anti-SSRF Isolation)"]
 
-    DEPLOY_API["apps.v1.Deployment + Service ('document-ia-api')<br/>(Runs AUTO_MIGRATE=true on Main DB only)"]
+    DEPLOY_API["apps.v1.Deployment + Service ('document-ia-api')<br/>(initContainer: migrate + pg_advisory_lock, AUTO_MIGRATE=false)"]
     DEPLOY_WRK["apps.v1.Deployment ('document-ia-worker')<br/>(Prewarms 4 SHA-256 AI models, consumes event_stream)"]
     KEDA_SO["keda.sh/v1alpha1.TriggerAuthentication + ScaledObject ('worker-scaler')<br/>(Redis Streams TLS + CA + Auth, lagCount=10, +1/120s up, 300s cooldown down)"]
     DEPLOY_EVALS["apps.v1.Deployment + Service ('document-ia-evals')<br/>(Streamlit Console + ProConnect OIDC)"]

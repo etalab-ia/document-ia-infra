@@ -318,5 +318,5 @@ flowchart LR
    * Metabase OSS ne supporte **pas** OpenID Connect (ProConnect) nativement (licence Pro/Enterprise requise).
    * Baseline proposée : auth native email/mot de passe fort + *Public Sharing links* pour les dashboards publics (à valider avec le CTO).
 3. **Passage de `document-ia-api` en Multi-Réplicas (`prod`)** :
-   * Lancement avec **1 réplica API (`1Gi`)** (identique à la prod actuelle) car `AUTO_MIGRATE=true` au démarrage risque une *race condition* Alembic en multi-pods.
-   * Évolution à planifier dans `document-ia` (`pg_advisory_lock` ou `initContainer` de migration) pour passer à $\ge 2$ réplicas + `PodDisruptionBudget`.
+   * La sérialisation des migrations Main DB est désormais implémentée via un `initContainer: migrate` + `pg_advisory_lock` avec `AUTO_MIGRATE=false` sur Gunicorn (`WEB_CONCURRENCY=2` en `prod`).
+   * Le blocage technique est levé : le passage de **1 réplica API (`1Gi`)** à $\ge 2$ réplicas + `PodDisruptionBudget` ne dépend plus que d'un arbitrage capacité / disponibilité.
