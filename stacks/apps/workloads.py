@@ -398,13 +398,13 @@ def create_workloads(
         "YOLO_OFFLINE": "true",
         "YOLO_CONFIG_DIR": "/tmp/Ultralytics",
         "MALLOC_ARENA_MAX": "2",
-        "OMP_NUM_THREADS": "1",
-        "OMP_THREAD_LIMIT": "1",
-        "MKL_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "NUMEXPR_NUM_THREADS": "1",
-        "VECLIB_MAXIMUM_THREADS": "1",
-        "OPENCV_FOR_THREADS_NUM": "1",
+        "OMP_NUM_THREADS": str(cfg.worker_omp_num_threads),
+        "OMP_THREAD_LIMIT": str(cfg.worker_omp_thread_limit),
+        "MKL_NUM_THREADS": str(cfg.worker_omp_num_threads),
+        "OPENBLAS_NUM_THREADS": str(cfg.worker_omp_num_threads),
+        "NUMEXPR_NUM_THREADS": str(cfg.worker_omp_num_threads),
+        "VECLIB_MAXIMUM_THREADS": str(cfg.worker_omp_num_threads),
+        "OPENCV_FOR_THREADS_NUM": str(cfg.worker_omp_num_threads),
         "TWO_D_DOC_CRL_REFRESH_ENABLED": "true",
         "MAX_FILE_SIZE": str(cfg.max_file_size),
         "FILE_ALLOW_INSECURE_HTTP": "false",
@@ -468,9 +468,11 @@ def create_workloads(
                                 )
                             ],
                             env=build_non_secret_env_vars(worker_env_map),
+                            # Pas de `limits.cpu` sur le pool `workers` dédié pour éviter
+                            # le CFS throttling lors des bursts OCR/ML (PyTorch/OpenCV/Tesseract).
                             resources=k8s.core.v1.ResourceRequirementsArgs(
-                                requests={"cpu": "500m", "memory": "2Gi"},
-                                limits={"cpu": "2000m", "memory": "3Gi"},
+                                requests={"cpu": cfg.worker_cpu_request, "memory": "2Gi"},
+                                limits={"memory": "3Gi"},
                             ),
                             volume_mounts=[worker_tmp_mount, worker_ca_mount, worker_pg_ca_mount],
                         )

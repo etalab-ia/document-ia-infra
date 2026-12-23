@@ -1,0 +1,30 @@
+name: document-ia-k8s-pod-alerts
+interval: 1m
+rules:
+  - alert: DocumentIAPodOOMKilled
+    expr: '(max by (env, namespace, pod, container) (kube_pod_container_status_last_terminated_reason{namespace=~"docia-.*", reason="OOMKilled"}) == 1) and (sum by (env, namespace, pod, container) (increase(kube_pod_container_status_restarts_total{namespace=~"docia-.*"}[15m])) > 0)'
+    for: 0m
+    labels:
+      severity: critical
+      component: kubernetes
+    annotations:
+      summary: "Pod {{ $labels.pod }} (conteneur {{ $labels.container }}) OOMKilled dans {{ $labels.namespace }} ({{ $labels.env }})"
+      description: "Le conteneur {{ $labels.container }} du pod {{ $labels.pod }} (namespace {{ $labels.namespace }}, env {{ $labels.env }}) a été terminé par le kernel Linux (OOMKilled) et a redémarré au cours des 15 dernières minutes. Consulter le dashboard Grafana « Document IA — K8s Resources & Autoscaling »."
+  - alert: DocumentIAPodCrashLoopBackOff
+    expr: 'max by (env, namespace, pod, container) (kube_pod_container_status_waiting_reason{namespace=~"docia-.*", reason="CrashLoopBackOff"}) == 1'
+    for: 2m
+    labels:
+      severity: critical
+      component: kubernetes
+    annotations:
+      summary: "Pod {{ $labels.pod }} (conteneur {{ $labels.container }}) en CrashLoopBackOff dans {{ $labels.namespace }} ({{ $labels.env }})"
+      description: "Le conteneur {{ $labels.container }} du pod {{ $labels.pod }} (namespace {{ $labels.namespace }}, env {{ $labels.env }}) est bloqué en CrashLoopBackOff depuis au moins 2 minutes. Consulter le dashboard Grafana « Document IA — K8s Resources & Autoscaling »."
+  - alert: DocumentIAPodFrequentRestarts
+    expr: 'sum by (env, namespace, pod, container) (increase(kube_pod_container_status_restarts_total{namespace=~"docia-.*"}[15m])) >= 3'
+    for: 2m
+    labels:
+      severity: warning
+      component: kubernetes
+    annotations:
+      summary: "Redémarrages fréquents du pod {{ $labels.pod }} (conteneur {{ $labels.container }}) dans {{ $labels.namespace }} ({{ $labels.env }})"
+      description: "Le conteneur {{ $labels.container }} du pod {{ $labels.pod }} (namespace {{ $labels.namespace }}, env {{ $labels.env }}) a subi {{ $value | humanize }} redémarrages au cours des 15 dernières minutes (seuil >= 3). Consulter le dashboard Grafana « Document IA — K8s Resources & Autoscaling »."

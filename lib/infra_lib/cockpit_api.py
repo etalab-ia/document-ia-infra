@@ -581,7 +581,7 @@ class CockpitAlertmanagerConfig(pulumi.dynamic.Resource):
 
 
 class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
-    """Provider dynamique autonome Pulumi gérant un groupe de règles Loki Ruler sur Cockpit."""
+    """Provider dynamique autonome Pulumi gérant un groupe de règles Loki/Metrics Ruler Cockpit."""
 
     def __init__(self, *, retry_base_delay: float = 1.0) -> None:
         super().__init__()
@@ -649,12 +649,36 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         return url.rstrip("/")
 
     @staticmethod
+    def _validate_ruler_type(value: object) -> str:
+        if not isinstance(value, str) or value not in ("loki", "metrics"):
+            raise ValueError(
+                f"ruler_type invalide : {value!r} (attendu parmi ['loki', 'metrics'])."
+            )
+        return value
+
+    @staticmethod
+    def _rules_url(
+        base_url: str,
+        namespace: str,
+        group_name: str | None = None,
+        *,
+        ruler_type: str = "loki",
+    ) -> str:
+        from urllib.parse import quote
+
+        prefix = "prometheus/config/v1/rules" if ruler_type == "metrics" else "loki/api/v1/rules"
+        encoded_ns = quote(namespace, safe="")
+        if group_name is None:
+            return f"{base_url}/{prefix}/{encoded_ns}"
+        return f"{base_url}/{prefix}/{encoded_ns}/{quote(group_name, safe='')}"
+
+    @staticmethod
     def _validate_segment(value: str, field_name: str) -> str:
         import re
 
         clean = str(value).strip()
         if not re.fullmatch(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", clean) or ".." in clean:
-            raise ValueError(f"Segment {field_name} invalide pour Loki Ruler : {value!r}")
+            raise ValueError(f"Segment {field_name} invalide pour Cockpit Ruler : {value!r}")
         return clean
 
     @staticmethod
@@ -679,7 +703,7 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
             for rule in raw_rules:
                 if isinstance(rule, dict):
                     norm_rule = dict(rule)
-                    if norm_rule.get("for") in (None, "", "0s"):
+                    if norm_rule.get("for") in (None, "", "0s", "0m"):
                         norm_rule.pop("for", None)
                     normalized_rules.append(norm_rule)
                 else:
@@ -705,6 +729,7 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         token: str,
         body: str | None = None,
         allow_404: bool = False,
+        ruler_type: str = "loki",
     ) -> tuple[int, str]:
         import http.client
         import re
@@ -714,8 +739,11 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         import urllib.request
         from contextlib import suppress
 
+        api_label = (
+            "Cockpit Metrics Ruler API" if ruler_type == "metrics" else "Cockpit Loki Ruler API"
+        )
         if not token or not token.strip():
-            raise ValueError("Token Cockpit manquant pour l'appel Loki Ruler API.")
+            raise ValueError(f"Token Cockpit manquant pour l'appel {api_label}.")
 
         class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(
@@ -780,18 +808,18 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
                 safe_err = _redact(err_body or str(exc.reason))
                 if exc.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                     last_error = RuntimeError(
-                        f"Cockpit Loki Ruler API ({method} {url}) HTTP {exc.code}: {safe_err}"
+                        f"{api_label} ({method} {url}) HTTP {exc.code}: {safe_err}"
                     )
                     if self._retry_base_delay > 0:
                         time.sleep(self._retry_base_delay * attempt)
                     continue
                 raise RuntimeError(
-                    f"Cockpit Loki Ruler API ({method} {url}) HTTP {exc.code}: {safe_err}"
+                    f"{api_label} ({method} {url}) HTTP {exc.code}: {safe_err}"
                 ) from None
             except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
                 safe_reason = _redact(str(exc))
                 last_error = RuntimeError(
-                    f"Cockpit Loki Ruler API ({method} {url}) erreur réseau: {safe_reason}"
+                    f"{api_label} ({method} {url}) erreur réseau: {safe_reason}"
                 )
                 if attempt < max_attempts:
                     if self._retry_base_delay > 0:
@@ -803,11 +831,10 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         raise last_error
 
     def create(self, props: dict[str, Any]) -> pulumi.dynamic.CreateResult:
-        from urllib.parse import quote
-
         import yaml
 
         region = str(props["region"])
+        ruler_type = self._validate_ruler_type(props.get("ruler_type", "loki"))
         base_url = self._validate_ruler_url(str(props["ruler_base_url"]), region)
         namespace = self._validate_segment(str(props["namespace"]), "namespace")
         group_name = self._validate_segment(str(props["group_name"]), "group_name")
@@ -829,9 +856,10 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
 
         self._http_request(
             method="POST",
-            url=f"{base_url}/loki/api/v1/rules/{quote(namespace, safe='')}",
+            url=self._rules_url(base_url, namespace, ruler_type=ruler_type),
             token=token,
             body=canonical_yaml,
+            ruler_type=ruler_type,
         )
 
         outs: dict[str, Any] = {
@@ -839,11 +867,12 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
             "region": region,
             "namespace": namespace,
             "group_name": group_name,
+            "ruler_type": ruler_type,
             "content_sha256": content_sha256,
             "token": token,
         }
         return pulumi.dynamic.CreateResult(
-            id_=f"loki-rule-group:{region}:{namespace}/{group_name}",
+            id_=f"{ruler_type}-rule-group:{region}:{namespace}/{group_name}",
             outs=outs,
         )
 
@@ -859,12 +888,21 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         raw_url = _news.get("ruler_base_url")
         raw_namespace = _news.get("namespace")
         raw_group_name = _news.get("group_name")
+        raw_ruler_type = _news.get("ruler_type", "loki")
         raw_yaml = _news.get("canonical_yaml")
         raw_token = _news.get("token")
 
         replaces: list[str] = []
         if raw_region == unknown or _olds.get("region") != str(raw_region):
             replaces.append("region")
+
+        if raw_ruler_type == unknown:
+            replaces.append("ruler_type")
+        else:
+            new_ruler_type = self._validate_ruler_type(raw_ruler_type)
+            old_ruler_type = str(_olds.get("ruler_type", "loki"))
+            if old_ruler_type != new_ruler_type:
+                replaces.append("ruler_type")
 
         if raw_url == unknown or raw_region == unknown:
             if raw_url == unknown:
@@ -906,11 +944,10 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
         _olds: dict[str, Any],
         _news: dict[str, Any],
     ) -> pulumi.dynamic.UpdateResult:
-        from urllib.parse import quote
-
         import yaml
 
         region = str(_news["region"])
+        ruler_type = self._validate_ruler_type(_news.get("ruler_type", "loki"))
         base_url = self._validate_ruler_url(str(_news["ruler_base_url"]), region)
         namespace = self._validate_segment(str(_news["namespace"]), "namespace")
         group_name = self._validate_segment(str(_news["group_name"]), "group_name")
@@ -932,9 +969,10 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
 
         self._http_request(
             method="POST",
-            url=f"{base_url}/loki/api/v1/rules/{quote(namespace, safe='')}",
+            url=self._rules_url(base_url, namespace, ruler_type=ruler_type),
             token=token,
             body=canonical_yaml,
+            ruler_type=ruler_type,
         )
 
         outs: dict[str, Any] = {
@@ -942,15 +980,15 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
             "region": region,
             "namespace": namespace,
             "group_name": group_name,
+            "ruler_type": ruler_type,
             "content_sha256": content_sha256,
             "token": token,
         }
         return pulumi.dynamic.UpdateResult(outs=outs)
 
     def read(self, id_: str, props: dict[str, Any]) -> pulumi.dynamic.ReadResult:
-        from urllib.parse import quote
-
         region = str(props["region"])
+        ruler_type = self._validate_ruler_type(props.get("ruler_type", "loki"))
         base_url = self._validate_ruler_url(str(props["ruler_base_url"]), region)
         namespace = self._validate_segment(str(props["namespace"]), "namespace")
         group_name = self._validate_segment(str(props["group_name"]), "group_name")
@@ -958,12 +996,10 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
 
         status, body = self._http_request(
             method="GET",
-            url=(
-                f"{base_url}/loki/api/v1/rules/"
-                f"{quote(namespace, safe='')}/{quote(group_name, safe='')}"
-            ),
+            url=self._rules_url(base_url, namespace, group_name, ruler_type=ruler_type),
             token=token,
             allow_404=True,
+            ruler_type=ruler_type,
         )
         if status == 404:
             return pulumi.dynamic.ReadResult(id_="", outs={})
@@ -974,15 +1010,15 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
             "region": region,
             "namespace": namespace,
             "group_name": group_name,
+            "ruler_type": ruler_type,
             "content_sha256": remote_sha256,
             "token": token,
         }
         return pulumi.dynamic.ReadResult(id_=id_, outs=outs)
 
     def delete(self, _id: str, _props: dict[str, Any]) -> None:
-        from urllib.parse import quote
-
         region = str(_props["region"])
+        ruler_type = self._validate_ruler_type(_props.get("ruler_type", "loki"))
         base_url = self._validate_ruler_url(str(_props["ruler_base_url"]), region)
         namespace = self._validate_segment(str(_props["namespace"]), "namespace")
         group_name = self._validate_segment(str(_props["group_name"]), "group_name")
@@ -990,22 +1026,21 @@ class CockpitRuleGroupProvider(pulumi.dynamic.ResourceProvider):
 
         self._http_request(
             method="DELETE",
-            url=(
-                f"{base_url}/loki/api/v1/rules/"
-                f"{quote(namespace, safe='')}/{quote(group_name, safe='')}"
-            ),
+            url=self._rules_url(base_url, namespace, group_name, ruler_type=ruler_type),
             token=token,
             allow_404=True,
+            ruler_type=ruler_type,
         )
 
 
 class CockpitRuleGroup(pulumi.dynamic.Resource):
-    """Ressource dynamique Pulumi déclarant un groupe de règles Loki Ruler sur Scaleway Cockpit."""
+    """Ressource dynamique Pulumi déclarant un groupe de règles Loki/Metrics Ruler sur Cockpit."""
 
     ruler_base_url: pulumi.Output[str]
     region: pulumi.Output[str]
     namespace: pulumi.Output[str]
     group_name: pulumi.Output[str]
+    ruler_type: pulumi.Output[str]
     content_sha256: pulumi.Output[str]
 
     def __init__(
@@ -1018,8 +1053,11 @@ class CockpitRuleGroup(pulumi.dynamic.Resource):
         group_name: pulumi.Input[str],
         canonical_yaml: pulumi.Input[str],
         token: pulumi.Input[str],
+        ruler_type: pulumi.Input[str] = "loki",
         opts: pulumi.ResourceOptions | None = None,
     ) -> None:
+        if isinstance(ruler_type, str):
+            CockpitRuleGroupProvider._validate_ruler_type(ruler_type)
         merged_opts = pulumi.ResourceOptions.merge(
             opts,
             pulumi.ResourceOptions(additional_secret_outputs=["token"]),
@@ -1029,6 +1067,7 @@ class CockpitRuleGroup(pulumi.dynamic.Resource):
             "region": region,
             "namespace": namespace,
             "group_name": group_name,
+            "ruler_type": ruler_type,
             "canonical_yaml": canonical_yaml,
             "token": pulumi.Output.secret(token),
             "content_sha256": None,

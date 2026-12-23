@@ -6,6 +6,7 @@ import ipaddress
 import math
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import TypeIs
 from urllib.parse import urlparse
 
@@ -36,6 +37,12 @@ DEFAULT_RATE_LIMIT_PER_DAY_NON_PROD = 1000
 DEFAULT_RATE_LIMIT_PER_DAY_PROD = 5000
 DEFAULT_REDIS_WORKER_NUMBER = 10
 DEFAULT_WORKER_DB_MAX_CONNECTIONS = 5
+DEFAULT_WORKER_CPU_REQUEST = "1500m"
+DEFAULT_WORKER_OMP_NUM_THREADS = 2
+DEFAULT_WORKER_OMP_THREAD_LIMIT = 2
+MIN_WORKER_CPU_REQUEST_MILLICORES = 100
+MAX_WORKER_CPU_REQUEST_MILLICORES = 64_000
+MAX_WORKER_CPU_THREADS = 16
 DEFAULT_QRDET_MODEL_SIZE = "s"
 DEFAULT_WORKER_DRAIN_TIMEOUT_S = 150.0
 DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S = 170.0
@@ -88,6 +95,8 @@ _CONSUMER_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _API_KEY_PART_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _API_KEY_EDGE_PART_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_K8S_CPU_MILLICORES_RE = re.compile(r"^[1-9][0-9]*m$")
+_K8S_CPU_CORES_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +151,9 @@ class AppsStackConfig:
     # Dimensionnement Worker & KEDA
     redis_worker_number: int = DEFAULT_REDIS_WORKER_NUMBER
     worker_db_max_connections: int = DEFAULT_WORKER_DB_MAX_CONNECTIONS
+    worker_cpu_request: str = DEFAULT_WORKER_CPU_REQUEST
+    worker_omp_num_threads: int = DEFAULT_WORKER_OMP_NUM_THREADS
+    worker_omp_thread_limit: int = DEFAULT_WORKER_OMP_THREAD_LIMIT
     qrdet_model_size: str = DEFAULT_QRDET_MODEL_SIZE
     worker_drain_timeout_s: float = DEFAULT_WORKER_DRAIN_TIMEOUT_S
     worker_shutdown_timeout_s: float = DEFAULT_WORKER_SHUTDOWN_TIMEOUT_S
@@ -256,6 +268,21 @@ def load_apps_config(
         DEFAULT_WORKER_DB_MAX_CONNECTIONS if raw_worker_db_conn is None else raw_worker_db_conn
     )
 
+    raw_worker_cpu = config.get("worker_cpu_request")
+    worker_cpu_request = (
+        DEFAULT_WORKER_CPU_REQUEST if raw_worker_cpu is None else raw_worker_cpu.strip()
+    )
+
+    raw_worker_omp_threads = config.get_int("worker_omp_num_threads")
+    worker_omp_num_threads = (
+        DEFAULT_WORKER_OMP_NUM_THREADS if raw_worker_omp_threads is None else raw_worker_omp_threads
+    )
+
+    raw_worker_omp_limit = config.get_int("worker_omp_thread_limit")
+    worker_omp_thread_limit = (
+        DEFAULT_WORKER_OMP_THREAD_LIMIT if raw_worker_omp_limit is None else raw_worker_omp_limit
+    )
+
     raw_qrdet = config.get("qrdet_model_size")
     qrdet_model_size = DEFAULT_QRDET_MODEL_SIZE if raw_qrdet is None else raw_qrdet.strip()
 
@@ -349,6 +376,9 @@ def load_apps_config(
         rate_limit_requests_per_day=rate_limit_requests_per_day,
         redis_worker_number=redis_worker_number,
         worker_db_max_connections=worker_db_max_connections,
+        worker_cpu_request=worker_cpu_request,
+        worker_omp_num_threads=worker_omp_num_threads,
+        worker_omp_thread_limit=worker_omp_thread_limit,
         qrdet_model_size=qrdet_model_size,
         worker_drain_timeout_s=worker_drain_timeout_s,
         worker_shutdown_timeout_s=worker_shutdown_timeout_s,
@@ -692,6 +722,31 @@ def resolve_workload_image(
     return f"{clean_registry}/{image_name}:{clean_version}"
 
 
+def _validate_k8s_cpu_quantity(value: object, field_name: str) -> str:
+    """Valide une quantité CPU Kubernetes stricte (100m..64000m, chiffres ASCII uniquement)."""
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        raise ValueError(
+            f"{field_name} invalide : quantité CPU Kubernetes positive sans espaces requise "
+            f"(ex. '1500m' ou '1.5', reçu : {value!r})."
+        )
+    if _K8S_CPU_MILLICORES_RE.fullmatch(value):
+        millicores = Decimal(value[:-1])
+    elif _K8S_CPU_CORES_RE.fullmatch(value):
+        millicores = Decimal(value) * Decimal(1000)
+    else:
+        raise ValueError(
+            f"{field_name} invalide : quantité CPU Kubernetes attendue (entier/décimal positif "
+            f"ou millicores '^[1-9][0-9]*m$', reçu : {value!r})."
+        )
+    if not (MIN_WORKER_CPU_REQUEST_MILLICORES <= millicores <= MAX_WORKER_CPU_REQUEST_MILLICORES):
+        raise ValueError(
+            f"{field_name} invalide : quantité CPU attendue entre "
+            f"{MIN_WORKER_CPU_REQUEST_MILLICORES}m et {MAX_WORKER_CPU_REQUEST_MILLICORES}m "
+            f"(reçu : {value!r})."
+        )
+    return value
+
+
 def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
     """Valide les garde-fous plan-time fail-closed de `stacks/apps`.
 
@@ -843,6 +898,21 @@ def validate_apps_config(ctx: InfraContext, cfg: AppsStackConfig) -> str:
         raise ValueError(
             f"worker_db_max_connections invalide : {cfg.worker_db_max_connections!r} "
             "(attendu entier >= 1)."
+        )
+    _validate_k8s_cpu_quantity(cfg.worker_cpu_request, "worker_cpu_request")
+    if not _is_strict_int(cfg.worker_omp_num_threads) or not (
+        1 <= cfg.worker_omp_num_threads <= MAX_WORKER_CPU_THREADS
+    ):
+        raise ValueError(
+            f"worker_omp_num_threads invalide : {cfg.worker_omp_num_threads!r} "
+            f"(attendu entier entre 1 et {MAX_WORKER_CPU_THREADS})."
+        )
+    if not _is_strict_int(cfg.worker_omp_thread_limit) or not (
+        1 <= cfg.worker_omp_thread_limit <= MAX_WORKER_CPU_THREADS
+    ):
+        raise ValueError(
+            f"worker_omp_thread_limit invalide : {cfg.worker_omp_thread_limit!r} "
+            f"(attendu entier entre 1 et {MAX_WORKER_CPU_THREADS})."
         )
     if (
         not isinstance(cfg.qrdet_model_size, str)

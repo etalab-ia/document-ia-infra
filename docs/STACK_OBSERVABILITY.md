@@ -6,12 +6,12 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 
 ## 1. Scope & Position in the Stack DAG
 
-`stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
+`stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki & Prometheus/Mimir alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
 
 - **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`, `cockpit_metrics_url` (optional Cockpit Prometheus Metrics source used by 4 dashboards).
 - **Downstream consumers**: None required in the core infra DAG (optional consumption via `get_observability_stack_output("shared")`).
 - **Stateless reproducibility**: All resources provisioned in `stacks/observability` are 100 % declarative and stateless (`protect=False` across the stack), enabling clean teardowns and deterministic rebuilds from Git.
-- **Declarative catalog**: `stacks/observability` provisions 6 thematic Grafana dashboards (`dashboards/*.json`) and 4 Loki Ruler alert rule groups (`alerts/*.yaml`) covering API HTTP 5xx/health, worker workflows & LLM/OCR latencies, Redis Streams lag & DLQ, CronJobs (`RemovePPI`, `ReplicateAnalytics`, `dbt-transform`), K8s resources/KEDA autoscaling, and unified platform status.
+- **Declarative catalog**: `stacks/observability` provisions 6 thematic Grafana dashboards (`dashboards/*.json`), 4 Loki Ruler alert rule groups (`alerts/*.yaml`), and 1 Prometheus/Mimir Metrics Ruler alert rule group (`metrics_alerts/*.yaml`) covering API HTTP 5xx/health, worker workflows & LLM/OCR latencies, Redis Streams lag & DLQ, CronJobs (`RemovePPI`, `ReplicateAnalytics`, `dbt-transform`), K8s pod lifecycle (`OOMKilled`, `CrashLoopBackOff`, frequent restarts), K8s resources/KEDA autoscaling, and unified platform status.
 
 ### Intra-Stack Resource Dependency Graph
 
@@ -31,10 +31,10 @@ flowchart LR
     REF_BASE & PRECONF --> AM["scaleway.observability.AlertManager<br/>preconfigured_alert_ids + contact_points=[] (0 email)"]
 
     REF_BASE --> SOURCES["scaleway.observability.get_sources_output<br/>(match push_url == cockpit_loki_url -> name & url)"]
-    REF_BASE --> C_TOK["scaleway.observability.Token<br/>(cockpit-rules-documentia-shared)<br/>setup_logs_rules=True, setup_alerts=True<br/>(all other 7 scopes False)"]
+    REF_BASE --> C_TOK["scaleway.observability.Token<br/>(cockpit-rules-documentia-shared)<br/>setup_logs_rules=True, setup_metrics_rules=True, setup_alerts=True<br/>(all 6 data read/write scopes False)"]
 
     AM & C_TOK & CFG --> WH["CockpitAlertmanagerConfig (optional)<br/>POST/GET/DELETE &lt;alert_manager_url&gt;/api/v1/alerts<br/>(Slack/Mattermost or Generic JSON webhook)"]
-    SOURCES & C_TOK & AM --> RULES["CockpitRuleGroup[]<br/>sorted alerts/*.yaml -> Loki Ruler API<br/>POST/GET/DELETE &lt;loki_url&gt;/loki/api/v1/rules/&lt;ns&gt;"]
+    SOURCES & C_TOK & AM --> RULES["CockpitRuleGroup[] (loki &amp; metrics)<br/>alerts/*.yaml -> &lt;loki_url&gt;/loki/api/v1/rules/&lt;ns&gt;<br/>metrics_alerts/*.yaml -> &lt;metrics_url&gt;/prometheus/config/v1/rules/&lt;ns&gt;"]
 
     G_DASH & AM & WH & RULES --> OUT[["Export: ObservabilityStackOutput<br/>(stack_data — 5 non-sensitive keys)"]]
 ```
@@ -71,14 +71,14 @@ Scaleway's managed `scaleway.observability.AlertManager` resource only supports 
    - **Declarative ownership & replacement safety**: Because `/api/v1/alerts` is a singleton configuration per regional Alertmanager, each `POST` replaces the entire Alertmanager configuration (any receiver created manually in the Grafana UI will be overwritten on the next `pulumi up`), and `CockpitAlertmanagerConfig` sets `delete_before_replace=True` so replacements never delete a newly written configuration.
    - **Conditional provisioning**: If `observability:webhook_url` has not yet been set via `pulumi config set --secret`, `stacks/observability` still deploys cleanly (`alert_manager` enabled with preconfigured alerts and `contact_points=[]`, `alert_manager_webhook_configured=False`) and logs the exact `pulumi config set --secret` command required to activate webhook notifications.
 
-### 2.4 Custom Application Alerting — 100 % Loki Ruler (LogQL)
+### 2.4 Custom Alerting — Loki Ruler (LogQL) & Prometheus/Mimir Metrics Ruler (PromQL)
 
 Document IA applications emit structured JSON logs and operational metrics (`redis_delivery`, `event_purge`) to Scaleway Cockpit Loki (`logs-documentia-shared`), while Kubernetes cluster and workload metrics (`k8s-monitoring` / `kube-state-metrics`) are scraped into Scaleway Cockpit Prometheus Metrics (`cockpit_metrics_url`) and queried by 4 Grafana dashboards (`platform-status`, `worker-monitoring`, `cronjobs-monitoring`, `k8s-resources-autoscaling`). Managed Scaleway infrastructure metrics (Redis, PostgreSQL RDB, Kapsule, Load Balancer) are monitored by Scaleway's `preconfigured_alert_ids`.
 
-Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
-- The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_alerts=True`, and all other 7 scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`, `setup_metrics_rules`) set to `False`.
-- `scaleway.observability.get_sources_output(type="logs")` dynamically resolves the regional Loki source name and base URL by matching `source.push_url == cockpit_loki_url` without modifying `stacks/base`.
-- `CockpitRuleGroup` (autonomous Pulumi dynamic resource in [`lib/infra_lib/cockpit_api.py`](../lib/infra_lib/cockpit_api.py)) manages the full CRUD + drift-detection lifecycle (`POST /loki/api/v1/rules/<namespace>`, `GET` / `DELETE /loki/api/v1/rules/<namespace>/<group_name>`) using canonical YAML SHA-256 digests.
+Custom alerting combines **Loki Ruler (LogQL)** for application logs (`alerts/*.yaml`) and **Prometheus/Mimir Metrics Ruler (PromQL)** for Kubernetes pod lifecycle events such as `OOMKilled` / `CrashLoopBackOff` (`metrics_alerts/*.yaml`):
+- The dedicated Cockpit token `cockpit-rules-documentia-shared` enforces least privilege across all 9 explicit scopes: `setup_logs_rules=True`, `setup_metrics_rules=True`, `setup_alerts=True`, and all 6 data read/write scopes (`write_logs`, `query_logs`, `write_metrics`, `query_metrics`, `write_traces`, `query_traces`) explicitly set to `False`.
+- `scaleway.observability.get_sources_output(type="logs" | "metrics")` dynamically resolves both regional Cockpit source names and base URLs by matching `push_url` against `cockpit_loki_url` and `cockpit_metrics_url` without modifying `stacks/base`.
+- `CockpitRuleGroup` (autonomous Pulumi dynamic resource in [`lib/infra_lib/cockpit_api.py`](../lib/infra_lib/cockpit_api.py)) supports both `ruler_type="loki"` (`POST /loki/api/v1/rules/<namespace>`, `GET` / `DELETE /loki/api/v1/rules/<namespace>/<group_name>`) and `ruler_type="metrics"` (`POST /prometheus/config/v1/rules/<namespace>`, `GET` / `DELETE /prometheus/config/v1/rules/<namespace>/<group_name>`) using canonical YAML SHA-256 digests.
 
 ---
 
@@ -87,7 +87,7 @@ Consequently, custom application alerting is **100 % Loki-based (LogQL)**:
 | Control | Implementation | Threat Mitigated |
 |---|---|---|
 | **IAM SSO Only (Zero State Secret — `SEC-08`)** | `pulumiverse_grafana.Provider(auth="anonymous")` with `http_headers` omitted; `GRAFANA_HTTP_HEADERS` (`X-Auth-Token`) injected strictly at runtime by `scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh` (JSON-serialized from env, never passed in argv, `::add-mask::` in CI) and validated plan-time by `validate_grafana_runtime_auth()` | Eliminates static Grafana admin passwords, preserves per-operator Audit Trail, and prevents `SCW_SECRET_KEY` persistence in the shared S3 Pulumi state |
-| **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_alerts=True`; all 7 read/write/metrics/traces scopes explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
+| **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_metrics_rules=True`, `setup_alerts=True`; all 6 read/write data scopes (`logs`/`metrics`/`traces`) explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
 | **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_grafana_url()` validates `cockpit_grafana_url` against `.dashboard.cockpit.scaleway.com`, `.dashboard.obs.<region>.scw.cloud`, and `.dashboard.cockpit.<region>.scw.cloud`; `validate_cockpit_endpoint_url()` validates `cockpit_loki_url`, `loki_source_url`, and `alert_manager_url` against `.cockpit.<region>.scw.cloud` and `.obs.<region>.scw.cloud`. Both enforce `https://`, port `443` only, no userinfo/query/fragment or percent-encoded path traversal (`..`, `\`), and HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Auth-Token` IAM key & `X-Token`) to arbitrary hosts or via 30x redirects |
 | **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, valid port range (`1–65535`, blocking `:0`), rejects whitespace and embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), abbreviated/octal/hex IPv4 literals, non-RFC-1123 hostnames/non-alphabetic TLDs, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
 | **Secret Redaction & Encryption** | `webhook_url` stored exclusively via `pulumi config set --secret`; `additional_secret_outputs=["token", "webhook_url"]`; error bodies sanitize secrets (`[REDACTED]`), strip third-party URLs (`[REDACTED_URL]`) and ASCII control characters (`\x00-\x1f`, `\x7f`, including ANSI escapes), and cap HTTP reads (`1 MiB` response / `4 KiB` error / 512 chars message); `webhook_url` omitted from non-sensitive outputs | Prevents secret leakage in Pulumi previews, exception tracebacks, or S3 plaintext outputs |
@@ -188,6 +188,12 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 | `cronjobs-alerts.yaml` | `document-ia-cronjobs-alerts` | `DocumentIACronJobTaskFailed`, `DocumentIADbtTransformFailed`, `DocumentIADbtFreshnessWarning` | `critical` / `warning` | Immediate AlertManager/Tchap notification (`for: 0s`, `[5m]` lookback, `1m` eval, routed to `document-ia-webhook-no-resolved` with `send_resolved: false` via `component="cronjobs"` sub-route) on `RemovePPI` & `ReplicateAnalytics` failures (`app="document-ia-task-scheduler", logger="aggregator", status="failed"`), `dbt-transform` errors (`service="dbt-transform", level="error"`), and `dbt-transform` freshness guard warnings (`event="freshness_guard_failed"`) |
 | `redis-pipeline-alerts.yaml` | `document-ia-redis-pipeline-alerts` | `DocumentIARedisStreamHighLag`, `DocumentIARedisDlqGrowth` | `warning` | Sustained Redis Streams backlog (`nb_execution_undelivered > observability:redis_lag_alert_threshold`, default `150`, `for: 5m`) and Redis DLQ growth (`>= 3` `moved to DLQ` warnings over `10m`, `for: 0s`, `logger!="aggregator"`) across all environments, routed to `document-ia-webhook` (`send_resolved: true`) |
 | `worker-alerts.yaml` | `document-ia-worker-alerts` | `DocumentIAWorkflowHighFailureRate` | `critical` | Per-workflow failure ratio (`>= 20 %` and `>= 5` failed executions over `10m`, `for: 1m`, grouped by `env, workflow_id`) on `document-ia-worker`, routed to `document-ia-webhook` (`send_resolved: true`) |
+
+#### Versioned Prometheus/Mimir Metrics Alert Rule Groups Catalog (`stacks/observability/metrics_alerts/`)
+
+| File | Rule Group (`name`) | Rules | Severity | Scope |
+|---|---|---|---|---|
+| `k8s-pod-alerts.yaml` | `document-ia-k8s-pod-alerts` | `DocumentIAPodOOMKilled`, `DocumentIAPodCrashLoopBackOff`, `DocumentIAPodFrequentRestarts` | `critical` / `warning` | Kubernetes pod lifecycle alerts across `namespace=~"docia-.*"` (from `kube-state-metrics` via `k8s-monitoring`): immediate alert on `OOMKilled` joined with recent restart (`increase(...[15m]) > 0`, `for: 0m`, auto-resolves after 15m), sustained `CrashLoopBackOff` (`for: 2m`), and `>= 3` container restarts over `15m` (`for: 2m`), routed to `document-ia-webhook` (`send_resolved: true`) |
 
 ---
 

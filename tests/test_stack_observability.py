@@ -1506,7 +1506,7 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
             "writeTraces": False,
             "queryTraces": False,
             "setupLogsRules": True,
-            "setupMetricsRules": False,
+            "setupMetricsRules": True,
             "setupAlerts": True,
         }
         assert getattr(resources["cockpit_rules_token"], "_protect", None) is False
@@ -1526,8 +1526,36 @@ def test_build_observability_stack_without_webhook_provisions_all_resources() ->
         assert [getattr(rg, "_name", "") for rg in resources["rule_groups"]] == (
             expected_rule_group_names
         )
+        expected_metrics_rule_group_names = [
+            "metrics-rule-group-document-ia-k8s-pod-alerts",
+        ]
+        assert len(resources["metrics_rule_groups"]) == 1
+        for mrg in resources["metrics_rule_groups"]:
+            await resolve_output(mrg.id)
+            assert getattr(mrg, "_protect", None) is False
+        assert [getattr(mrg, "_name", "") for mrg in resources["metrics_rule_groups"]] == (
+            expected_metrics_rule_group_names
+        )
         dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
-        assert sorted(r.name for r in dynamic_resources) == expected_rule_group_names
+        assert sorted(r.name for r in dynamic_resources) == sorted(
+            expected_rule_group_names + expected_metrics_rule_group_names
+        )
+        k8s_mrg = next(
+            r
+            for r in dynamic_resources
+            if r.name == "metrics-rule-group-document-ia-k8s-pod-alerts"
+        )
+        assert k8s_mrg.inputs["ruler_type"] == "metrics"
+        assert k8s_mrg.inputs["ruler_base_url"] == "https://metrics.cockpit.fr-par.scw.cloud"
+        assert "DocumentIAPodOOMKilled" in k8s_mrg.inputs["canonical_yaml"]
+        assert "DocumentIAPodCrashLoopBackOff" in k8s_mrg.inputs["canonical_yaml"]
+        assert "DocumentIAPodFrequentRestarts" in k8s_mrg.inputs["canonical_yaml"]
+        metrics_source_calls = [
+            call
+            for call in mocks.calls_by_token("scaleway:observability/getSources:getSources")
+            if call.args.get("type") == "metrics"
+        ]
+        assert len(metrics_source_calls) == 1
         redis_rg = next(
             r
             for r in dynamic_resources
@@ -1621,10 +1649,16 @@ def test_build_observability_stack_with_webhook_and_rule_groups(
         await resolve_output(resources["alertmanager_webhook"].id)
         for rg in resources["rule_groups"]:
             await resolve_output(rg.id)
+        for mrg in resources["metrics_rule_groups"]:
+            await resolve_output(mrg.id)
 
-        # Ressources dynamiques : 1 Webhook + 2 Loki RuleGroups triés
+        # Ressources dynamiques : 1 Webhook + 2 Loki RuleGroups + 1 Metrics RuleGroup
         dynamic_resources = mocks.resources_by_type("pulumi-python:dynamic:Resource")
-        assert len(dynamic_resources) == 3
+        assert len(dynamic_resources) == 4
+        metrics_registered = [
+            r.name for r in dynamic_resources if r.name.startswith("metrics-rule-group-")
+        ]
+        assert metrics_registered == ["metrics-rule-group-document-ia-k8s-pod-alerts"]
 
         webhook_res = mocks.find_resource("alertmanager-webhook-documentia-shared")
         assert webhook_res is not None
@@ -3305,6 +3339,7 @@ def test_build_observability_stack_resolves_metrics_ds_and_sets_delete_before_re
             grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
+            metrics_alerts_dir=alerts_dir,
         )
         for dash in resources["dashboards"]:
             await resolve_output(dash.id)
@@ -3351,6 +3386,8 @@ def test_build_observability_stack_fails_closed_when_metrics_placeholder_used_wi
     )
     alerts_dir = tmp_path / "alerts"
     alerts_dir.mkdir()
+    metrics_alerts_dir = tmp_path / "metrics_alerts"
+    metrics_alerts_dir.mkdir()
 
     base_without_metrics = dict(_mock_base_output())
     base_without_metrics.pop("cockpit_metrics_url")
@@ -3367,6 +3404,7 @@ def test_build_observability_stack_fails_closed_when_metrics_placeholder_used_wi
             grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
+            metrics_alerts_dir=metrics_alerts_dir,
         )
         for dash in resources["dashboards"]:
             await resolve_output(dash.id)
@@ -3425,6 +3463,7 @@ def test_build_observability_stack_supports_custom_grafana_metrics_datasource_na
             grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
             dashboards_dir=dash_dir,
             alerts_dir=alerts_dir,
+            metrics_alerts_dir=alerts_dir,
         )
         for dash in resources["dashboards"]:
             await resolve_output(dash.id)
@@ -3594,3 +3633,123 @@ def test_dashboard_resources_set_delete_before_replace() -> None:
             assert dash_opts.delete_before_replace is True
 
     run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_real_repo_metrics_alerts_dir_loads_cleanly() -> None:
+    """Charge `stacks/observability/metrics_alerts/k8s-pod-alerts.yaml` et vérifie les 3 règles."""
+    groups = load_alert_rule_groups(_OBS_STACK_DIR / "metrics_alerts")
+    assert [group.name for group in groups] == ["document-ia-k8s-pod-alerts"]
+
+    k8s_group = groups[0]
+    assert k8s_group.rule_count == 3
+    parsed = yaml.safe_load(k8s_group.canonical_yaml)
+    assert parsed["name"] == "document-ia-k8s-pod-alerts"
+    assert parsed["interval"] == "1m"
+
+    rules_by_alert = {rule["alert"]: rule for rule in parsed["rules"]}
+    assert set(rules_by_alert) == {
+        "DocumentIAPodOOMKilled",
+        "DocumentIAPodCrashLoopBackOff",
+        "DocumentIAPodFrequentRestarts",
+    }
+
+    oom = rules_by_alert["DocumentIAPodOOMKilled"]
+    assert oom["for"] == "0m"
+    assert oom["labels"] == {"severity": "critical", "component": "kubernetes"}
+    expected_oom_metric = (
+        "kube_pod_container_status_last_terminated_reason"
+        '{namespace=~"docia-.*", reason="OOMKilled"}'
+    )
+    assert expected_oom_metric in oom["expr"]
+    assert (
+        'increase(kube_pod_container_status_restarts_total{namespace=~"docia-.*"}[15m])'
+        in oom["expr"]
+    )
+    assert "Document IA — K8s Resources & Autoscaling" in oom["annotations"]["description"]
+
+    crash = rules_by_alert["DocumentIAPodCrashLoopBackOff"]
+    assert crash["for"] == "2m"
+    assert crash["labels"] == {"severity": "critical", "component": "kubernetes"}
+    assert (
+        'kube_pod_container_status_waiting_reason{namespace=~"docia-.*", reason="CrashLoopBackOff"}'
+        in crash["expr"]
+    )
+    assert "Document IA — K8s Resources & Autoscaling" in crash["annotations"]["description"]
+
+    restarts = rules_by_alert["DocumentIAPodFrequentRestarts"]
+    assert restarts["for"] == "2m"
+    assert restarts["labels"] == {"severity": "warning", "component": "kubernetes"}
+    assert (
+        'increase(kube_pod_container_status_restarts_total{namespace=~"docia-.*"}[15m])'
+        in restarts["expr"]
+    )
+    assert ">= 3" in restarts["expr"]
+    assert "Document IA — K8s Resources & Autoscaling" in restarts["annotations"]["description"]
+
+
+def test_build_observability_stack_custom_metrics_ds_name_still_deploys_metrics_rules(
+    tmp_path: Path,
+) -> None:
+    """Déploie les règles Metrics Ruler même avec `grafana_metrics_datasource_name` défini."""
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig(grafana_metrics_datasource_name="Custom Metrics DS")
+
+    async def _scenario() -> None:
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_base_output()),
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
+            alerts_dir=alerts_dir,
+        )
+        assert len(resources["metrics_rule_groups"]) == 1
+        await resolve_output(resources["metrics_rule_groups"][0].id)
+
+        mrg = mocks.find_resource("metrics-rule-group-document-ia-k8s-pod-alerts")
+        assert mrg is not None
+        assert mrg.inputs["ruler_type"] == "metrics"
+        assert mrg.inputs["ruler_base_url"] == "https://metrics.cockpit.fr-par.scw.cloud"
+
+        metrics_source_calls = [
+            call
+            for call in mocks.calls_by_token("scaleway:observability/getSources:getSources")
+            if call.args.get("type") == "metrics"
+        ]
+        assert len(metrics_source_calls) == 1
+
+    run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
+
+
+def test_build_observability_stack_fails_closed_on_metrics_rules_without_base_url(
+    tmp_path: Path,
+) -> None:
+    """Échoue (fail-closed) si des règles Metrics existent mais `cockpit_metrics_url` est absent."""
+    dash_dir = tmp_path / "dashboards"
+    dash_dir.mkdir()
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+
+    base_without_metrics = dict(_mock_base_output())
+    base_without_metrics.pop("cockpit_metrics_url")
+
+    mocks = DocumentIAMocks()
+    ctx = _shared_context()
+    cfg = ObservabilityStackConfig()
+
+    async def _scenario() -> None:
+        resources = build_observability_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(cast(BaseStackOutput, base_without_metrics)),
+            grafana_http_headers=_MOCK_GRAFANA_HTTP_HEADERS,
+            dashboards_dir=dash_dir,
+            alerts_dir=alerts_dir,
+        )
+        for mrg in resources["metrics_rule_groups"]:
+            await resolve_output(mrg.id)
+
+    with pytest.raises(ValueError, match="cockpit_metrics_url"):
+        run_with_pulumi_mocks(mocks, _scenario, project="observability", stack="shared")
