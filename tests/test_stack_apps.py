@@ -826,10 +826,10 @@ def test_resolve_api_hostname_and_image_overrides() -> None:
         resolve_workload_image(
             "rg.fr-par.scw.cloud/registry-documentia-shared",
             "document-ia-api",
-            "staging-372ed6e",
+            "staging-0142b77",
             None,
         )
-        == "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:staging-372ed6e"
+        == "rg.fr-par.scw.cloud/registry-documentia-shared/document-ia-api:staging-0142b77"
     )
     # `require_digest=True` : accepte `image_digest`, rejette absence de digest et tout override
     assert (
@@ -2280,7 +2280,7 @@ def test_pulumi_stack_yaml_files_have_no_plaintext_secrets_and_validate(env: str
     }
     assert cfg.app_env == env
     expected_image_versions = {
-        "staging": "staging-372ed6e",
+        "staging": "staging-0142b77",
         "sandbox": "sandbox-739120f",
         "prod": "v1.1.1",
     }

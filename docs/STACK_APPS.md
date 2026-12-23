@@ -268,7 +268,7 @@ flowchart LR
 | Parameter | `staging` | `sandbox` | `prod` |
 |---|---|---|---|
 | `apps:network_env` / `apps:cluster_env` | `staging` / `staging` | `sandbox` / `sandbox` | `prod` / `prod` |
-| `apps:app_image_version` | `staging-372ed6e` *(currently overridden per workload via `apps:*_image` pinned `@sha256:...`)* | `sandbox-739120f` | `v1.1.1` |
+| `apps:app_image_version` | `staging-0142b77` *(currently overridden per workload via `apps:*_image` pinned `@sha256:...`)* | `sandbox-739120f` | `v1.1.1` |
 | `apps:*_image_digest` (4 workloads) | Optional *(mutually exclusive with `apps:*_image` overrides; `staging` currently uses `@sha256:...` `apps:*_image` overrides)* | Optional *(mutually exclusive with `apps:*_image` overrides)* | **Mandatory** (`^sha256:[0-9a-f]{64}$`, `*_image` overrides forbidden — `SEC-10`) |
 | `apps:pg_ssl_mode` | `verify-ca` | `verify-ca` | `verify-ca` |
 | `apps:api_hostname` (resolved) | `scw.staging.api.document-ia.beta.gouv.fr` | `api.sandbox.document-ia.beta.gouv.fr` | `api.document-ia.beta.gouv.fr` |
