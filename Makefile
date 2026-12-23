@@ -54,7 +54,7 @@ stack-order: ## Affiche l'ordre de déploiement et les dépendances entre stacks
 	@echo ""
 	@echo "  Layer 1C (singleton, 0 SSH) : stacks/observability (env=shared)"
 	@echo "           ├── Dépend de : stacks/base (shared)"
-	@echo "           ├── Dashboards Grafana (IAM SSO), AlertManager (100% Webhook), Loki Ruler"
+	@echo "           ├── Dashboards Grafana (IAM SSO), AlertManager (100% Webhook), Loki & Metrics Ruler"
 	@echo "           └── Commande : make up stack=observability env=shared"
 	@echo ""
 	@echo "  Layer 2  (par env, 0 SSH)   : stacks/data (env=staging | sandbox | prod)"

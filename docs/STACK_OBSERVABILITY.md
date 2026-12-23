@@ -8,7 +8,7 @@ This document specifies the architecture, security controls (IAM SSO, anti-SSRF,
 
 `stacks/observability` is a **singleton stack** strictly enforced to run with `env="shared"` (`validate_observability_config()` raises `ValueError` for any other environment). It isolates all Grafana dashboards, Scaleway Cockpit AlertManager infrastructure alerts, webhook routing, and custom Loki & Prometheus/Mimir alerting rules into an independent Pulumi state with **zero blast radius** on `stacks/base` (VPC, Container Registry, Loki log source), `stacks/network` (Private Networks, PGWs), or `stacks/analytics` (IPv4/IPv6 `/32` VPC Network ACLs).
 
-- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`, `cockpit_metrics_url` (optional Cockpit Prometheus Metrics source used by 4 dashboards).
+- **Upstream dependency**: `stacks/base` (`env="shared"`) $\rightarrow$ `cockpit_grafana_url`, `cockpit_loki_url`, `cockpit_metrics_url` (Cockpit Prometheus Metrics source used by 4 dashboards and **required (fail-closed)** to deploy Metrics Ruler rules in `metrics_alerts/*.yaml`).
 - **Downstream consumers**: None required in the core infra DAG (optional consumption via `get_observability_stack_output("shared")`).
 - **Stateless reproducibility**: All resources provisioned in `stacks/observability` are 100 % declarative and stateless (`protect=False` across the stack), enabling clean teardowns and deterministic rebuilds from Git.
 - **Declarative catalog**: `stacks/observability` provisions 6 thematic Grafana dashboards (`dashboards/*.json`), 4 Loki Ruler alert rule groups (`alerts/*.yaml`), and 1 Prometheus/Mimir Metrics Ruler alert rule group (`metrics_alerts/*.yaml`) covering API HTTP 5xx/health, worker workflows & LLM/OCR latencies, Redis Streams lag & DLQ, CronJobs (`RemovePPI`, `ReplicateAnalytics`, `dbt-transform`), K8s pod lifecycle (`OOMKilled`, `CrashLoopBackOff`, frequent restarts), K8s resources/KEDA autoscaling, and unified platform status.
@@ -30,7 +30,7 @@ flowchart LR
     CFG --> PRECONF["scaleway.observability.get_preconfigured_alert_output<br/>(Kubernetes, PostgreSQL, Redis, Load Balancer)"]
     REF_BASE & PRECONF --> AM["scaleway.observability.AlertManager<br/>preconfigured_alert_ids + contact_points=[] (0 email)"]
 
-    REF_BASE --> SOURCES["scaleway.observability.get_sources_output<br/>(match push_url == cockpit_loki_url -> name & url)"]
+    REF_BASE --> SOURCES["scaleway.observability.get_sources_output (type='logs' | 'metrics')<br/>(match push_url == cockpit_loki_url & cockpit_metrics_url -> name & url)"]
     REF_BASE --> C_TOK["scaleway.observability.Token<br/>(cockpit-rules-documentia-shared)<br/>setup_logs_rules=True, setup_metrics_rules=True, setup_alerts=True<br/>(all 6 data read/write scopes False)"]
 
     AM & C_TOK & CFG --> WH["CockpitAlertmanagerConfig (optional)<br/>POST/GET/DELETE &lt;alert_manager_url&gt;/api/v1/alerts<br/>(Slack/Mattermost or Generic JSON webhook)"]
@@ -88,10 +88,10 @@ Custom alerting combines **Loki Ruler (LogQL)** for application logs (`alerts/*.
 |---|---|---|
 | **IAM SSO Only (Zero State Secret — `SEC-08`)** | `pulumiverse_grafana.Provider(auth="anonymous")` with `http_headers` omitted; `GRAFANA_HTTP_HEADERS` (`X-Auth-Token`) injected strictly at runtime by `scripts/with_observability_auth.sh` / `scripts/ci_pulumi_deploy.sh` (JSON-serialized from env, never passed in argv, `::add-mask::` in CI) and validated plan-time by `validate_grafana_runtime_auth()` | Eliminates static Grafana admin passwords, preserves per-operator Audit Trail, and prevents `SCW_SECRET_KEY` persistence in the shared S3 Pulumi state |
 | **Least-Privilege Cockpit Token** | `setup_logs_rules=True`, `setup_metrics_rules=True`, `setup_alerts=True`; all 6 read/write data scopes (`logs`/`metrics`/`traces`) explicitly `False`; token never exported in `stack_data` | Prevents a leaked rule-management token from reading or injecting production logs/metrics |
-| **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_grafana_url()` validates `cockpit_grafana_url` against `.dashboard.cockpit.scaleway.com`, `.dashboard.obs.<region>.scw.cloud`, and `.dashboard.cockpit.<region>.scw.cloud`; `validate_cockpit_endpoint_url()` validates `cockpit_loki_url`, `loki_source_url`, and `alert_manager_url` against `.cockpit.<region>.scw.cloud` and `.obs.<region>.scw.cloud`. Both enforce `https://`, port `443` only, no userinfo/query/fragment or percent-encoded path traversal (`..`, `\`), and HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Auth-Token` IAM key & `X-Token`) to arbitrary hosts or via 30x redirects |
+| **Anti-SSRF on Cockpit Endpoints** | `validate_cockpit_grafana_url()` validates `cockpit_grafana_url` against `.dashboard.cockpit.scaleway.com`, `.dashboard.obs.<region>.scw.cloud`, and `.dashboard.cockpit.<region>.scw.cloud`; `validate_cockpit_endpoint_url()` validates `cockpit_loki_url`, `cockpit_metrics_url`, `loki_source_url`, `metrics_source_url`, and `alert_manager_url` against `.cockpit.<region>.scw.cloud` and `.obs.<region>.scw.cloud`. Both enforce `https://`, port `443` only, no userinfo/query/fragment or percent-encoded path traversal (`..`, `\`), and HTTP redirects disabled (`_NoRedirectHandler`) | Blocks credential exfiltration (`X-Auth-Token` IAM key & `X-Token`) to arbitrary hosts or via 30x redirects |
 | **Anti-SSRF on Webhook URL** | `validate_webhook_url()` enforces `https://`, valid port range (`1–65535`, blocking `:0`), rejects whitespace and embedded credentials, private/loopback/link-local/CGNAT/multicast IPs (including IPv4-mapped IPv6), abbreviated/octal/hex IPv4 literals, non-RFC-1123 hostnames/non-alphabetic TLDs, and `localhost`/`.local`/`.internal` suffixes | Prevents SSRF via misconfigured webhook destinations |
 | **Secret Redaction & Encryption** | `webhook_url` stored exclusively via `pulumi config set --secret`; `additional_secret_outputs=["token", "webhook_url"]`; error bodies sanitize secrets (`[REDACTED]`), strip third-party URLs (`[REDACTED_URL]`) and ASCII control characters (`\x00-\x1f`, `\x7f`, including ANSI escapes), and cap HTTP reads (`1 MiB` response / `4 KiB` error / 512 chars message); `webhook_url` omitted from non-sensitive outputs | Prevents secret leakage in Pulumi previews, exception tracebacks, or S3 plaintext outputs |
-| **Static Declarative Scanning** | `loaders.py` rejects `SCW...`, `dia_...`, `hooks.slack.com`, `Bearer `, `X-Auth-Token`, `X-Token`, and hardcoded UUIDs (all versions) in `datasource` / `datasource.uid` across every `dashboards/*.json` and `alerts/*.yaml` | Defense-in-depth alongside Gitleaks against accidental credential commits |
+| **Static Declarative Scanning** | `loaders.py` rejects `SCW...`, `dia_...`, `hooks.slack.com`, `Bearer `, `X-Auth-Token`, `X-Token`, and hardcoded UUIDs (all versions) in `datasource` / `datasource.uid` across every `dashboards/*.json`, `alerts/*.yaml`, and `metrics_alerts/*.yaml` | Defense-in-depth alongside Gitleaks against accidental credential commits |
 
 ---
 
@@ -104,7 +104,7 @@ Custom alerting combines **Loki Ruler (LogQL)** for application logs (`alerts/*.
 | `observability:grafana_folder_uid` | `str` | `"document-ia"` | Grafana folder UID (`[a-z0-9_-]`, 1–40 chars) |
 | `observability:grafana_loki_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Loki datasource name |
 | `observability:grafana_metrics_datasource_name` | `str` | *(auto: `<source.name> - <region>`)* | Optional override for the synchronized Grafana Prometheus Metrics datasource name |
-| `observability:rule_namespace` | `str` | `"document-ia"` | Loki Ruler namespace |
+| `observability:rule_namespace` | `str` | `"document-ia"` | Loki & Metrics Ruler namespace |
 | `observability:redis_lag_alert_threshold` | `int` | `150` | Threshold (`>= 1`) injected into `${DOCIA_REDIS_LAG_ALERT_THRESHOLD}` for `DocumentIARedisStreamHighLag` and `platform-status.json` |
 | `observability:preconfigured_alert_products` | `list[str]` | `["Kubernetes", "PostgreSQL", "Redis", "Load Balancer"]` | Scaleway products whose managed preconfigured alerts are enabled |
 | `observability:preconfigured_alert_ids` | `list[str]` | `[]` | Optional explicit preconfigured alert UUIDs to merge |
@@ -130,7 +130,7 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 
 ---
 
-## 6. Developer Guide: Adding Dashboards & Loki Alert Rules (PR Workflow)
+## 6. Developer Guide: Adding Dashboards & Alert Rules (Loki & Metrics)
 
 ### 6.1 Adding a Grafana Dashboard (`stacks/observability/dashboards/*.json`)
 1. Drop a valid JSON file into `stacks/observability/dashboards/` (files are loaded in deterministic alphabetical order).
@@ -162,8 +162,8 @@ All 5 fields exported under `stack_data` are strictly non-sensitive (`is_secret 
 | `platform-status.json` | `docia-platform-status` | Loki + Prometheus | Single-pane traffic-light platform health overview aligned 1:1 with all Tchap alert conditions (`/api/v1/health` 5xx, API 5xx rate, Redis lag, Redis DLQ, worst workflow failure rate, CronJobs 24h failures), K8s pod/job health, live trends, unified critical error logs, and quick navigation links |
 | `worker-monitoring.json` | `docia-worker-monitoring` | Loki + Prometheus | Workflow executions, success/error rates, processing latencies, and KEDA worker activity |
 
-### 6.2 Adding a Loki Alert Rule Group (`stacks/observability/alerts/*.yaml`)
-1. Drop a `.yaml` file into `stacks/observability/alerts/` (loaded in deterministic alphabetical order; `.yml` files are explicitly rejected to prevent silent skips):
+### 6.2 Adding an Alert Rule Group (`alerts/*.yaml` for Loki & `metrics_alerts/*.yaml` for Metrics)
+1. Drop a `.yaml` file into `stacks/observability/alerts/` (LogQL rules pushed to Loki Ruler) or `stacks/observability/metrics_alerts/` (PromQL rules pushed to Prometheus/Mimir Metrics Ruler, e.g. `kube-state-metrics` queries). Both directories are loaded in deterministic alphabetical order (`.yml` files are explicitly rejected to prevent silent skips):
    ```yaml
    name: document-ia-api-alerts
    interval: 1m
@@ -241,8 +241,9 @@ Verify each Stage Gate criterion:
    scw cockpit test-alert trigger region=fr-par project-id="$SCW_DEFAULT_PROJECT_ID"
    ```
    Confirm `alert_manager` is enabled, zero email contact points are configured, and the test alert is delivered to the configured webhook channel.
-4. **Loki Ruler API**:
-   Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active rule groups.
+4. **Loki & Metrics Ruler APIs**:
+   - Query `GET <loki_source_url>/loki/api/v1/rules/document-ia` with `X-Token` to confirm active Loki (LogQL) rule groups.
+   - Query `GET <metrics_source_url>/prometheus/config/v1/rules/document-ia` with `X-Token` to confirm active Metrics (PromQL) rule groups (`document-ia-k8s-pod-alerts`).
 5. **Zero `SCW_SECRET_KEY` in Grafana Provider State (`SEC-08`)**:
    ```bash
    pulumi -C stacks/observability stack export --stack shared --show-secrets | python3 -c '
