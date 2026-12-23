@@ -90,7 +90,7 @@ Scaleway's Public Gateway SSH Bastion is a TCP port-forwarding relay (no interac
   - Whenever `bastion_enabled=True` on **any** environment (`staging`, `sandbox`, or `prod`), `validate_network_config()` fails closed unless `bastion_allowed_ips` is provided, non-empty (blocking both `None` and `[]` to prevent silent Scaleway fail-open to `0.0.0.0/0`), and every entry is a strict public routable IPv4 CIDR (`ipaddress.IPv4Network(cidr, strict=True)`) with prefix length `>= /16` (blocking `/0`, `/1`+`/1`, `/8`, `/15`, RFC 1918, loopback, link-local, CGNAT, multicast, reserved, and IPv6).
   - Valid entries are canonicalized and deduplicated before passing to `PublicGateway.allowed_ip_ranges` (guaranteeing `0 diff` idempotence).
 - **Automatic Stateless SSH Host Key Pinning (`BastionHostKey` → `stack_data.pgw_bastion_host_key`) & Fail-Fast Tunnel DX**:
-  - Whenever `bastion_enabled=True` during a temporary break-glass window, `stacks/network` provisions a native Python `pulumi.dynamic.Resource` (`BastionHostKey`, `protect=False`) that captures the Public Gateway Ed25519 SSH host key once via `ssh-keyscan` (with retry/backoff and strict `<key_type> <base64_blob>` validation) and pins it in the encrypted Pulumi S3 state under `stack_data.pgw_bastion_host_key`.
+  - Whenever `bastion_enabled=True` during a temporary break-glass window, `stacks/network` provisions a native Python `pulumi.dynamic.Resource` (`BastionHostKey`, `protect=False`) that captures the Public Gateway SSH host key once via `ssh-keyscan` (with retry/backoff and strict `ssh-ed25519` only validation — `ssh-rsa` / `ecdsa-*` rejected, `SEC-13`) and pins it in the encrypted Pulumi S3 state under `stack_data.pgw_bastion_host_key`.
   - `BastionHostKeyProvider.diff()` only triggers replacement if `pgw_id`, `pgw_public_ip`, or `bastion_port` changes. When `bastion_enabled=False` (default on all environments), `BastionHostKey` is not created, `pgw_bastion_enabled` is `False`, and `pgw_bastion_host_key` is `None`.
   - All 5 tunnel scripts (`scripts/with_*_tunnel.sh`, `scripts/db*Connection.sh`, `scripts/redisConnection.sh`) check `stack_data.pgw_bastion_enabled` (and `pgw_bastion_host_key`) **before** reading secrets (`--show-secrets`) or touching the clipboard: when the Bastion is closed, they fail fast and print copy-paste IPv4 (`/32`) break-glass open/close commands. When open, they materialize an ephemeral `0600` `known_hosts` file and enforce fail-closed **`StrictHostKeyChecking=yes`** (zero `accept-new` / zero TOFU).
 
@@ -143,7 +143,7 @@ class NetworkStackOutput(TypedDict):
     pgw_network_id: str
     pgw_public_ip: str          # Static NAT egress IPv4 & SSH Bastion host
     pgw_bastion_enabled: bool   # Effective Bastion state (False by default everywhere, SEC-03)
-    pgw_bastion_host_key: str | None  # Auto-pinned Ed25519 Bastion host key (BastionHostKey, None when disabled)
+    pgw_bastion_host_key: str | None  # Auto-pinned strict ssh-ed25519 Bastion host key (BastionHostKey, SEC-13, None when disabled)
     lb_reserved_ip_id: str      # Bound to Traefik Load Balancer in stacks/cluster_addons
     lb_public_ip: str           # Static ingress IPv4 (target for OVH DNS 'A' records)
     cockpit_loki_url: str       # Forwarded from stacks/base

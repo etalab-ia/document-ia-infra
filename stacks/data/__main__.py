@@ -594,7 +594,7 @@ def _validate_redis_ca_cert(raw_cert: object) -> str:
 
 
 def _build_bucket_policy_json(env: str, bucket_name: str, application_id: str) -> str:
-    """Génère la BucketPolicy Scaleway S3 d'isolation stricte per-bucket (zéro Deny générique)."""
+    """Génère la BucketPolicy Scaleway S3 d'isolation per-bucket + forçage HTTPS strict."""
     policy = {
         "Version": "2023-04-17",
         "Id": f"docia-{env}-documents-isolation",
@@ -616,7 +616,22 @@ def _build_bucket_policy_json(env: str, bucket_name: str, application_id: str) -
                     bucket_name,
                     f"{bucket_name}/*",
                 ],
-            }
+            },
+            {
+                "Sid": "DenyInsecureTransport",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "s3:*",
+                "Resource": [
+                    bucket_name,
+                    f"{bucket_name}/*",
+                ],
+                "Condition": {
+                    "Bool": {
+                        "aws:SecureTransport": "false",
+                    }
+                },
+            },
         ],
     }
     return json.dumps(policy, indent=2)

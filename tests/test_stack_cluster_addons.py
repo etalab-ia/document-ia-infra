@@ -21,6 +21,9 @@ from cluster_addons.__main__ import (
     validate_cluster_addons_config,
 )
 from cluster_addons.arc import (
+    ARC_HTTPS_EGRESS_CNP_NAME,
+    ARC_HTTPS_EGRESS_MATCH_NAMES,
+    ARC_HTTPS_EGRESS_MATCH_PATTERNS,
     ARC_K8S_APISERVER_CNP_NAME,
     CILIUM_API_VERSION,
     DEFAULT_ARC_CHART_VERSION,
@@ -1219,6 +1222,7 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
             arc.network_policies.allow_coredns_egress,
             arc.network_policies.arc_runners,
             arc.network_policies.k8s_apiserver_fqdn,
+            arc.network_policies.https_egress_fqdn,
         ]
 
         # 1. Namespaces `arc-systems` et `arc-runners`
@@ -1392,36 +1396,25 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
         assert runners_spec["policyTypes"] == ["Ingress", "Egress"]
         assert runners_spec["ingress"] == []
         egress = runners_spec["egress"]
-        assert len(egress) == 2
+        assert len(egress) == 1
         assert egress[0] == {
-            "to": [
-                {
-                    "ipBlock": {
-                        "cidr": "0.0.0.0/0",
-                        "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
-                    }
-                }
-            ],
-            "ports": [{"protocol": "TCP", "port": 443}],
-        }
-        assert egress[1] == {
             "to": [{"ipBlock": {"cidr": "172.16.4.0/22"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
 
-        # 5. 4e policy : CiliumNetworkPolicy FQDN `:6443` (SEC-04)
-        cnps = [
-            r
+        # 5. 2 CiliumNetworkPolicies FQDN dans `arc-runners` (`:6443` SEC-04 + `:443` SEC-13)
+        cnps = {
+            r.inputs["metadata"]["name"]: r
             for r in mocks.resources
             if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
             and r.inputs["metadata"]["namespace"] == "arc-runners"
-        ]
-        assert len(cnps) == 1
-        cnp = cnps[0]
-        assert cnp.inputs["apiVersion"] == CILIUM_API_VERSION
-        assert cnp.inputs["metadata"]["name"] == ARC_K8S_APISERVER_CNP_NAME
-        assert cnp.inputs["metadata"]["namespace"] == "arc-runners"
-        spec = cnp.inputs["spec"]
+        }
+        assert set(cnps.keys()) == {ARC_K8S_APISERVER_CNP_NAME, ARC_HTTPS_EGRESS_CNP_NAME}
+
+        cnp_api = cnps[ARC_K8S_APISERVER_CNP_NAME]
+        assert cnp_api.inputs["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_api.inputs["metadata"]["namespace"] == "arc-runners"
+        spec = cnp_api.inputs["spec"]
         assert spec["endpointSelector"] == {}
         assert len(spec["egress"]) == 2
         assert spec["egress"][0]["toPorts"][0]["rules"]["dns"] == [{"matchPattern": "*"}]
@@ -1429,6 +1422,21 @@ def test_build_cluster_addons_stack_arc_staging_nominal() -> None:
             {"matchName": "k8s-documentia-staging.api.k8s.fr-par.scw.cloud"}
         ]
         assert spec["egress"][1]["toPorts"] == [{"ports": [{"port": "6443", "protocol": "TCP"}]}]
+
+        cnp_https = cnps[ARC_HTTPS_EGRESS_CNP_NAME]
+        assert cnp_https.inputs["apiVersion"] == CILIUM_API_VERSION
+        assert cnp_https.inputs["metadata"]["namespace"] == "arc-runners"
+        https_spec = cnp_https.inputs["spec"]
+        assert https_spec["endpointSelector"] == {}
+        assert len(https_spec["egress"]) == 2
+        assert https_spec["egress"][0]["toPorts"][0]["rules"]["dns"] == [{"matchPattern": "*"}]
+        expected_to_fqdns = [{"matchName": name} for name in ARC_HTTPS_EGRESS_MATCH_NAMES] + [
+            {"matchPattern": pat} for pat in ARC_HTTPS_EGRESS_MATCH_PATTERNS
+        ]
+        assert https_spec["egress"][1] == {
+            "toFQDNs": expected_to_fqdns,
+            "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}],
+        }
 
         # 6. Export stack_data strict (0 kubeconfig, 0 PEM)
         exported = get_exported_outputs()
@@ -1497,25 +1505,25 @@ def test_build_cluster_addons_stack_arc_prod_nominal_and_protect_enabled() -> No
             if np.inputs["metadata"]["name"] == "netpol-arc-runners"
         )
         egress = netpol_runners["spec"]["egress"]
-        assert len(egress) == 3
-        assert egress[1] == {
+        assert len(egress) == 2
+        assert egress[0] == {
             "to": [{"ipBlock": {"cidr": "172.16.12.0/22"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
-        assert egress[2] == {
+        assert egress[1] == {
             "to": [{"ipBlock": {"cidr": "172.16.0.0/24"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
 
-        # CNP FQDN `:6443` cible uniquement le cluster `prod`
-        cnps = [
-            r
+        # CNP FQDN `:6443` cible uniquement le cluster `prod` + CNP FQDN `:443`
+        cnps = {
+            r.inputs["metadata"]["name"]: r
             for r in mocks.resources
             if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
             and r.inputs["metadata"]["namespace"] == "arc-runners"
-        ]
-        assert len(cnps) == 1
-        assert cnps[0].inputs["spec"]["egress"][1]["toFQDNs"] == [
+        }
+        assert set(cnps.keys()) == {ARC_K8S_APISERVER_CNP_NAME, ARC_HTTPS_EGRESS_CNP_NAME}
+        assert cnps[ARC_K8S_APISERVER_CNP_NAME].inputs["spec"]["egress"][1]["toFQDNs"] == [
             {"matchName": "k8s-documentia-prod.api.k8s.fr-par.scw.cloud"}
         ]
 
@@ -1569,26 +1577,15 @@ def test_build_cluster_addons_stack_arc_sandbox_nominal() -> None:
         for netpol in arc.network_policies.all_policies():
             assert netpol._protect is False  # type: ignore[attr-defined]
 
-        # Egress limité à HTTPS public `:443` et `private_subnet_cidr:5432` (pas de 172.16.0.0/24)
+        # Egress K8s NetPol limité à `private_subnet_cidr:5432` (pas de 0.0.0.0/0 ni 172.16.0.0/24)
         netpol_runners = next(
             np.inputs
             for np in mocks.resources_by_type("kubernetes:networking.k8s.io/v1:NetworkPolicy")
             if np.inputs["metadata"]["name"] == "netpol-arc-runners"
         )
         egress = netpol_runners["spec"]["egress"]
-        assert len(egress) == 2
+        assert len(egress) == 1
         assert egress[0] == {
-            "to": [
-                {
-                    "ipBlock": {
-                        "cidr": "0.0.0.0/0",
-                        "except": list(PRIVATE_EGRESS_EXCEPT_CIDRS),
-                    }
-                }
-            ],
-            "ports": [{"protocol": "TCP", "port": 443}],
-        }
-        assert egress[1] == {
             "to": [{"ipBlock": {"cidr": "172.16.8.0/22"}}],
             "ports": [{"protocol": "TCP", "port": 5432}],
         }
@@ -2490,3 +2487,68 @@ def test_system_network_policies_protect_flag_prod_vs_non_prod() -> None:
                 assert policy._protect is _expected_protect  # type: ignore[attr-defined]
 
         run_with_pulumi_mocks(mocks, _check, project="cluster_addons", stack=env)
+
+
+def test_arc_extra_egress_fqdns_added_to_https_cnp() -> None:
+    """`arc_extra_egress_fqdns` est normalisé, dédupliqué et ajouté à `cnp-arc-https-egress`."""
+    mocks = DocumentIAMocks()
+    ctx = _addons_context("staging")
+    pem = _synthetic_pem("PRIVATE KEY", "SYNTHETIC_PEM_BODY_EXTRA_FQDN_TEST")
+    net_out = _mock_network_output("staging", zone="fr-par-1", private_subnet_cidr="172.16.4.0/22")
+    net_sec = _mock_network_secrets("staging")
+
+    async def _check() -> None:
+        cfg = ClusterAddonsStackConfig(
+            cluster_env="staging",
+            network_env="staging",
+            arc=ArcConfig(
+                enabled=True,
+                github_app_id="123456",
+                github_app_installation_id="98765432",
+                github_app_private_key=pulumi.Output.secret(pem),
+                arc_extra_egress_fqdns=("CUSTOM.EXAMPLE.GOUV.FR", "github.com"),
+            ),
+        )
+        resources = build_cluster_addons_stack(
+            ctx,
+            cfg,
+            pulumi.Output.from_input(_mock_cluster_output("staging")),
+            pulumi.Output.secret(_mock_cluster_secrets()),
+            pulumi.Output.from_input(net_out),
+            network_secrets=pulumi.Output.secret(net_sec),
+        )
+        await _await_cluster_addons_resources(resources)
+
+        cnp_https = next(
+            r
+            for r in mocks.resources
+            if r.type_token == "kubernetes:cilium.io/v2:CiliumNetworkPolicy"
+            and r.inputs["metadata"]["name"] == ARC_HTTPS_EGRESS_CNP_NAME
+        )
+        to_fqdns = cnp_https.inputs["spec"]["egress"][1]["toFQDNs"]
+        match_names = [entry["matchName"] for entry in to_fqdns if "matchName" in entry]
+        assert "custom.example.gouv.fr" in match_names
+        assert match_names.count("github.com") == 1
+
+    run_with_pulumi_mocks(mocks, _check, project="cluster_addons", stack="staging")
+
+
+@pytest.mark.parametrize(
+    "bad_extra_fqdns",
+    [
+        ("*.example.com",),
+        ("192.0.2.1",),
+        ("localhost",),
+        ("",),
+    ],
+)
+def test_validate_arc_config_rejects_invalid_extra_egress_fqdns(
+    bad_extra_fqdns: tuple[str, ...],
+) -> None:
+    """`validate_arc_config` rejette les wildcards, IPs littérales et FQDNs invalides."""
+    ctx = _addons_context("staging")
+    with pytest.raises(ValueError, match="arc_extra_egress_fqdns"):
+        validate_arc_config(
+            ctx,
+            ArcConfig(enabled=False, arc_extra_egress_fqdns=bad_extra_fqdns),
+        )

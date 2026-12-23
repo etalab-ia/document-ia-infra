@@ -71,17 +71,17 @@ All environments (`staging`, `sandbox`, `prod`) and the Pulumi S3 state bucket c
    - **Strictly prohibited**: **`ObjectStorageFullAccess`** must **never** be attached (it would grant bucket administration actions such as `PutBucketPolicy`, `DeleteBucketPolicy`, `CreateBucket`, and `DeleteBucket`, allowing a compromised workload to remove or rewrite bucket policies).
    - All other Scaleway services (RDB, Redis, Kapsule, Secret Manager, Registry) remain denied by default.
 2. **Explicit per-bucket `scaleway.object.BucketPolicy`** on `documents-documentia-<env>` (cross-environment isolation):
-   - Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, `Principal: {"SCW": ["application_id:<uuid>"]}`, bare bucket resource names `["<bucket>", "<bucket>/*"]` without `arn:`, zero `Deny` statements).
+   - Uses Scaleway's native bucket policy format (`Version: "2023-04-17"`, `Principal: {"SCW": ["application_id:<uuid>"]}`, bare bucket resource names `["<bucket>", "<bucket>/*"]` without `arn:`, plus a conditioned `DenyInsecureTransport` statement denying requests where `aws:SecureTransport == "false"` (`SEC-13`), zero unconditioned `Deny`).
    - Grants **strictly 5 S3 actions**: `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`.
    - **Cross-environment isolation (`staging` / `sandbox` / `prod`)**: Because every `documents-documentia-<env>` bucket attaches its own `BucketPolicy` matching exclusively its environment's `application_id:<uuid>`, Scaleway's `IAM Policy ∩ BucketPolicy` evaluation strictly blocks any cross-environment access (`403 AccessDenied`).
-   - **Deliberate operator read-lock (PII protection)**: Under Scaleway Object Storage's native policy model (`Version: "2023-04-17"`), attaching a single `Allow` statement targeting `application_id:<uuid>` (with no second human/operator statement) **deliberately locks out bucket content reads even for human operators in the Scaleway Console** — protecting uploaded citizen documents (PII) — while operators retain only break-glass administrative capability to manage the policy itself (`DeleteBucketPolicy` / `PutBucketPolicy`).
+   - **Deliberate operator read-lock (PII protection)**: Under Scaleway Object Storage's native policy model (`Version: "2023-04-17"`), attaching a single `Allow` statement targeting `application_id:<uuid>` (with no second human/operator `Allow` statement, complemented only by `DenyInsecureTransport`) **deliberately locks out bucket content reads even for human operators in the Scaleway Console** — protecting uploaded citizen documents (PII) — while operators retain only break-glass administrative capability to manage the policy itself (`DeleteBucketPolicy` / `PutBucketPolicy`).
    - All three DINUM S3 config values (`s3_iam_application_id`, `s3_access_key`, `s3_secret_key`) are stored **encrypted via `pulumi config set --secret`** in `stacks/data/Pulumi.<env>.yaml` (zero plaintext DINUM UUIDs or keys in public Git) and validated at plan-time with redacted error messages (never echoing secret values).
    - `scaleway.object.BucketAcl(acl="private", project_id=project_id)` is used instead of the deprecated `Bucket.acl` attribute, `S3BucketServerSideEncryption` (`lib/infra_lib/s3_sse.py`, autonomous Python stdlib dynamic provider using AWS SigV4 `PutBucketEncryption` without CRC32 checksum headers to work around the `aws-sdk-go-v2` `SignatureDoesNotMatch` bug in `pulumiverse-scaleway@1.62.1`) enforces default server-side encryption at rest (**`SSE-ONE` / `SSE-S3` `AES256`**), and `project_id` is passed explicitly to `Bucket`, `BucketAcl`, and `BucketPolicy`. All three S3 security guardrails (`BucketAcl`, `S3BucketServerSideEncryption`, and `BucketPolicy`) enforce **`protect=True` on all environments (`SEC-11`)** so an accidental destroy or refactor cannot strip bucket isolation or encryption.
 3. **Pulumi State Bucket Isolation (`$PULUMI_STATE_BUCKET` — Closed via Issue #48 / `SEC-01`)**:
    - Because each `s3-app-documentia-<env>` identity carries object-level IAM permissions on project `DocumentIA`, `$PULUMI_STATE_BUCKET` is explicitly hardened in **`stacks/base` (`env=shared`)** (see [docs/STACK_BASE.md](STACK_BASE.md#35-pulumi-s3-state-bucket-hardening-sec-01)) with:
      - `scaleway.object.BucketAcl(acl="private", protect=True)`,
      - `S3BucketServerSideEncryption(sse_algorithm="AES256", protect=True)` (`lib/infra_lib/s3_sse.py`), and
-     - a strict **Allowlist `scaleway.object.BucketPolicy`** (`Version: "2023-04-17"`, `Effect: "Allow"`, `protect=True`) evaluated in intersection (`IAM Policy ∩ BucketPolicy`) authorizing exclusively the encrypted operator/CI principals (`document-ia` and `document-ia-ci`).
+     - a strict **Allowlist `scaleway.object.BucketPolicy`** (`Version: "2023-04-17"`, `Effect: "Allow"` + conditioned `DenyInsecureTransport` on `aws:SecureTransport == "false"` — `SEC-13`, `protect=True`) evaluated in intersection (`IAM Policy ∩ BucketPolicy`) authorizing exclusively the encrypted operator/CI principals (`document-ia` and `document-ia-ci`).
    - All three `s3-app-documentia-{staging,sandbox,prod}` identities — and any future IAM Application created in project `DocumentIA` — are **denied by default (`403 AccessDenied`)** on `$PULUMI_STATE_BUCKET`.
 
 ```mermaid
@@ -105,6 +105,23 @@ sequenceDiagram
     S3->>StateBkt: IAM Policy ∩ BucketPolicy (Allowlist in stacks/base: document-ia & document-ia-ci only)
     StateBkt-->>Pod: 403 AccessDenied (Default-deny; not in state bucket allowlist)
 ```
+
+#### Enforcing TLS-Only S3 Access (`aws:SecureTransport=false` — `SEC-13`)
+
+Every per-environment `BucketPolicy` (`Version: "2023-04-17"`) includes an explicit `DenyInsecureTransport` statement alongside `AllowEnvAppBucketAccess`:
+
+```json
+{
+  "Sid": "DenyInsecureTransport",
+  "Effect": "Deny",
+  "Principal": "*",
+  "Action": "s3:*",
+  "Resource": ["documents-documentia-<env>", "documents-documentia-<env>/*"],
+  "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+}
+```
+
+Any client accidentally configured with plain `http://s3.fr-par.scw.cloud` receives `403 AccessDenied`, while authorized HTTPS traffic continues to be evaluated by `IAM Policy ∩ AllowEnvAppBucketAccess`. The same `DenyInsecureTransport` statement is enforced on `$PULUMI_STATE_BUCKET` in `stacks/base` (`env=shared`).
 
 #### Why a Custom Dynamic Provider for S3 SSE-ONE (`AES256`) Instead of `scaleway.object.BucketServerSideEncryptionConfiguration`?
 

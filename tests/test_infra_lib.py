@@ -57,6 +57,7 @@ def _sample_context(
 def test_public_exports() -> None:
     """Vérifie que l'interface publique de `infra_lib` expose tous les symboles attendus."""
     assert set(infra_lib.__all__) == {
+        "CILIUM_API_VERSION",
         "DEFAULT_MIN_PUBLIC_IPV4_PREFIXLEN",
         "DISALLOWED_PUBLIC_IPV4_NETS",
         "KAPSULE_APISERVER_PORT",
@@ -66,13 +67,17 @@ def test_public_exports() -> None:
         "S3BucketSseProvider",
         "STACK_DATA_KEY",
         "STACK_SECRETS_KEY",
+        "build_cilium_dns_proxy_egress_rule",
+        "build_cilium_fqdn_https_egress_rule",
         "export_stack_data",
         "export_stack_secrets",
+        "extract_https_hostname",
         "extract_kapsule_apiserver_hostname",
         "get_stack_data",
         "get_stack_reference",
         "get_stack_secrets",
         "load_cidr_list_config",
+        "validate_fqdn_match_name",
         "validate_kapsule_apiserver_url",
         "validate_pem_certificate",
         "validate_public_ipv4_cidrs",

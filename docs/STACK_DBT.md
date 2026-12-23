@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph NS["Dedicated Namespace: docia-dbt"]
         SECS["2 Kubernetes Secrets<br/>docia-cron-dbt-secret (DBT_PASSWORD, LOKI_BEARER_TOKEN)<br/>docia-registry-pull-secret (.dockerconfigjson)"]
-        NP["3 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>netpol-cron-dbt-transform (&lt;analytics_ip&gt;/32:5432 + Loki :443)"]
+        NP["4 Cilium / K8s NetworkPolicies<br/>default-deny-all · allow-coredns-egress<br/>netpol-cron-dbt-transform (&lt;analytics_ip&gt;/32:5432)<br/>cnp-cron-dbt-transform-egress (toFQDNs Loki :443, SEC-13)"]
         CJ["CronJob: dbt-transform (30 5 * * * Etc/UTC)<br/>Forbid · deadline 1800s · UID 10001 · RO rootfs · /tmp emptyDir<br/>DBT_TARGET=prod · DBT_SCHEMA=dbt_prod"]
     end
 
@@ -118,7 +118,7 @@ All non-sensitive connection and execution parameters strictly match `etalab-ia/
 flowchart LR
     DNS["kube-system / kube-dns (:53)"]
     PG_ANA[("PG Analytics<br/>&lt;analytics_db_private_host&gt;/32:5432")]
-    LOKI["Cockpit Loki HTTPS (:443)<br/>0.0.0.0/0 EXCEPT RFC1918,<br/>CGNAT 100.64/10, 169.254/16"]
+    LOKI["Cockpit Loki Host (:443)<br/>CiliumNetworkPolicy toFQDNs (SEC-13)"]
     BLOCKED["PG Main · Redis · S3 ·<br/>docia-* Namespaces · Other PNs"]
 
     subgraph NS["Namespace: docia-dbt (default-deny-all Ingress &amp; Egress)"]
@@ -133,10 +133,11 @@ flowchart LR
 
 - **`default-deny-all`**: Drops all Ingress and Egress for every pod in `docia-dbt`.
 - **`allow-coredns-egress`**: Allows UDP and TCP `:53` exclusively to `kube-system` pods matching `k8s-app: kube-dns`.
-- **`netpol-cron-dbt-transform`**:
+- **`netpol-cron-dbt-transform` + `cnp-cron-dbt-transform-egress` (`SEC-13`)**:
   - **Ingress**: `[]` (none).
-  - **Egress**: `<analytics_db_private_host>/32:<analytics_db_port>` (TCP) + `0.0.0.0/0` excluding `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, and `169.254.0.0/16` on TCP `:443` (Cockpit Loki).
-  - `dbt-transform` explicitly `depends_on` `[namespace, docia-cron-dbt-secret, docia-registry-pull-secret, default-deny-all, allow-coredns-egress, netpol-cron-dbt-transform]` so no pod can ever start unfiltered.
+  - **Private Egress (`NetworkPolicy`)**: `<analytics_db_private_host>/32:<analytics_db_port>` (TCP) exclusively.
+  - **HTTPS Egress (`CiliumNetworkPolicy` `cnp-cron-dbt-transform-egress`)**: TCP `:443` restricted strictly via `toFQDNs` to the exact hostname extracted from `loki_url` (with Cilium DNS proxy interception on `kube-dns:53`, zero broad `0.0.0.0/0:443`).
+  - `dbt-transform` explicitly `depends_on` `[namespace, docia-cron-dbt-secret, docia-registry-pull-secret, default-deny-all, allow-coredns-egress, netpol-cron-dbt-transform, cnp-cron-dbt-transform-egress]` so no pod can ever start unfiltered.
 
 ### 4.2 CronJob Hardening & Startup Freshness Guard
 

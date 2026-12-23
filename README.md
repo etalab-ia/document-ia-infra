@@ -276,8 +276,11 @@ pulumi -C stacks/test config set --stack dev --secret ma_cle "ma_valeur"
 ├── pyproject.toml             # Dépendances Python 3.14 (uv), Ruff, Pyright & package infra_lib
 ├── .github/
 │   ├── dependabot.yml         # Mises à jour hebdomadaires uv & github-actions (cooldown 7j)
+│   ├── zizmor.yml             # Configuration audit sécurité GitHub Actions zizmor (SEC-13)
+│   ├── actions/
+│   │   └── install-zizmor/    # Action composite d'installation zizmor (vérifiée SHA-256)
 │   └── workflows/
-│       ├── document-ia-infra-ci.yml  # CI : uv lock, uv build, Ruff, Pyright, Pytest, Gitleaks
+│       ├── document-ia-infra-ci.yml  # CI : uv lock, uv build, Ruff, Pyright, Pytest, Gitleaks, zizmor
 │       ├── osv-scanner.yml    # Scan vulnérabilités OSV-Scanner & Politique D7 (bloquant)
 │       └── robin.yml          # Revue de PR manuelle (/robin) avec garde-fou anti-fork SEC-12
 ├── .gitleaks.toml             # Règles Gitleaks (Scaleway, Document IA, exclusion .env.local.example)
@@ -295,7 +298,7 @@ pulumi -C stacks/test config set --stack dev --secret ma_cle "ma_valeur"
 │   ├── verify_gitleaks_synthetic.sh     # Sondes synthétiques Gitleaks & contrôle .env.local.example
 │   ├── pre-push                         # Wrapper hook Git pre-push multi-références
 │   └── gitleaks_pre_push.sh             # Scan Gitleaks des commits sortants
-├── lib/infra_lib/             # Helpers communs (InfraContext, nommage, tags, StackReference typées)
+├── lib/infra_lib/             # Helpers communs (InfraContext, nommage, tags, StackReference typées, cilium.py)
 ├── tests/                     # Suite de tests Pytest (infra_lib, Politique D7, sonde Gitleaks)
 └── stacks/
     └── test/                  # Stack de test initiale (validation backend S3 & Pyright)

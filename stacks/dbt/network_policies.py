@@ -5,41 +5,25 @@ from dataclasses import dataclass
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext
-
-# Plages réseau privées / réservées systématiquement exclues de l'egress public `:443`
-# (RFC 1918, CGNAT RFC 6598, Link-Local / Cloud Metadata 169.254.0.0/16).
-PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
+from infra_lib import (
+    CILIUM_API_VERSION,
+    InfraContext,
+    build_cilium_dns_proxy_egress_rule,
+    build_cilium_fqdn_https_egress_rule,
+    extract_https_hostname,
 )
+
+CRON_DBT_EGRESS_CNP_NAME = "cnp-cron-dbt-transform-egress"
 
 
 @dataclass(frozen=True, slots=True)
 class DbtNetworkPoliciesBundle:
-    """Les 3 `NetworkPolicy` Cilium/K8s créées dans le namespace dédié `docia-dbt`."""
+    """Ensemble des `NetworkPolicy` K8s et `CiliumNetworkPolicy` dans `docia-dbt`."""
 
     default_deny_all: k8s.networking.v1.NetworkPolicy
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
     cron_dbt: k8s.networking.v1.NetworkPolicy
-
-
-def _public_https_egress_rule() -> k8s.networking.v1.NetworkPolicyEgressRuleArgs:
-    """Règle egress HTTPS `:443` vers Internet public (Cockpit Loki), excluant les CIDRs privés."""
-    return k8s.networking.v1.NetworkPolicyEgressRuleArgs(
-        to=[
-            k8s.networking.v1.NetworkPolicyPeerArgs(
-                ip_block=k8s.networking.v1.IPBlockArgs(
-                    cidr="0.0.0.0/0",
-                    except_=list(PRIVATE_EGRESS_EXCEPT_CIDRS),
-                )
-            )
-        ],
-        ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=443)],
-    )
+    cron_dbt_egress_fqdn: k8s.apiextensions.CustomResource
 
 
 def _private_host_egress_rule(
@@ -66,9 +50,10 @@ def create_dbt_network_policies(
     namespace_resource: k8s.core.v1.Namespace,
     analytics_db_host: pulumi.Output[str],
     analytics_db_port: pulumi.Output[int],
+    loki_url: pulumi.Output[str],
     k8s_provider: k8s.Provider,
 ) -> DbtNetworkPoliciesBundle:
-    """Provisionne `default-deny-all`, `allow-coredns-egress` et `netpol-cron-dbt-transform`."""
+    """Provisionne Default-Deny, CoreDNS, `netpol-cron-dbt-transform` et la CNP FQDN Loki."""
     opts = pulumi.ResourceOptions(
         provider=k8s_provider,
         depends_on=[namespace_resource],
@@ -122,7 +107,7 @@ def create_dbt_network_policies(
         opts=opts,
     )
 
-    # 3. CronJob dbt-transform : 0 Ingress ; Egress PG Analytics (/32:port) + :443 public (Loki)
+    # 3. CronJob dbt-transform : 0 Ingress ; Egress PG Analytics (/32:port) uniquement en K8s NetPol
     cron_dbt = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-dbt"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -138,8 +123,34 @@ def create_dbt_network_policies(
             ingress=[],
             egress=[
                 _private_host_egress_rule(analytics_db_host, analytics_db_port),
-                _public_https_egress_rule(),
             ],
+        ),
+        opts=opts,
+    )
+
+    # 4. CronJob dbt-transform CiliumNetworkPolicy : Egress HTTPS :443 strictement limité à Loki
+    loki_hostname = loki_url.apply(
+        lambda url: extract_https_hostname(url, "BaseStackOutput.cockpit_loki_url")
+    )
+    cron_dbt_egress_fqdn = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "cron-dbt-egress"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=CRON_DBT_EGRESS_CNP_NAME,
+            namespace=namespace,
+            labels=ctx.k8s_labels("document-ia-dbt-transform"),
+        ),
+        spec=loki_hostname.apply(
+            lambda host: {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/name": "document-ia-dbt-transform"},
+                },
+                "egress": [
+                    build_cilium_dns_proxy_egress_rule(),
+                    build_cilium_fqdn_https_egress_rule(match_names=(host,)),
+                ],
+            }
         ),
         opts=opts,
     )
@@ -148,4 +159,5 @@ def create_dbt_network_policies(
         default_deny_all=default_deny_all,
         allow_coredns_egress=allow_coredns_egress,
         cron_dbt=cron_dbt,
+        cron_dbt_egress_fqdn=cron_dbt_egress_fqdn,
     )

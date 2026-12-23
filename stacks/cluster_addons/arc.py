@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeIs
 
 import pulumi
 import pulumi_kubernetes as k8s
 
-from cluster_addons.network_policies import (
-    CILIUM_API_VERSION as CILIUM_API_VERSION,
-)
 from cluster_addons.network_policies import (
     PRIVATE_EGRESS_EXCEPT_CIDRS as PRIVATE_EGRESS_EXCEPT_CIDRS,
 )
@@ -19,10 +17,14 @@ from cluster_addons.network_policies import (
     create_arc_systems_network_policies,
 )
 from infra_lib import (
+    CILIUM_API_VERSION,
     KAPSULE_APISERVER_PORT,
     PSA_RESTRICTED_LABELS,
     InfraContext,
+    build_cilium_dns_proxy_egress_rule,
+    build_cilium_fqdn_https_egress_rule,
     extract_kapsule_apiserver_hostname,
+    validate_fqdn_match_name,
 )
 
 _ARC_CONTROLLER_CHART = (
@@ -47,6 +49,48 @@ _ARC_GITHUB_APP_SECRET_NAME = "arc-github-app-secret"
 _HELM_TIMEOUT_SECONDS = 600
 
 ARC_K8S_APISERVER_CNP_NAME = "cnp-arc-runners-k8s-apiserver"
+ARC_HTTPS_EGRESS_CNP_NAME = "cnp-arc-https-egress"
+
+# Allowlist FQDN stricte autorisée en egress HTTPS `:443` pour les runners ARC éphémères.
+ARC_HTTPS_EGRESS_MATCH_NAMES: tuple[str, ...] = (
+    # GitHub & Actions Runtime
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "uploads.github.com",
+    # Scaleway API, S3 State, Cockpit, Registry
+    "api.scaleway.com",
+    "s3.fr-par.scw.cloud",
+    "rg.fr-par.scw.cloud",
+    # Python / uv / PyPI
+    "pypi.org",
+    "files.pythonhosted.org",
+    "astral.sh",
+    "releases.astral.sh",
+    # Pulumi CLI & Plugins
+    "get.pulumi.com",
+    "api.pulumi.com",
+    "releases.pulumi.com",
+    # Helm Charts (cluster_addons)
+    "traefik.github.io",
+    "charts.jetstack.io",
+    "kedacore.github.io",
+    "grafana.github.io",
+)
+
+ARC_HTTPS_EGRESS_MATCH_PATTERNS: tuple[str, ...] = (
+    # GitHub & Actions Runtime
+    "*.actions.githubusercontent.com",
+    "*.blob.core.windows.net",
+    # Scaleway S3 & Cockpit
+    "*.s3.fr-par.scw.cloud",
+    "*.cockpit.fr-par.scw.cloud",
+)
 
 _PLACEHOLDER_DIGEST = "0" * 64
 
@@ -93,6 +137,7 @@ class ArcConfig:
     github_app_id: str | None = None
     github_app_installation_id: str | None = None
     github_app_private_key: pulumi.Output[str] | None = field(default=None, repr=False)
+    arc_extra_egress_fqdns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +148,7 @@ class ArcNetworkPoliciesBundle:
     allow_coredns_egress: k8s.networking.v1.NetworkPolicy
     arc_runners: k8s.networking.v1.NetworkPolicy
     k8s_apiserver_fqdn: k8s.apiextensions.CustomResource
+    https_egress_fqdn: k8s.apiextensions.CustomResource
 
     def all_policies(
         self,
@@ -112,6 +158,7 @@ class ArcNetworkPoliciesBundle:
             self.allow_coredns_egress,
             self.arc_runners,
             self.k8s_apiserver_fqdn,
+            self.https_egress_fqdn,
         ]
 
 
@@ -202,6 +249,20 @@ def _validate_pem_private_key(raw_pem: object) -> str:
     return f"{normalized}\n"
 
 
+def _validate_arc_extra_egress_fqdns(raw_fqdns: object) -> tuple[str, ...]:
+    """Valide et normalise `arc_extra_egress_fqdns` (liste de FQDNs stricts sans wildcards)."""
+    if isinstance(raw_fqdns, (str, bytes)) or not isinstance(raw_fqdns, Sequence):
+        raise ValueError("arc_extra_egress_fqdns doit être une liste de FQDNs stricts (list[str]).")
+    normalized: list[str] = []
+    for idx, entry in enumerate(raw_fqdns):
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"arc_extra_egress_fqdns[{idx}] invalide : chaîne FQDN attendue (reçu : {entry!r})."
+            )
+        normalized.append(validate_fqdn_match_name(entry, f"arc_extra_egress_fqdns[{idx}]"))
+    return tuple(dict.fromkeys(normalized))
+
+
 def load_arc_config(config: pulumi.Config) -> ArcConfig:
     """Charge la configuration ARC typée depuis `pulumi.Config`."""
     raw_enabled = config.get_bool("arc_enabled")
@@ -249,6 +310,11 @@ def load_arc_config(config: pulumi.Config) -> ArcConfig:
 
     github_app_private_key = config.get_secret("arc_github_app_private_key")
 
+    raw_extra_fqdns = config.get_object("arc_extra_egress_fqdns")
+    arc_extra_egress_fqdns = _validate_arc_extra_egress_fqdns(
+        () if raw_extra_fqdns is None else raw_extra_fqdns
+    )
+
     return ArcConfig(
         enabled=enabled,
         controller_chart_version=controller_chart_version,
@@ -262,6 +328,7 @@ def load_arc_config(config: pulumi.Config) -> ArcConfig:
         github_app_id=github_app_id,
         github_app_installation_id=github_app_installation_id,
         github_app_private_key=github_app_private_key,
+        arc_extra_egress_fqdns=arc_extra_egress_fqdns,
     )
 
 
@@ -322,6 +389,8 @@ def validate_arc_config(ctx: InfraContext, cfg: ArcConfig) -> str | None:
 
     if cfg.analytics_subnet_cidr is not None:
         _validate_analytics_subnet_cidr(cfg.analytics_subnet_cidr, env=ctx.env)
+
+    _validate_arc_extra_egress_fqdns(cfg.arc_extra_egress_fqdns)
 
     normalized_scale_set_name: str | None = None
     if cfg.runner_scale_set_name is not None:
@@ -486,9 +555,10 @@ def _create_arc_network_policies(
     private_subnet_cidr: pulumi.Output[str],
     apiserver_url: pulumi.Output[str],
     analytics_subnet_cidr: str | None,
+    extra_egress_fqdns: tuple[str, ...],
     k8s_provider: k8s.Provider,
 ) -> ArcNetworkPoliciesBundle:
-    """Provisionne les 3 NetPols K8s + 1 CiliumNetworkPolicy `:6443` dans `arc-runners`."""
+    """Provisionne les 3 NetPols K8s + 2 CNPs (`:6443` et `:443`) dans `arc-runners`."""
     netpol_opts = ctx.protect_options(
         opts=pulumi.ResourceOptions(
             provider=k8s_provider,
@@ -543,19 +613,7 @@ def _create_arc_network_policies(
     )
 
     egress_rules: list[k8s.networking.v1.NetworkPolicyEgressRuleArgs] = [
-        # 1. HTTPS public :443 (GitHub API, Scaleway API/S3, PyPI, Pulumi) — anti-SSRF
-        k8s.networking.v1.NetworkPolicyEgressRuleArgs(
-            to=[
-                k8s.networking.v1.NetworkPolicyPeerArgs(
-                    ip_block=k8s.networking.v1.IPBlockArgs(
-                        cidr="0.0.0.0/0",
-                        except_=list(PRIVATE_EGRESS_EXCEPT_CIDRS),
-                    )
-                )
-            ],
-            ports=[k8s.networking.v1.NetworkPolicyPortArgs(protocol="TCP", port=443)],
-        ),
-        # 2. PostgreSQL privé de l'environnement courant (pg-main :5432)
+        # 1. PostgreSQL privé de l'environnement courant (pg-main :5432)
         k8s.networking.v1.NetworkPolicyEgressRuleArgs(
             to=[
                 k8s.networking.v1.NetworkPolicyPeerArgs(
@@ -566,7 +624,7 @@ def _create_arc_network_policies(
         ),
     ]
     if analytics_subnet_cidr is not None:
-        # 3. PostgreSQL analytics (prod uniquement : pg-analytics :5432)
+        # 2. PostgreSQL analytics (prod uniquement : pg-analytics :5432)
         egress_rules.append(
             k8s.networking.v1.NetworkPolicyEgressRuleArgs(
                 to=[
@@ -611,27 +669,7 @@ def _create_arc_network_policies(
             lambda host: {
                 "endpointSelector": {},
                 "egress": [
-                    {
-                        "toEndpoints": [
-                            {
-                                "matchLabels": {
-                                    "k8s:io.kubernetes.pod.namespace": "kube-system",
-                                    "k8s-app": "kube-dns",
-                                }
-                            }
-                        ],
-                        "toPorts": [
-                            {
-                                "ports": [
-                                    {"port": "53", "protocol": "UDP"},
-                                    {"port": "53", "protocol": "TCP"},
-                                ],
-                                "rules": {
-                                    "dns": [{"matchPattern": "*"}],
-                                },
-                            }
-                        ],
-                    },
+                    build_cilium_dns_proxy_egress_rule(),
                     {
                         "toFQDNs": [{"matchName": host}],
                         "toPorts": [
@@ -646,11 +684,36 @@ def _create_arc_network_policies(
         opts=netpol_opts,
     )
 
+    # 5. CiliumNetworkPolicy FQDN : Egress HTTPS :443 strictement limité à l'allowlist ARC
+    # (GitHub, Scaleway, PyPI/uv, Pulumi, Helm repos) + FQDNs supplémentaires configurés.
+    https_egress_fqdn = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "arc-https-egress"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=ARC_HTTPS_EGRESS_CNP_NAME,
+            namespace=_ARC_RUNNERS_NAMESPACE,
+            labels=ctx.k8s_labels("arc-runners"),
+        ),
+        spec={
+            "endpointSelector": {},
+            "egress": [
+                build_cilium_dns_proxy_egress_rule(),
+                build_cilium_fqdn_https_egress_rule(
+                    match_names=(*ARC_HTTPS_EGRESS_MATCH_NAMES, *extra_egress_fqdns),
+                    match_patterns=ARC_HTTPS_EGRESS_MATCH_PATTERNS,
+                ),
+            ],
+        },
+        opts=netpol_opts,
+    )
+
     return ArcNetworkPoliciesBundle(
         default_deny_all=default_deny_all,
         allow_coredns_egress=allow_coredns_egress,
         arc_runners=arc_runners,
         k8s_apiserver_fqdn=k8s_apiserver_fqdn,
+        https_egress_fqdn=https_egress_fqdn,
     )
 
 
@@ -680,6 +743,7 @@ def create_arc_resources(
         if cfg.analytics_subnet_cidr is not None
         else None
     )
+    normalized_extra_fqdns = _validate_arc_extra_egress_fqdns(cfg.arc_extra_egress_fqdns)
 
     # 1. Namespaces dédiés `arc-systems` (controller/listener) et `arc-runners` (pods éphémères)
     systems_namespace = k8s.core.v1.Namespace(
@@ -740,6 +804,7 @@ def create_arc_resources(
         private_subnet_cidr=private_subnet_cidr,
         apiserver_url=apiserver_url,
         analytics_subnet_cidr=normalized_analytics_cidr,
+        extra_egress_fqdns=normalized_extra_fqdns,
         k8s_provider=k8s_provider,
     )
     systems_network_policies = create_arc_systems_network_policies(
@@ -795,6 +860,7 @@ def create_arc_resources(
                     network_policies.allow_coredns_egress,
                     network_policies.arc_runners,
                     network_policies.k8s_apiserver_fqdn,
+                    network_policies.https_egress_fqdn,
                 ],
             )
         ),

@@ -19,7 +19,7 @@ import yaml
 from base import BaseStackOutput
 from cluster import ClusterStackSecrets
 from cluster_addons import ClusterAddonsStackOutput
-from infra_lib import STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
+from infra_lib import CILIUM_API_VERSION, STACK_DATA_KEY, STACK_SECRETS_KEY, InfraContext
 from metabase import MetabaseStackOutput, get_metabase_stack_output
 from metabase.__main__ import build_metabase_stack
 from metabase.config import (
@@ -55,7 +55,7 @@ from metabase.ingress import (
     STRIP_AUTH_HEADERS_MIDDLEWARE_NAME,
     TLS_OPTION_NAME,
 )
-from metabase.network_policies import PRIVATE_EGRESS_EXCEPT_CIDRS
+from metabase.network_policies import OAUTH2_PROXY_EGRESS_CNP_NAME
 from metabase.secrets import (
     METABASE_SECRET_ALLOWED_KEYS,
     METABASE_SECRET_FORBIDDEN_KEYS,
@@ -834,12 +834,24 @@ def test_build_metabase_stack_full_nominal() -> None:
 
         o2p_np = netpols["netpol-oauth2-proxy"].inputs["spec"]
         assert o2p_np["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 4180}]
-        assert len(o2p_np["egress"]) == 1
-        assert o2p_np["egress"][0]["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
-        assert o2p_np["egress"][0]["to"][0]["ipBlock"]["except"] == list(
-            PRIVATE_EGRESS_EXCEPT_CIDRS
-        )
-        assert o2p_np["egress"][0]["ports"] == [{"protocol": "TCP", "port": 443}]
+        assert o2p_np["egress"] == []
+
+        # 5bis. CiliumNetworkPolicy FQDN HTTPS `:443` pour oauth2-proxy vers ProConnect
+        cnps = mocks.resources_by_type("kubernetes:cilium.io/v2:CiliumNetworkPolicy")
+        assert len(cnps) == 1
+        cnp = cnps[0].inputs
+        assert cnp["apiVersion"] == CILIUM_API_VERSION
+        assert cnp["metadata"]["name"] == OAUTH2_PROXY_EGRESS_CNP_NAME
+        assert cnp["metadata"]["namespace"] == "docia-metabase"
+        assert cnp["spec"]["endpointSelector"] == {
+            "matchLabels": {"app.kubernetes.io/name": "oauth2-proxy"}
+        }
+        assert len(cnp["spec"]["egress"]) == 2
+        assert cnp["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"] == [{"matchPattern": "*"}]
+        assert cnp["spec"]["egress"][1] == {
+            "toFQDNs": [{"matchName": "auth.agentconnect.gouv.fr"}],
+            "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}],
+        }
 
         # 6. Traefik v3 Option 1B : TLSOption + 3 Middlewares + 3 Ingresses
         crds = {

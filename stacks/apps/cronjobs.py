@@ -146,6 +146,7 @@ def create_cronjobs(
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.cron_ppi,
+                network_policies.cron_ppi_egress_fqdn,
             ],
         ),
     )
@@ -247,6 +248,7 @@ def create_cronjobs(
                 secrets.registry_pull_secret,
                 *base_netpols,
                 network_policies.cron_analytics,
+                network_policies.cron_analytics_egress_fqdn,
             ],
         ),
     )

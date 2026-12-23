@@ -505,16 +505,16 @@ def test_validate_state_bucket_allowed_principals_rejects_invalid_and_redacts(
 
 
 def test_build_state_bucket_policy_json_exact_contract() -> None:
-    """`_build_state_bucket_policy_json` génère la policy allowlist 2023-04-17 à 2 statements."""
+    """`_build_state_bucket_policy_json` génère la policy allowlist 2023-04-17 + HTTPS strict."""
     raw_json = _build_state_bucket_policy_json(_TEST_STATE_BUCKET, _TEST_ALLOWED_PRINCIPALS)
     policy = json.loads(raw_json)
 
     assert policy["Version"] == "2023-04-17"
     assert policy["Id"] == "docia-shared-pulumi-state-allowlist"
     statements = policy["Statement"]
-    assert len(statements) == 2
+    assert len(statements) == 3
 
-    mgmt_stmt, obj_stmt = statements
+    mgmt_stmt, obj_stmt, deny_tls_stmt = statements
     assert mgmt_stmt == {
         "Sid": "AllowPulumiStateBucketManagement",
         "Effect": "Allow",
@@ -547,11 +547,23 @@ def test_build_state_bucket_policy_json_exact_contract() -> None:
         ],
         "Resource": [f"{_TEST_STATE_BUCKET}/*"],
     }
+    assert deny_tls_stmt == {
+        "Sid": "DenyInsecureTransport",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": [_TEST_STATE_BUCKET, f"{_TEST_STATE_BUCKET}/*"],
+        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+    }
 
-    # Zéro statement Deny et exclusion stricte des actions destructrices / hors-périmètre
+    # Uniquement DenyInsecureTransport en Deny ; exclusion stricte des actions Allow destructrices
+    allow_stmts = [stmt for stmt in statements if stmt["Effect"] == "Allow"]
+    deny_stmts = [stmt for stmt in statements if stmt["Effect"] == "Deny"]
+    assert len(allow_stmts) == 2
+    assert len(deny_stmts) == 1
+    assert deny_stmts[0]["Sid"] == "DenyInsecureTransport"
     all_actions: set[str] = set()
-    for stmt in statements:
-        assert stmt["Effect"] == "Allow"
+    for stmt in allow_stmts:
         all_actions.update(stmt["Action"])
 
     for forbidden_action in (

@@ -5,7 +5,13 @@ from dataclasses import dataclass
 import pulumi
 import pulumi_kubernetes as k8s
 
-from infra_lib import InfraContext
+from infra_lib import (
+    CILIUM_API_VERSION,
+    InfraContext,
+    build_cilium_dns_proxy_egress_rule,
+    build_cilium_fqdn_https_egress_rule,
+    extract_https_hostname,
+)
 
 # Plages réseau privées / réservées systématiquement exclues de l'egress public `:443`
 # (RFC 1918, CGNAT RFC 6598, Link-Local / Cloud Metadata 169.254.0.0/16).
@@ -17,8 +23,9 @@ PRIVATE_EGRESS_EXCEPT_CIDRS: tuple[str, ...] = (
     "169.254.0.0/16",
 )
 
-CILIUM_API_VERSION = "cilium.io/v2"
 WORKER_2DDOC_CRL_CNP_NAME = "cnp-document-ia-worker-2ddoc-crl"
+CRON_PPI_EGRESS_CNP_NAME = "cnp-cron-remove-ppi-egress"
+CRON_ANALYTICS_EGRESS_CNP_NAME = "cnp-cron-replicate-analytics-egress"
 
 # Liste stricte des 8 hôtes ANTS / autorités 2D-Doc autorisés en egress HTTP `:80`
 # pour le rafraîchissement des CRL par `document-ia-worker`.
@@ -45,7 +52,9 @@ class NetworkPoliciesBundle:
     worker: k8s.networking.v1.NetworkPolicy
     worker_2ddoc_crl: k8s.apiextensions.CustomResource
     cron_ppi: k8s.networking.v1.NetworkPolicy
+    cron_ppi_egress_fqdn: k8s.apiextensions.CustomResource
     cron_analytics: k8s.networking.v1.NetworkPolicy
+    cron_analytics_egress_fqdn: k8s.apiextensions.CustomResource
 
     def all_policies(
         self,
@@ -57,7 +66,9 @@ class NetworkPoliciesBundle:
             self.worker,
             self.worker_2ddoc_crl,
             self.cron_ppi,
+            self.cron_ppi_egress_fqdn,
             self.cron_analytics,
+            self.cron_analytics_egress_fqdn,
         ]
         if self.cert_manager_http01 is not None:
             policies.append(self.cert_manager_http01)
@@ -123,10 +134,11 @@ def create_network_policies(
     redis_port: pulumi.Output[int],
     analytics_db_host: pulumi.Output[str],
     analytics_db_port: pulumi.Output[int],
+    loki_url: pulumi.Output[str],
     ingress_enabled: bool,
     k8s_provider: k8s.Provider,
 ) -> NetworkPoliciesBundle:
-    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01, politiques par rôle et CNP 2D-Doc."""
+    """Provisionne Default-Deny, CoreDNS, solver ACME HTTP-01, politiques par rôle et CNPs."""
     opts = pulumi.ResourceOptions(provider=k8s_provider)
 
     # 1. Default-Deny global (Ingress + Egress sur tous les pods du namespace)
@@ -260,27 +272,7 @@ def create_network_policies(
                 "matchLabels": {"app.kubernetes.io/name": "document-ia-worker"},
             },
             "egress": [
-                {
-                    "toEndpoints": [
-                        {
-                            "matchLabels": {
-                                "k8s:io.kubernetes.pod.namespace": "kube-system",
-                                "k8s-app": "kube-dns",
-                            }
-                        }
-                    ],
-                    "toPorts": [
-                        {
-                            "ports": [
-                                {"port": "53", "protocol": "UDP"},
-                                {"port": "53", "protocol": "TCP"},
-                            ],
-                            "rules": {
-                                "dns": [{"matchPattern": "*"}],
-                            },
-                        }
-                    ],
-                },
+                build_cilium_dns_proxy_egress_rule(),
                 {
                     "toFQDNs": [{"matchName": host} for host in TWO_D_DOC_CRL_HOSTS],
                     "toPorts": [
@@ -294,7 +286,11 @@ def create_network_policies(
         opts=opts,
     )
 
-    # 6. CronJob remove-ppi : 0 Ingress ; Egress PG Main + :443 public (Loki)
+    loki_hostname = loki_url.apply(
+        lambda url: extract_https_hostname(url, "BaseStackOutput.cockpit_loki_url")
+    )
+
+    # 6. CronJob remove-ppi : 0 Ingress ; Egress PG Main privé (/32:port) uniquement en K8s NetPol
     cron_ppi_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-ppi"),
         metadata=k8s.meta.v1.ObjectMetaArgs(
@@ -310,13 +306,36 @@ def create_network_policies(
             ingress=[],
             egress=[
                 _private_host_egress_rule(pg_main_host, pg_main_port),
-                _public_https_egress_rule(),
             ],
         ),
         opts=opts,
     )
 
-    # 7. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics + :443 public
+    # 6bis. CronJob remove-ppi CiliumNetworkPolicy : Egress HTTPS :443 strictement limité à Loki
+    cron_ppi_egress_fqdn_policy = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "cron-ppi-egress"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=CRON_PPI_EGRESS_CNP_NAME,
+            namespace=namespace,
+            labels=ctx.k8s_labels("document-ia-remove-ppi"),
+        ),
+        spec=loki_hostname.apply(
+            lambda host: {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/name": "document-ia-remove-ppi"},
+                },
+                "egress": [
+                    build_cilium_dns_proxy_egress_rule(),
+                    build_cilium_fqdn_https_egress_rule(match_names=(host,)),
+                ],
+            }
+        ),
+        opts=opts,
+    )
+
+    # 7. CronJob replicate-analytics : 0 Ingress ; Egress PG Main + PG Analytics privés (/32:port)
     #    SEUL workload autorisé à joindre `pg-analytics` (/32:5432).
     cron_analytics_policy = k8s.networking.v1.NetworkPolicy(
         ctx.resource_name("netpol", "cron-analytics"),
@@ -334,8 +353,31 @@ def create_network_policies(
             egress=[
                 _private_host_egress_rule(pg_main_host, pg_main_port),
                 _private_host_egress_rule(analytics_db_host, analytics_db_port),
-                _public_https_egress_rule(),
             ],
+        ),
+        opts=opts,
+    )
+
+    # 7bis. CronJob replicate-analytics CiliumNetworkPolicy : Egress HTTPS :443 limité à Loki
+    cron_analytics_egress_fqdn_policy = k8s.apiextensions.CustomResource(
+        ctx.resource_name("cnp", "cron-analytics-egress"),
+        api_version=CILIUM_API_VERSION,
+        kind="CiliumNetworkPolicy",
+        metadata=k8s.meta.v1.ObjectMetaArgs(
+            name=CRON_ANALYTICS_EGRESS_CNP_NAME,
+            namespace=namespace,
+            labels=ctx.k8s_labels("document-ia-replicate-analytics"),
+        ),
+        spec=loki_hostname.apply(
+            lambda host: {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/name": "document-ia-replicate-analytics"},
+                },
+                "egress": [
+                    build_cilium_dns_proxy_egress_rule(),
+                    build_cilium_fqdn_https_egress_rule(match_names=(host,)),
+                ],
+            }
         ),
         opts=opts,
     )
@@ -348,5 +390,7 @@ def create_network_policies(
         worker=worker_policy,
         worker_2ddoc_crl=worker_2ddoc_crl_policy,
         cron_ppi=cron_ppi_policy,
+        cron_ppi_egress_fqdn=cron_ppi_egress_fqdn_policy,
         cron_analytics=cron_analytics_policy,
+        cron_analytics_egress_fqdn=cron_analytics_egress_fqdn_policy,
     )
